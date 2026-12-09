@@ -116,7 +116,9 @@ impl HuffmanTree {
         // Using parallel arrays to avoid the struct-of-arrays vs array-of-structs
         // friction with the C-style index arithmetic.
         let buf_size = 2 * MAXHUF + 8;
-        let mut buf_cnt = vec![0u32; buf_size];
+        // Initialize ALL slots to u32::MAX (matching C++ `iterate_var(i, b + 4) buf[b + i].cnt = INT_MAX`)
+        // so unwritten combined slots past `p3` always act as infinity fences.
+        let mut buf_cnt = vec![u32::MAX; buf_size];
         let mut buf_left = vec![0u16; buf_size];
         let mut buf_right = vec![0u16; buf_size];
         let mut buf_bits = vec![0u8; buf_size];
@@ -126,10 +128,6 @@ impl HuffmanTree {
         for (i, &sym) in sorted.iter().enumerate() {
             buf_cnt[i] = self.counter[sym as usize];
             buf_left[i] = sym as u16; // for leaf nodes, left = symbol index
-        }
-        // Fence
-        for i in 0..4 {
-            buf_cnt[b + i] = u32::MAX;
         }
 
         let mut p1 = 0usize; // next original node
@@ -253,7 +251,6 @@ impl HuffmanTree {
 pub struct HuffmanDecoder<R: Read> {
     pub tree: HuffmanTree,
     pub reader: BitDecoder<R>,
-    pub remainder: usize, // symbols until next mandatory rebuild
 }
 
 impl<R: Read> HuffmanDecoder<R> {
@@ -261,20 +258,16 @@ impl<R: Read> HuffmanDecoder<R> {
         Self {
             tree: HuffmanTree::new(CODES),
             reader: BitDecoder::new(reader),
-            remainder: HUFBLOCK_INIT,
         }
     }
 
-    /// Decode one symbol, transparently skipping EOB (tree-rebuild) tokens.
+    /// Decode one symbol, transparently handling EOB (tree-rebuild) tokens.
+    ///
+    /// Matches `HuffmanDecoder<EOB>::decode()` in `EntropyCoder.cpp`: the decoder
+    /// never rebuilds on a symbol counter; it rebuilds exclusively when it decodes
+    /// an explicit `EOB_CODE` token followed by a 3-bit `rescale_mode`.
     pub fn decode_sym(&mut self) -> Result<u32> {
         loop {
-            // Mandatory periodic rebuild
-            if self.remainder == 0 {
-                self.tree.build_tree(3); // rescale_mode=3 (same as encoder)
-                self.remainder = HUFBLOCK;
-            }
-            self.remainder -= 1;
-
             // needbits peeks without consuming; dump then consumes exactly
             // the code's length — matching EntropyCoder.cpp's pattern.
             let bits = self.reader.needbits(self.tree.maxbits)?;
@@ -284,7 +277,6 @@ impl<R: Read> HuffmanDecoder<R> {
             if x as usize == EOB_CODE {
                 let rm = self.reader.getbits(3)?;
                 self.tree.build_tree(rm);
-                // don't decrement remainder (rebuild just happened)
                 continue;
             }
 
@@ -306,6 +298,7 @@ pub struct BitDecoder<R: Read> {
     pub reader: R,
     bitbuf: u64,
     bitcount: u32,
+    eof_pads: u32,
 }
 
 impl<R: Read> BitDecoder<R> {
@@ -314,6 +307,7 @@ impl<R: Read> BitDecoder<R> {
             reader,
             bitbuf: 0,
             bitcount: 0,
+            eof_pads: 0,
         }
     }
 
@@ -322,12 +316,6 @@ impl<R: Read> BitDecoder<R> {
         let mut read = 0usize;
         while read < b.len() {
             match self.reader.read(&mut b[read..]) {
-                Ok(0) if read == 0 => {
-                    return Err(ArcError::Codec {
-                        codec: "tornado",
-                        message: "unexpected end of bitstream".to_string(),
-                    });
-                }
                 Ok(0) => break,
                 Ok(n) => read += n,
                 Err(e) => {
@@ -336,6 +324,20 @@ impl<R: Read> BitDecoder<R> {
                         message: e.to_string(),
                     });
                 }
+            }
+        }
+        if read == 0 {
+            // FreeArc's OutputBitStream::finish() flushes only the exact bytes
+            // needed for remaining bits (no zero padding), while InputBitStream
+            // proactively refills whenever bitcount <= 32. Zero-pad up to 4
+            // trailing words so valid bits already in bitbuf can be consumed,
+            // while still detecting truncated/corrupted streams.
+            self.eof_pads += 1;
+            if self.eof_pads > 4 {
+                return Err(ArcError::Codec {
+                    codec: "tornado",
+                    message: "unexpected end of bitstream".to_string(),
+                });
             }
         }
         self.bitbuf |= (u32::from_le_bytes(b) as u64) << self.bitcount;
@@ -456,6 +458,17 @@ impl<R: Read> Lz77HuffDecoder<R> {
         }
 
         let dcode = dcode_raw - REPDIST_CODES;
+        if dcode >= DC_EXTRA.len() {
+            return Err(ArcError::Codec {
+                codec: "tornado",
+                message: format!(
+                    "invalid Huffman match symbol {} (dcode {} >= {})",
+                    self.x,
+                    dcode,
+                    DC_EXTRA.len()
+                ),
+            });
+        }
         let dbits = DC_EXTRA[dcode];
         let dbase = DC_BASE[dcode];
         let extra = self.dec.getbits(dbits)?;
@@ -662,20 +675,24 @@ impl<W: Write> Lz77HuffEncoder<W> {
         // No ring update: REPCHAR does not change the prevdist ring.
     }
 
-    /// Emit one symbol, updating the tree counter and triggering mandatory
-    /// rebuilds exactly as the decoder does.
+    /// Emit one symbol, emitting an explicit `EOB_CODE` + 3-bit `rescale_mode`
+    /// on each block boundary to match FreeArc's `HuffmanEncoder::encode()`.
     fn emit_sym(&mut self, sym: usize) -> Result<()> {
+        self.remainder -= 1;
         if self.remainder == 0 {
-            self.tree.build_tree(3);
+            let rescale_mode = 3u32;
+            let eob_bits = self.tree.bits[EOB_CODE] as u32;
+            let eob_code = self.tree.codes[EOB_CODE];
+            self.writer.write_bits(eob_bits, eob_code)?;
+            self.writer.write_bits(3, rescale_mode)?;
+            self.tree.build_tree(rescale_mode);
             self.remainder = HUFBLOCK;
         }
-        self.remainder -= 1;
 
+        self.tree.inc(sym);
         let bits = self.tree.bits[sym] as u32;
         let code = self.tree.codes[sym];
         self.writer.write_bits(bits, code)?;
-
-        self.tree.inc(sym);
         Ok(())
     }
 
@@ -755,6 +772,8 @@ impl<W: Write> Lz77HuffEncoder<W> {
         self.emit_sym(symbol)?;
         self.writer.write_bits(LC2_EXTRA[lcode], len_extra)?;
         self.writer.write_bits(DC_EXTRA[dcode], dist_extra)?;
+        // Decoder's getdist() pushes the decoded `items` value into prevdists.
+        self.prevdist_push(items as u32);
         Ok(())
     }
 
