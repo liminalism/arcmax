@@ -179,10 +179,10 @@ impl<R: Read> Read for PpmdHDecoder<R> {
 
         self.finished = true;
 
-        if sym != SYM_END || code != 0 {
+        if sym != SYM_END {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "PPMd-H decoding error",
+                format!("PPMd-H decoding error (sym={sym}, code={code:#x}, decoded={decoded})"),
             ));
         }
 

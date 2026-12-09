@@ -66,9 +66,9 @@ fn dict_decode_block(data: &[u8], output: &mut Vec<u8>) -> Result<()> {
     // copying the first prefix_len bytes of the previous (i,j-1) word, then
     // reading bytes until word_sep.
     let mut dict2_word: Vec<Vec<Vec<u8>>> = vec![vec![vec![]; 256]; 256];
+    let mut prev: Option<Vec<u8>> = None;
     for i in 0..256usize {
         if dict1_len[i] == USE_DICT2 {
-            let mut prev: Option<Vec<u8>> = None;
             for j in 0..256usize {
                 let prefix_len = dict2_prefix_len[i][j] as usize;
                 let mut word: Vec<u8> = Vec::new();

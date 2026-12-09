@@ -229,57 +229,39 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             pos: Some(dir_start_pos),
         };
 
-        // Prepare Footer. Real FreeArc stores the tiny footer block uncompressed
-        // ("storing") unless encryption is enabled, which guarantees fixed-point
-        // convergence in at most 2 iterations.
+        // Prepare Footer. Real FreeArc encodes control-block offsets in the
+        // footer relative to `footer_start_pos` (the start of the footer block).
         let footer_start_pos = self.current_offset;
-        let mut footer_desc_pos = footer_start_pos + 64;
+        let footer = FooterBlock {
+            control_blocks: vec![dir_desc],
+            locked: false,
+            comment: String::new(),
+            recovery: String::new(),
+            sfx_size: None,
+        };
 
-        for iter in 0..8 {
-            let footer = FooterBlock {
-                control_blocks: vec![dir_desc.clone()],
-                locked: false,
-                comment: String::new(),
-                recovery: String::new(),
-                sfx_size: None,
-            };
+        let mut footer_content = Vec::new();
+        footer.write(&mut footer_content, footer_start_pos)?;
 
-            let mut footer_content = Vec::new();
-            footer.write(&mut footer_content, footer_desc_pos)?;
+        let footer_orig_size = footer_content.len() as u64;
+        let footer_orig_crc = crc32fast::hash(&footer_content);
 
-            let footer_orig_size = footer_content.len() as u64;
-            let footer_orig_crc = crc32fast::hash(&footer_content);
+        let (footer_compressed, footer_method) = self.compress_and_encrypt(&footer_content)?;
+        let footer_comp_size = footer_compressed.len() as u64;
 
-            let (footer_compressed, footer_method) = if iter < 4 {
-                self.compress_and_encrypt(&footer_content)?
-            } else {
-                // Fall back to uncompressed footer if compression size oscillates.
-                (footer_content, "storing".to_string())
-            };
-            let footer_comp_size = footer_compressed.len() as u64;
+        self.writer.write_all(&footer_compressed)?;
 
-            let new_footer_desc_pos = footer_start_pos + footer_comp_size;
+        let footer_desc = BlockDescriptor {
+            block_type: BlockType::Footer,
+            compressor: footer_method,
+            orig_size: footer_orig_size,
+            comp_size: footer_comp_size,
+            crc: footer_orig_crc,
+            pos: Some(footer_start_pos),
+        };
 
-            if new_footer_desc_pos == footer_desc_pos {
-                self.writer.write_all(&footer_compressed)?;
-
-                let footer_desc = BlockDescriptor {
-                    block_type: BlockType::Footer,
-                    compressor: footer_method,
-                    orig_size: footer_orig_size,
-                    comp_size: footer_comp_size,
-                    crc: footer_orig_crc,
-                    pos: Some(footer_start_pos),
-                };
-
-                footer_desc.write(&mut self.writer)?;
-                return Ok(self.writer);
-            }
-
-            footer_desc_pos = new_footer_desc_pos;
-        }
-
-        anyhow::bail!("FreeArc footer offset failed to converge");
+        footer_desc.write(&mut self.writer)?;
+        Ok(self.writer)
     }
 }
 

@@ -16,6 +16,27 @@ fn main() {
         build_libbsc(&libbsc_root, &target_os_libbsc, &target_env_libbsc);
     }
 
+    // Always compile the standalone 64-bit-safe FreeArc PPMd Variant I.1 decoder.
+    let ppmd_i_src = project_root_libbsc
+        .join("freearc_cpp_lib")
+        .join("ppmd_i_64bit.cpp");
+    if ppmd_i_src.exists() {
+        println!("cargo:rerun-if-changed={}", ppmd_i_src.display());
+        let mut build = cc::Build::new();
+        build.cpp(true).warnings(false).file(&ppmd_i_src);
+        match (target_os_libbsc.as_str(), target_env_libbsc.as_str()) {
+            ("windows", "msvc") => {
+                build.flag_if_supported("/std:c++14");
+                build.flag_if_supported("/O2");
+            }
+            _ => {
+                build.flag_if_supported("-std=c++14");
+                build.opt_level(3);
+            }
+        }
+        build.compile("ppmd_i_freearc");
+    }
+
     if env::var_os("CARGO_FEATURE_FFI_CODECS").is_none() {
         return;
     }

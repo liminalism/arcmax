@@ -31,6 +31,7 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
     let mut ring = vec![0u8; block_size];
     let mut write_pos: usize = 0;
     let mut bytes_out: u64 = 0;
+    let mut match_buf = Vec::with_capacity(65536);
 
     loop {
         // Read compressed-block size (0 == EOF).
@@ -71,25 +72,35 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
         for i in 0..=num {
             let datalen = datalens[i] as usize;
 
-            // Literal bytes
+            // Literal bytes — bulk copy into output and ring buffer.
             if cur + datalen > blk.len() {
                 return Err(codec_err("REP literal data overruns block"));
             }
-            output.write_all(&blk[cur..cur + datalen])?;
-            for &b in &blk[cur..cur + datalen] {
-                ring[write_pos] = b;
-                write_pos = (write_pos + 1) % block_size;
+            if datalen > 0 {
+                let lit = &blk[cur..cur + datalen];
+                output.write_all(lit)?;
+                let mut rem = lit;
+                while !rem.is_empty() {
+                    let space = block_size - write_pos;
+                    let take = rem.len().min(space);
+                    ring[write_pos..write_pos + take].copy_from_slice(&rem[..take]);
+                    write_pos += take;
+                    if write_pos == block_size {
+                        write_pos = 0;
+                    }
+                    rem = &rem[take..];
+                }
+                cur += datalen;
+                bytes_out += datalen as u64;
             }
-            cur += datalen;
-            bytes_out += datalen as u64;
 
             if i == num {
                 break;
             }
 
-            // LZ match: copy from ring buffer
+            // LZ match: copy from ring buffer in fast batched slices.
             let offset = offsets[i] as usize;
-            let match_len = lens[i] as usize;
+            let mut match_len = lens[i] as usize;
 
             if offset == 0 || offset > block_size {
                 return Err(codec_err(format!(
@@ -97,14 +108,56 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
                 )));
             }
 
-            for _ in 0..match_len {
-                let src = (write_pos + block_size - offset) % block_size;
-                let b = ring[src];
-                output.write_all(&[b])?;
-                ring[write_pos] = b;
-                write_pos = (write_pos + 1) % block_size;
+            let mut src = if write_pos >= offset {
+                write_pos - offset
+            } else {
+                write_pos + block_size - offset
+            };
+
+            while match_len > 0 {
+                match_buf.clear();
+                let chunk = match_len.min(65536);
+                let mut todo = chunk;
+                while todo > 0 {
+                    // Non-overlapping fast copy when distance >= remaining contiguous span
+                    let max_src = block_size - src;
+                    let max_dst = block_size - write_pos;
+                    let step = todo.min(max_src).min(max_dst);
+                    if offset >= step {
+                        // Safe non-overlapping slice copy!
+                        let start_len = match_buf.len();
+                        match_buf.extend_from_slice(&ring[src..src + step]);
+                        ring[write_pos..write_pos + step]
+                            .copy_from_slice(&match_buf[start_len..start_len + step]);
+                        src += step;
+                        if src == block_size {
+                            src = 0;
+                        }
+                        write_pos += step;
+                        if write_pos == block_size {
+                            write_pos = 0;
+                        }
+                        todo -= step;
+                    } else {
+                        // Overlapping match (offset < step): byte-by-byte into match_buf
+                        let b = ring[src];
+                        match_buf.push(b);
+                        ring[write_pos] = b;
+                        src += 1;
+                        if src == block_size {
+                            src = 0;
+                        }
+                        write_pos += 1;
+                        if write_pos == block_size {
+                            write_pos = 0;
+                        }
+                        todo -= 1;
+                    }
+                }
+                output.write_all(&match_buf)?;
+                bytes_out += chunk as u64;
+                match_len -= chunk;
             }
-            bytes_out += match_len as u64;
         }
     }
 

@@ -1,6 +1,4 @@
 use crate::codec::filters::{BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions, Filter};
-use crate::codec::ppmd::h::PpmdHDecoder;
-use crate::codec::ppmd::{PpmdOptions, PpmdVariant};
 use crate::codec::traits::Codec;
 use crate::codec::{Lz4Codec, Lz4Options, XzCodec, XzOptions};
 use crate::core::archive::{ArchiveReader, FileEntry};
@@ -10,12 +8,16 @@ use crate::formats::freearc::block::BlockDescriptor;
 use crate::formats::freearc::constants::{BlockType, ARC_SIGNATURE};
 use crate::formats::freearc::directory::{DataBlockInfo, DirectoryBlock, FileInfo};
 use crate::formats::freearc::footer::FooterBlock;
+use crate::formats::freearc::stream::{
+    can_stream_pipeline, create_safe_dir, stream_block_to_sink, BlockFileSlice, FileSplitterSink,
+    SplitTarget,
+};
 use crate::formats::freearc::utils::{parse_codec_chain, CodecSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use lzma_rust2::{LZMA2Reader, LZMAReader};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -58,8 +60,14 @@ impl<R: Read + Seek> FreeArcReader<R> {
                 .context("reading FreeArc footer block")?;
 
         // 3. Parse Footer.
+        // In real FreeArc, control block relative offsets inside the footer are
+        // relative to the START of the footer block (`footer_block_pos`), NOT
+        // `footer_desc_pos`.
+        let footer_block_pos = footer_desc
+            .pos
+            .ok_or_else(|| anyhow!("Footer block position missing"))?;
         let mut cursor = Cursor::new(footer_block);
-        let footer = FooterBlock::read(&mut cursor, footer_desc_pos)?;
+        let footer = FooterBlock::read(&mut cursor, footer_block_pos)?;
 
         // 4. Read and merge all Directory Blocks listed in the Footer.
         let dir_descs: Vec<BlockDescriptor> = footer
@@ -189,30 +197,25 @@ impl<R: Read + Seek> FreeArcReader<R> {
             .unwrap_or(chain.len());
         let (compressors, encryption) = chain.split_at(first_encryption);
 
-        // 1. Decrypt if needed.
-        let mut processed_data = if !encryption.is_empty() {
+        // 1. Decrypt if needed (in reverse order for cascaded ciphers, each with
+        // its own salt/code/iv parameters).
+        let mut processed_data = data.to_vec();
+        if !encryption.is_empty() {
             let pwd = password.ok_or_else(|| {
                 anyhow!("Archive block is encrypted — supply a password with --password / -p")
             })?;
 
-            let encryption_str = encryption
-                .iter()
-                .map(|spec| {
-                    if spec.params.is_empty() {
-                        spec.name.clone()
-                    } else {
-                        format!("{}:{}", spec.name, spec.params.join(":"))
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("+");
-            let enc_info = EncryptionInfo::from_method_string(&encryption_str, None)?;
-            let decryptor = CascadedDecryptor::new(&enc_info, pwd)?;
-
-            decryptor.decrypt(data)?
-        } else {
-            data.to_vec()
-        };
+            for spec in encryption.iter().rev() {
+                let enc_str = if spec.params.is_empty() {
+                    spec.name.clone()
+                } else {
+                    format!("{}:{}", spec.name, spec.params.join(":"))
+                };
+                let enc_info = EncryptionInfo::from_method_string(&enc_str, None)?;
+                let decryptor = CascadedDecryptor::new(&enc_info, pwd)?;
+                processed_data = decryptor.decrypt(&processed_data)?;
+            }
+        }
 
         // 2. Decompress stages in reverse order of encoding.
         // Only the final stage (index 0 in `compressors`) is guaranteed to
@@ -448,18 +451,182 @@ impl<R: Read + Seek> FreeArcReader<R> {
         Ok(())
     }
 
+    /// Stream-extract every file directly to `dest_dir` (or verify-only when
+    /// `dest_dir` is `None`), decompressing each solid block once and using
+    /// constant-memory streaming pipelines for large blocks (like multi-GB
+    /// `rep+exe+delta+lzma+aes` solid blocks).
+    pub fn process_all_streaming<F>(&self, dest_dir: Option<&Path>, mut on_progress: F) -> Result<(usize, u64)>
+    where
+        F: FnMut(ExtractProgress),
+    {
+        let total_files = self.directory.files.len();
+        let total_bytes: u64 = self
+            .directory
+            .files
+            .iter()
+            .filter(|f| !f.is_dir)
+            .map(|f| f.size)
+            .sum();
+        let total_blocks = self.directory.data_blocks.len() as u32;
+
+        let mut dirs: Vec<usize> = Vec::new();
+        let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut empty_files: Vec<usize> = Vec::new();
+
+        for (i, file) in self.directory.files.iter().enumerate() {
+            if file.is_dir {
+                dirs.push(i);
+            } else if file.size == 0 {
+                empty_files.push(i);
+            } else if let Some(bidx) = file.data_block_index {
+                by_block.entry(bidx).or_default().push(i);
+            } else {
+                empty_files.push(i);
+            }
+        }
+
+        let mut file_index = 0usize;
+        let mut bytes_done = 0u64;
+        let mut files_processed = 0usize;
+
+        // 1. Directories.
+        for idx in dirs {
+            let file = &self.directory.files[idx];
+            let path = self.file_path(file);
+            if let Some(dir) = dest_dir {
+                create_safe_dir(dir, &path)?;
+            }
+            on_progress(ExtractProgress {
+                file_index,
+                total_files,
+                path,
+                file_bytes: 0,
+                total_bytes_done: bytes_done,
+                total_bytes,
+                block_id: 0,
+                total_blocks,
+            });
+            file_index += 1;
+        }
+
+        // 2. Zero-byte files.
+        for idx in empty_files {
+            let file = &self.directory.files[idx];
+            let path = self.file_path(file);
+            if let Some(dir) = dest_dir {
+                let safe_rel = sanitize_relative_path(&path)?;
+                let full_path = dir.join(safe_rel);
+                if let Some(parent) = full_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&full_path, &[])?;
+            }
+            files_processed += 1;
+            on_progress(ExtractProgress {
+                file_index,
+                total_files,
+                path,
+                file_bytes: 0,
+                total_bytes_done: bytes_done,
+                total_bytes,
+                block_id: 0,
+                total_blocks,
+            });
+            file_index += 1;
+        }
+
+        // 3. Solid blocks — stream when supported, else whole-block decode into sink.
+        for (block_idx, file_indices) in by_block {
+            let block_info = self
+                .directory
+                .data_blocks
+                .get(block_idx)
+                .ok_or_else(|| anyhow!("Invalid data block index: {block_idx}"))?;
+
+            let slices: Vec<BlockFileSlice> = file_indices
+                .iter()
+                .map(|&idx| {
+                    let f = &self.directory.files[idx];
+                    BlockFileSlice {
+                        path: self.file_path(f),
+                        offset_in_block: f.offset_in_block,
+                        size: f.size,
+                        crc: f.crc,
+                    }
+                })
+                .collect();
+            let block_file_count = slices.len();
+
+            let target = match dest_dir {
+                Some(d) => SplitTarget::ExtractToDir(d.to_path_buf()),
+                None => SplitTarget::VerifyOnly,
+            };
+
+            let mut sink = FileSplitterSink::new(
+                slices,
+                target,
+                file_index,
+                total_files,
+                bytes_done,
+                total_bytes,
+                block_idx as u32,
+                total_blocks,
+                &mut on_progress,
+            );
+
+            let chain = parse_codec_chain(&block_info.compressor);
+            let first_encryption = chain
+                .iter()
+                .position(|spec| is_encryption_codec(&spec.name))
+                .unwrap_or(chain.len());
+            let (compressors, encryption) = chain.split_at(first_encryption);
+
+            if can_stream_pipeline(compressors, encryption) {
+                let block_pos = self.resolve_block_pos(block_info)?;
+                let mut reader_guard = self.reader.lock().unwrap();
+                reader_guard.seek(SeekFrom::Start(block_pos))?;
+                let bounded = (&mut *reader_guard).take(block_info.compressed_size);
+                stream_block_to_sink(
+                    bounded,
+                    compressors,
+                    encryption,
+                    self.password.as_deref(),
+                    &mut sink,
+                )
+                .with_context(|| {
+                    format!(
+                        "streaming solid block #{block_idx} (method '{}')",
+                        block_info.compressor
+                    )
+                })?;
+                if block_info.original_size > 0
+                    && sink.total_written_bytes() != block_info.original_size
+                {
+                    bail!(
+                        "Solid block #{block_idx} decompressed {} bytes, expected {}",
+                        sink.total_written_bytes(),
+                        block_info.original_size
+                    );
+                }
+            } else {
+                let decompressed = self.read_and_decompress_block(block_idx)?;
+                sink.write_all(&decompressed)?;
+                sink.flush()?;
+            }
+
+            sink.finish()?;
+            let (new_idx, new_bytes) = sink.stats();
+            file_index = new_idx;
+            bytes_done = new_bytes;
+            files_processed += block_file_count;
+        }
+
+        Ok((files_processed, bytes_done))
+    }
+
     /// Verify every solid block and file CRC-32 without writing to disk.
     pub fn verify_all(&self) -> Result<(usize, u64)> {
-        let mut count = 0usize;
-        let mut bytes = 0u64;
-        self.extract_all_with_callback(|progress, is_dir, _data| {
-            if !is_dir {
-                count += 1;
-                bytes += progress.file_bytes;
-            }
-            Ok(())
-        })?;
-        Ok((count, bytes))
+        self.process_all_streaming(None, |_| {})
     }
 }
 
@@ -508,6 +675,7 @@ fn decompress_stage(
             Ok(out.into_inner())
         }
         "mm" => decompress_mm_native(data, expected_size.unwrap_or(data.len())),
+        "tta" => crate::formats::freearc::tta::decompress_tta_native(data, expected_size),
         "delta" => decompress_delta_native(data),
         "lzp" => decompress_lzp_native(data, &codec.params),
         "exe" | "bcj" | "bcj_x86" => {
@@ -596,13 +764,7 @@ fn parse_freearc_mem(s: &str) -> Option<u64> {
     None
 }
 
-/// Decode a raw FreeArc LZMA1 stream (no 5-byte props header; parameters come
-/// from the FreeArc method string and FreeArc always writes the LZMA EOS marker).
-fn decompress_freearc_lzma(
-    data: &[u8],
-    params: &[String],
-    expected_size: Option<usize>,
-) -> Result<Vec<u8>> {
+pub(crate) fn parse_freearc_lzma_params(params: &[String]) -> (u32, u32, u32, u32) {
     // FreeArc defaults (from C_LZMA.cpp LZMA_METHOD constructor).
     let mut dict_size: u32 = 64 * 1024 * 1024;
     let mut lc: u32 = 3;
@@ -631,6 +793,18 @@ fn decompress_freearc_lzma(
             dict_size = sz.clamp(4096, 1536 * 1024 * 1024) as u32;
         }
     }
+
+    (dict_size, lc, lp, pb)
+}
+
+/// Decode a raw FreeArc LZMA1 stream (no 5-byte props header; parameters come
+/// from the FreeArc method string and FreeArc always writes the LZMA EOS marker).
+fn decompress_freearc_lzma(
+    data: &[u8],
+    params: &[String],
+    expected_size: Option<usize>,
+) -> Result<Vec<u8>> {
+    let (dict_size, lc, lp, pb) = parse_freearc_lzma_params(params);
 
     // FreeArc's LZMA encoder always sets writeEndMark = 1, so decoding with
     // u64::MAX works both for final blocks and for intermediate pipeline stages
@@ -698,60 +872,56 @@ fn decompress_freearc_lzma2(
     Ok(out)
 }
 
-/// Decode a raw FreeArc PPMd-H stream (parameters from method string:
-/// `ppmd:<order>:<mem>[:r<0|1|2>]`, defaults order=10, mem=48m).
+/// Decode a raw FreeArc PPMd Variant I.1 stream (parameters from method string:
+/// `ppmd:<order>:<mem>[:r<0|1|2>]`, defaults order=10, mem=48m, mr_method=0).
 fn decompress_freearc_ppmd(
     data: &[u8],
     params: &[String],
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>> {
     let mut order: u8 = 10;
-    let mut memory_size: usize = 48 * 1024 * 1024;
+    let mut memory_size: u64 = 48 * 1024 * 1024;
+    let mut mr_method: u8 = 0;
 
     for raw_param in params {
         let mut p = raw_param.to_ascii_lowercase();
         if p.starts_with("mem") {
             p = format!("m{}", &p[3..]);
         }
-        if let Some(v) = p.strip_prefix('o') {
+        if p == "r" {
+            mr_method = 1;
+        } else if let Some(v) = p.strip_prefix('r') {
+            if let Ok(n) = v.parse::<u8>() {
+                mr_method = n;
+            }
+        } else if let Some(v) = p.strip_prefix('o') {
             if let Ok(n) = v.parse::<u8>() {
                 order = n;
             }
         } else if let Some(v) = p.strip_prefix('m') {
             if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                memory_size = sz as usize;
+                memory_size = sz;
             }
-        } else if p.starts_with('r') || p.starts_with('c') {
-            // restore method / chunk hint — ignored by PpmdHDecoder
+        } else if p.starts_with('c') {
+            // chunk hint
         } else if let Ok(n) = p.parse::<u8>() {
             order = n;
         } else if let Some(sz) = parse_freearc_mem(&p) {
-            memory_size = sz as usize;
+            memory_size = sz;
         }
     }
 
-    let opts = PpmdOptions {
+    let mem_u32 = memory_size.clamp(2048, u32::MAX as u64 - 32) as u32;
+    let mut reader = Cursor::new(data);
+    let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len() * 4));
+    crate::formats::freearc::ppmd_i::decompress_ppmd_i_stream(
+        &mut reader,
+        &mut out,
         order,
-        memory_size: memory_size.max(1024 * 1024),
-        variant: PpmdVariant::H,
-    };
-
-    let mut decoder = PpmdHDecoder::new(Cursor::new(data), opts)
-        .map_err(|e| anyhow!("PPMd-H decoder init failed: {e}"))?;
-
-    if let Some(exp) = expected_size {
-        let mut out = vec![0u8; exp];
-        decoder
-            .read_exact(&mut out)
-            .map_err(|e| anyhow!("PPMd-H decode failed: {e}"))?;
-        Ok(out)
-    } else {
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| anyhow!("PPMd-H decode failed: {e}"))?;
-        Ok(out)
-    }
+        mem_u32,
+        mr_method,
+    )?;
+    Ok(out)
 }
 
 /// Native port of FreeArc's `4x4` multithreaded chunked wrapper (`C_4x4.cpp`).
@@ -916,7 +1086,7 @@ fn decompress_delta_native(data: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn delta_unreorder_table(
+pub(crate) fn delta_unreorder_table(
     n: usize,
     table: &mut [u8],
     rows: usize,
@@ -946,7 +1116,7 @@ fn delta_unreorder_table(
     }
 }
 
-fn delta_undiff_table(n: usize, table: &mut [u8], rows: usize, do_diff: &[bool]) {
+pub(crate) fn delta_undiff_table(n: usize, table: &mut [u8], rows: usize, do_diff: &[bool]) {
     if n == 0 || rows <= 1 {
         return;
     }

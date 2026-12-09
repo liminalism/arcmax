@@ -1,9 +1,7 @@
 //! arcmax CLI — command dispatch and interactive wizard.
 
 use anyhow::{bail, Context, Result};
-use arcmax::archive::{
-    sanitize_entry_path, AnyArchiveReader, ArchiveWriter, ExtractProgress, WriteProgress,
-};
+use arcmax::archive::{AnyArchiveReader, ArchiveWriter, ExtractProgress, WriteProgress};
 use arcmax::codec::ZstdOptions;
 use arcmax::Method;
 use std::io::{self, IsTerminal, Write};
@@ -731,10 +729,18 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
             });
         });
 
-    for input in &opts.inputs {
-        add_path(&mut writer, input)?;
+    let write_res = (|| -> Result<()> {
+        for input in &opts.inputs {
+            add_path(&mut writer, input)?;
+        }
+        writer.finish().context("finalizing archive")?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(tx);
+        let _ = renderer.join();
+        return Err(err);
     }
-    writer.finish().context("finalizing archive")?;
 
     let elapsed = start.elapsed();
     let arc_size = std::fs::metadata(&opts.output)
@@ -778,37 +784,21 @@ fn cmd_extract(opts: ExtractOpts) -> Result<()> {
     let start = Instant::now();
 
     let extract_res = reader
-        .extract_all(
-            |progress: ExtractProgress, is_dir: bool, data: Vec<u8>| -> anyhow::Result<()> {
-                let safe_rel = sanitize_entry_path(&progress.path)?;
-                let dest = opts.dest.join(safe_rel);
-                if is_dir {
-                    std::fs::create_dir_all(&dest)
-                        .with_context(|| format!("creating {}", dest.display()))?;
-                } else {
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)
-                            .with_context(|| format!("creating {}", parent.display()))?;
-                    }
-                    std::fs::write(&dest, &data)
-                        .with_context(|| format!("writing {}", dest.display()))?;
-                }
-
-                let _ = tx2.try_send(ProgressEvent::Extracting {
-                    file_index: progress.file_index,
-                    total_files: progress.total_files,
-                    path: progress.path,
-                    bytes_done: progress.total_bytes_done,
-                    total_bytes: progress.total_bytes,
-                    block_id: progress.block_id,
-                    total_blocks: progress.total_blocks,
-                });
-                Ok(())
-            },
-        )
+        .extract_to_dir(&opts.dest, |progress: ExtractProgress| {
+            let _ = tx2.try_send(ProgressEvent::Extracting {
+                file_index: progress.file_index,
+                total_files: progress.total_files,
+                path: progress.path,
+                bytes_done: progress.total_bytes_done,
+                total_bytes: progress.total_bytes,
+                block_id: progress.block_id,
+                total_blocks: progress.total_blocks,
+            });
+        })
         .with_context(|| format!("extracting {}", opts.input.display()));
 
     if let Err(err) = extract_res {
+        drop(tx2);
         drop(tx);
         let _ = renderer.join();
         return Err(err);
@@ -816,7 +806,9 @@ fn cmd_extract(opts: ExtractOpts) -> Result<()> {
 
     let elapsed = start.elapsed();
     let summary = format!("{total_files} files extracted to {}", opts.dest.display());
+    drop(tx2);
     let _ = tx.send(ProgressEvent::Done { elapsed, summary });
+    drop(tx);
     let _ = renderer.join();
 
     Ok(())
@@ -880,37 +872,35 @@ fn cmd_verify(opts: VerifyOpts) -> Result<()> {
     let (tx, renderer) = spawn_progress_renderer();
     let tx2 = tx.clone();
     let start = Instant::now();
-    let mut verified = 0usize;
-
     let verify_res = reader
-        .extract_all(
-            |progress: ExtractProgress, is_dir: bool, _data: Vec<u8>| -> anyhow::Result<()> {
-                if !is_dir {
-                    verified += 1;
-                }
-                let _ = tx2.try_send(ProgressEvent::Extracting {
-                    file_index: progress.file_index,
-                    total_files: progress.total_files,
-                    path: progress.path,
-                    bytes_done: progress.total_bytes_done,
-                    total_bytes: progress.total_bytes,
-                    block_id: progress.block_id,
-                    total_blocks: progress.total_blocks,
-                });
-                Ok(())
-            },
-        )
+        .verify_with_progress(|progress: ExtractProgress| {
+            let _ = tx2.try_send(ProgressEvent::Extracting {
+                file_index: progress.file_index,
+                total_files: progress.total_files,
+                path: progress.path,
+                bytes_done: progress.total_bytes_done,
+                total_bytes: progress.total_bytes,
+                block_id: progress.block_id,
+                total_blocks: progress.total_blocks,
+            });
+        })
         .with_context(|| format!("verifying {}", opts.input.display()));
 
-    if let Err(err) = verify_res {
-        drop(tx);
-        let _ = renderer.join();
-        return Err(err);
-    }
+    let verified = match verify_res {
+        Ok((count, _)) => count,
+        Err(err) => {
+            drop(tx2);
+            drop(tx);
+            let _ = renderer.join();
+            return Err(err);
+        }
+    };
 
     let elapsed = start.elapsed();
     let summary = format!("{verified}/{total_files} files verified OK");
+    drop(tx2);
     let _ = tx.send(ProgressEvent::Done { elapsed, summary });
+    drop(tx);
     let _ = renderer.join();
 
     Ok(())

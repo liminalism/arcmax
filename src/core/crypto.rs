@@ -145,13 +145,8 @@ impl EncryptionInfo {
 
         // Check crypto flags first
         if let Some(flags) = crypto_flags {
-            if flags.contains(":c") || flags.contains("c") {
-                // User override - not actually needed for hex, but keep for compatibility
+            if flags.contains(":c") || flags.contains("c") || flags.contains(":f") || flags.contains("f") {
                 fixed = true;
-                eprintln!("Crypto flags contain :c - UTF-8 password encoding enabled");
-            } else if flags.contains(":f") || flags.contains("f") {
-                fixed = true;
-                eprintln!("Crypto flags contain :f - UTF-8 password encoding enabled");
             }
         }
 
@@ -160,73 +155,59 @@ impl EncryptionInfo {
             for part in &parts[1..] {
                 if *part == "f" {
                     fixed = true;
-                    eprintln!("Detected :f flag - UTF-8 password encoding enabled");
                     break;
                 }
             }
         }
 
-        if !fixed {
-            eprintln!("No :f flag - password used as Latin-1 (raw bytes)");
-        }
-
         // Second pass: parse all parameters
         for part in &parts[1..] {
             if *part == "f" {
-                // Already handled
                 continue;
             } else if part.starts_with('n') {
                 iterations = part[1..].parse().unwrap_or(1000);
             } else if part.starts_with('r') {
                 rounds = part[1..].parse().unwrap_or(0);
             } else if part.starts_with('s') {
-                eprintln!("Parsing salt from: '{}'", &part[1..]);
                 salt_hex = Some(part[1..].to_string());
             } else if part.starts_with('c') && part.len() > 1 {
-                // This is the verification code (not to be confused with salt which also starts with 's')
-                // The format is 'c' + hex_verification_code
-                eprintln!("Parsing verification code from: '{}'", &part[1..]);
                 code_hex = Some(part[1..].to_string());
             } else if part.starts_with('i') {
-                eprintln!("Parsing IV from: '{}'", &part[1..]);
                 iv_hex = Some(part[1..].to_string());
-            }
-            // Special handling for standalone 'c' (which should force correct hex decoding)
-            else if *part == "c" {
-                // Force correct hex decoding (for archives created with buggy encoder)
-                eprintln!("Detected :c flag - forcing correct hex decoding");
+            } else if *part == "c" {
                 fixed = true;
             }
         }
 
-        // Decode hex values using the appropriate decoder
+        // Salt and check-code are parsed by FreeARC's Haskell layer using standard hex.
+        // IV is parsed by FreeARC's C++ ENCRYPTION_METHOD using `fixed ? decode16 : buggy_decode16`
+        // (see freearc_cpp_lib/Compression/_Encryption/C_Encryption.cpp lines 348-350).
         let salt = if let Some(ref s) = salt_hex {
-            Some(decode_hex(s, fixed)?)
+            Some(hex_decode(s)?)
         } else {
             None
         };
         let code = if let Some(ref c) = code_hex {
-            Some(decode_hex(c, fixed)?)
+            Some(hex_decode(c)?)
         } else {
             None
         };
         let iv = if let Some(ref i) = iv_hex {
-            Some(decode_hex(i, fixed)?)
+            Some(if fixed {
+                hex_decode(i)?
+            } else {
+                buggy_hex_decode(i)?
+            })
         } else {
             None
         };
 
-        // If no verification code was found with 'c' prefix, check if the last part might be the verification code
-        // In some FreeARC formats, the verification code is just appended without a prefix
-        // But in the format we're seeing, it's like "c3a25" where 'c' indicates verification code
         let code = if code.is_none() && !parts.is_empty() {
             let last_part = parts.last().unwrap();
             if last_part.starts_with('c') && last_part.len() > 1 {
-                // This is a verification code in the format 'c' + hex_digits
-                let hex_part = &last_part[1..]; // Remove the 'c' prefix
+                let hex_part = &last_part[1..];
                 if hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
-                    eprintln!("Parsing verification code from: '{}'", hex_part);
-                    Some(decode_hex(hex_part, fixed)?)
+                    Some(hex_decode(hex_part)?)
                 } else {
                     code
                 }
@@ -294,23 +275,22 @@ fn buggy_hex_decode(s: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Choose the appropriate hex decoder based on fixed flag
+/// Simulate FreeARC's pre-`:f` C++ `buggy_decode16(encode16(bytes))` roundtrip.
 ///
-/// NOTE: The :f flag in FreeARC actually controls PASSWORD encoding (UTF-8 vs Latin-1),
-/// NOT hex encoding. The Haskell FreeARC code always uses correct hex encoding/decoding
-/// via digitToInt/intToDigit. The "buggy" char2int in Common.h is only used by the
-/// C++ unarc code which doesn't support encryption anyway.
-///
-/// Therefore, we should ALWAYS use correct hex decoding for salt/IV/checkCode.
-fn decode_hex(s: &str, _fixed: bool) -> Result<Vec<u8>> {
-    // Always use correct hex decoding - the buggy version was a misunderstanding
-    let result = hex_decode(s)?;
-    eprintln!(
-        "decode_hex: '{}' -> {:02x?} (first 8 bytes)",
-        &s[..s.len().min(16)],
-        &result[..result.len().min(8)]
-    );
-    Ok(result)
+/// FreeARC's Haskell layer derives the key via PBKDF2-HMAC-SHA512, hex-encodes it
+/// with `encode16`, and passes `:k<hex>` to C++ `ENCRYPTION_METHOD`. Without `:f`,
+/// C++ decoded hex letters `a-f` as `0-5` instead of `10-15`.
+fn apply_buggy_hex_roundtrip(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .map(|&b| {
+            let hi = b >> 4;
+            let lo = b & 0x0F;
+            let bhi = if hi >= 10 { hi - 10 } else { hi };
+            let blo = if lo >= 10 { lo - 10 } else { lo };
+            (bhi << 4) | blo
+        })
+        .collect()
 }
 
 /// Password-to-key derivation for FreeARC
@@ -383,80 +363,83 @@ impl PasswordDeriver {
 pub struct BlowfishCipher {
     key: Vec<u8>,
     iv: Vec<u8>,
+    cfb: bool,
 }
 
 impl BlowfishCipher {
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
-        // Blowfish block size is 8 bytes
+        Self::new_with_mode(key, iv, "ctr")
+    }
+
+    pub fn new_with_mode(key: &[u8], iv: &[u8], mode: &str) -> Result<Self> {
         if iv.len() != 8 {
             return Err(anyhow!("Blowfish IV must be 8 bytes, got {}", iv.len()));
         }
         Ok(BlowfishCipher {
             key: key.to_vec(),
             iv: iv.to_vec(),
+            cfb: mode.eq_ignore_ascii_case("cfb"),
         })
     }
 
-    /// Decrypt data in CTR mode
-    ///
-    /// CTR mode turns a block cipher into a stream cipher.
-    /// Encryption and decryption are the same operation in CTR mode.
-    ///
-    /// FreeARC uses LibTomCrypt which increments the entire 8-byte block as a
-    /// little-endian counter, so we use Ctr64LE (full block counter for Blowfish).
+    /// Decrypt data in CTR or CFB mode
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        use blowfish::cipher::{KeyIvInit, StreamCipher};
+        use blowfish::cipher::{AsyncStreamCipher, KeyIvInit, StreamCipher};
         use blowfish::Blowfish;
         use crypto_common::generic_array::GenericArray;
-        use ctr::Ctr64LE; // Full 64-bit block counter for Blowfish (8-byte block)
+        use ctr::Ctr64LE;
 
-        // Create cipher instance
         let key = GenericArray::from_slice(&self.key);
         let iv = GenericArray::from_slice(&self.iv);
-
-        // Create CTR mode with full-block little-endian counter (as used by LibTomCrypt/FreeARC)
-        let mut cipher = Ctr64LE::<Blowfish>::new(key, iv);
-
-        // Perform decryption (same as encryption in CTR mode)
         let mut buffer = ciphertext.to_vec();
-        cipher.apply_keystream(&mut buffer);
+
+        if self.cfb {
+            let cipher = cfb_mode::Decryptor::<Blowfish>::new(key, iv);
+            cipher.decrypt(&mut buffer);
+        } else {
+            let mut cipher = Ctr64LE::<Blowfish>::new(key, iv);
+            cipher.apply_keystream(&mut buffer);
+        }
 
         Ok(buffer)
     }
 
-    /// Encrypt data in CTR mode
+    /// Encrypt data in CTR or CFB mode
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        use blowfish::cipher::{KeyIvInit, StreamCipher};
+        use blowfish::cipher::{AsyncStreamCipher, KeyIvInit, StreamCipher};
         use blowfish::Blowfish;
         use crypto_common::generic_array::GenericArray;
-        use ctr::Ctr64LE; // Full 64-bit block counter for Blowfish
+        use ctr::Ctr64LE;
 
-        // Create cipher instance
         let key = GenericArray::from_slice(&self.key);
         let iv = GenericArray::from_slice(&self.iv);
-
-        // Create CTR mode with full-block little-endian counter
-        let mut cipher = Ctr64LE::<Blowfish>::new(key, iv);
-
-        // Perform encryption
         let mut buffer = plaintext.to_vec();
-        cipher.apply_keystream(&mut buffer);
+
+        if self.cfb {
+            let cipher = cfb_mode::Encryptor::<Blowfish>::new(key, iv);
+            cipher.encrypt(&mut buffer);
+        } else {
+            let mut cipher = Ctr64LE::<Blowfish>::new(key, iv);
+            cipher.apply_keystream(&mut buffer);
+        }
 
         Ok(buffer)
     }
 }
 
-/// AES cipher wrapper using CTR mode
-///
-/// FreeARC uses CTR mode for AES as well
+/// AES cipher wrapper supporting CTR and CFB modes
 pub struct AesCipher {
     key: Vec<u8>,
     iv: Vec<u8>,
+    cfb: bool,
 }
 
 impl AesCipher {
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
-        // AES supports 128, 192, or 256-bit keys (16, 24, or 32 bytes)
+        Self::new_with_mode(key, iv, "ctr")
+    }
+
+    pub fn new_with_mode(key: &[u8], iv: &[u8], mode: &str) -> Result<Self> {
         match key.len() {
             16 | 24 | 32 => {}
             len => {
@@ -472,83 +455,131 @@ impl AesCipher {
         Ok(AesCipher {
             key: key.to_vec(),
             iv: iv.to_vec(),
+            cfb: mode.eq_ignore_ascii_case("cfb"),
         })
     }
 
-    /// Decrypt using AES-CTR mode
-    ///
-    /// FreeARC uses LibTomCrypt which increments the entire 16-byte block as a
-    /// little-endian counter, so we use Ctr128LE (full block counter for AES).
+    /// Decrypt using AES-CTR (Ctr128LE, matching LibTomCrypt/7-Zip/FreeARC) or AES-CFB
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        use aes::cipher::{KeyIvInit, StreamCipher};
+        use aes::cipher::{AsyncStreamCipher, KeyIvInit, StreamCipher};
         use crypto_common::generic_array::GenericArray;
-        use ctr::Ctr128LE; // Full 128-bit block counter for AES (16-byte block)
+        use ctr::Ctr128LE;
 
         let mut buffer = ciphertext.to_vec();
 
-        // Create cipher instance based on key length
-        // Using Ctr128LE for LibTomCrypt/FreeARC compatibility
-        match self.key.len() {
-            16 => {
-                use aes::Aes128;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes128>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
+        if self.cfb {
+            match self.key.len() {
+                16 => {
+                    let cipher = cfb_mode::Decryptor::<aes::Aes128>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.decrypt(&mut buffer);
+                }
+                24 => {
+                    let cipher = cfb_mode::Decryptor::<aes::Aes192>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.decrypt(&mut buffer);
+                }
+                32 => {
+                    let cipher = cfb_mode::Decryptor::<aes::Aes256>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.decrypt(&mut buffer);
+                }
+                _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
             }
-            24 => {
-                use aes::Aes192;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes192>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
+        } else {
+            match self.key.len() {
+                16 => {
+                    let mut cipher = Ctr128LE::<aes::Aes128>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                24 => {
+                    let mut cipher = Ctr128LE::<aes::Aes192>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                32 => {
+                    let mut cipher = Ctr128LE::<aes::Aes256>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
             }
-            32 => {
-                use aes::Aes256;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes256>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
-            }
-            _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
         }
 
         Ok(buffer)
     }
 
-    /// Encrypt using AES-CTR mode
+    /// Encrypt using AES-CTR or AES-CFB
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        use aes::cipher::{KeyIvInit, StreamCipher};
+        use aes::cipher::{AsyncStreamCipher, KeyIvInit, StreamCipher};
         use crypto_common::generic_array::GenericArray;
-        use ctr::Ctr128LE; // Full 128-bit block counter for AES
+        use ctr::Ctr128LE;
 
         let mut buffer = plaintext.to_vec();
 
-        // Create cipher instance based on key length
-        // Using Ctr128LE for LibTomCrypt/FreeARC compatibility
-        match self.key.len() {
-            16 => {
-                use aes::Aes128;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes128>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
+        if self.cfb {
+            match self.key.len() {
+                16 => {
+                    let cipher = cfb_mode::Encryptor::<aes::Aes128>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.encrypt(&mut buffer);
+                }
+                24 => {
+                    let cipher = cfb_mode::Encryptor::<aes::Aes192>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.encrypt(&mut buffer);
+                }
+                32 => {
+                    let cipher = cfb_mode::Encryptor::<aes::Aes256>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.encrypt(&mut buffer);
+                }
+                _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
             }
-            24 => {
-                use aes::Aes192;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes192>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
+        } else {
+            match self.key.len() {
+                16 => {
+                    let mut cipher = Ctr128LE::<aes::Aes128>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                24 => {
+                    let mut cipher = Ctr128LE::<aes::Aes192>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                32 => {
+                    let mut cipher = Ctr128LE::<aes::Aes256>::new(
+                        GenericArray::from_slice(&self.key),
+                        GenericArray::from_slice(&self.iv),
+                    );
+                    cipher.apply_keystream(&mut buffer);
+                }
+                _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
             }
-            32 => {
-                use aes::Aes256;
-                let key = GenericArray::from_slice(&self.key);
-                let iv = GenericArray::from_slice(&self.iv);
-                let mut cipher = Ctr128LE::<Aes256>::new(key, iv);
-                cipher.apply_keystream(&mut buffer);
-            }
-            _ => return Err(anyhow!("Invalid AES key length: {}", self.key.len())),
         }
 
         Ok(buffer)
@@ -635,62 +666,33 @@ impl CascadedDecryptor {
     /// quick verification of the password without attempting decryption.
     /// The check code is derived alongside the key using PBKDF2-HMAC-SHA512.
     fn verify_password(enc_info: &EncryptionInfo, password: &str) -> Result<bool> {
-        // If no check code or salt is provided, skip verification
         let (check_code, salt) = match (&enc_info.code, &enc_info.salt) {
             (Some(code), Some(salt)) => (code, salt),
-            _ => {
-                eprintln!("No check code or salt available - skipping password verification");
-                return Ok(true);
-            }
+            _ => return Ok(true),
         };
 
         let check_code_size = check_code.len();
         if check_code_size == 0 {
-            eprintln!("Empty check code - skipping password verification");
             return Ok(true);
         }
 
-        // Derive key + check_code bytes using PBKDF2-HMAC-SHA512
-        // FreeARC uses: pbkdf2Hmac password salt numIterations (keySize+checkCodeSize)
         let total_size = enc_info.key_size + check_code_size;
 
         use pbkdf2::pbkdf2_hmac;
         use sha2::Sha512;
 
-        // Get password bytes - handle :f flag for UTF-8 vs Latin-1 encoding
+        // FreeARC password encoding: UTF-8 with :f, Latin-1 (low byte per char) without :f.
         let password_bytes = if enc_info.fixed {
-            // With :f flag, password is UTF-8 encoded
             password.as_bytes().to_vec()
         } else {
-            // Without :f flag, password is Latin-1 (raw bytes)
-            // For ASCII passwords, this is the same as UTF-8
             password.chars().map(|c| c as u8).collect::<Vec<u8>>()
         };
 
         let mut derived = vec![0u8; total_size];
         pbkdf2_hmac::<Sha512>(&password_bytes, salt, enc_info.iterations, &mut derived);
 
-        // The check code is the last check_code_size bytes of the derived data
         let derived_check_code = &derived[enc_info.key_size..];
-
-        eprintln!("Password verification:");
-        eprintln!(
-            "  Salt (first 8 bytes): {:02x?}",
-            &salt[..salt.len().min(8)]
-        );
-        eprintln!("  Iterations: {}", enc_info.iterations);
-        eprintln!("  Key size: {} bytes", enc_info.key_size);
-        eprintln!("  Check code size: {} bytes", check_code_size);
-        eprintln!("  Expected check code: {:02x?}", check_code);
-        eprintln!("  Derived check code: {:02x?}", derived_check_code);
-
-        if derived_check_code == check_code.as_slice() {
-            eprintln!("  Password verification: SUCCESS");
-            Ok(true)
-        } else {
-            eprintln!("  Password verification: FAILED - wrong password");
-            Ok(false)
-        }
+        Ok(derived_check_code == check_code.as_slice())
     }
 
     /// Create a cascaded decryptor from encryption info and password
@@ -699,52 +701,43 @@ impl CascadedDecryptor {
             return Ok(CascadedDecryptor { ciphers: vec![] });
         }
 
-        // Verify password first
         if !Self::verify_password(enc_info, password)? {
             return Err(CryptoError::InvalidPassword.into());
         }
 
         let mut ciphers: Vec<Box<dyn CipherOp>> = vec![];
-
-        // Use parsed parameters from encryption info
         let salt = enc_info.salt.as_ref().map(|s| s.as_slice());
 
-        // Get password bytes - handle :f flag for UTF-8 vs Latin-1 encoding
-        // Must be consistent with verify_password
         let password_bytes = if enc_info.fixed {
-            // With :f flag, password is UTF-8 encoded
             password.as_bytes().to_vec()
         } else {
-            // Without :f flag, password is Latin-1 (raw bytes)
-            // For ASCII passwords, this is the same as UTF-8
             password.chars().map(|c| c as u8).collect::<Vec<u8>>()
         };
 
-        // Derive key using PBKDF2-HMAC-SHA512 with correct password encoding
         use pbkdf2::pbkdf2_hmac;
         use sha2::Sha512;
 
         let salt_bytes = salt.unwrap_or(&[]);
-        let mut key = vec![0u8; enc_info.key_size];
-        pbkdf2_hmac::<Sha512>(&password_bytes, salt_bytes, enc_info.iterations, &mut key);
+        let mut raw_key = vec![0u8; enc_info.key_size];
+        pbkdf2_hmac::<Sha512>(&password_bytes, salt_bytes, enc_info.iterations, &mut raw_key);
 
-        eprintln!("Derived encryption key:");
-        eprintln!("  Key size: {} bytes", key.len());
-        eprintln!("  Key (first 16 bytes): {:02x?}", &key[..key.len().min(16)]);
+        // Without `:f`, FreeARC's C++ ENCRYPTION_METHOD decoded the hex-encoded
+        // key using `buggy_decode16` (mapping hex 'a'..'f' to 0..5).
+        let key = if enc_info.fixed {
+            raw_key
+        } else {
+            apply_buggy_hex_roundtrip(&raw_key)
+        };
 
-        // Get IV from encryption info (required for FreeARC)
         let iv = enc_info
             .iv
             .as_ref()
             .ok_or_else(|| anyhow!("No IV provided in encryption parameters"))?;
 
-        eprintln!("IV: {:02x?}", iv);
-
         for algo in &enc_info.algorithms {
             let cipher: Box<dyn CipherOp> = match algo {
                 CipherAlgorithm::None => continue,
                 CipherAlgorithm::Blowfish => {
-                    // Blowfish uses 8-byte IV
                     let blowfish_iv = if iv.len() >= 8 {
                         iv[..8].to_vec()
                     } else {
@@ -753,61 +746,34 @@ impl CascadedDecryptor {
                             iv.len()
                         ));
                     };
-
-                    eprintln!(
-                        "Blowfish decrypt: key_size={}, iv_len={}, iterations={}",
-                        key.len(),
-                        blowfish_iv.len(),
-                        enc_info.iterations
-                    );
-                    Box::new(BlowfishCipher::new(&key, &blowfish_iv)?)
+                    Box::new(BlowfishCipher::new_with_mode(
+                        &key,
+                        &blowfish_iv,
+                        &enc_info.mode,
+                    )?)
                 }
                 CipherAlgorithm::AES => {
-                    // AES uses 16-byte IV
                     if iv.len() != 16 {
                         return Err(anyhow!("AES requires 16-byte IV, got {} bytes", iv.len()));
                     }
-
-                    eprintln!(
-                        "AES decrypt: key_size={}, iv_len={}, iterations={}",
-                        key.len(),
-                        iv.len(),
-                        enc_info.iterations
-                    );
-                    Box::new(AesCipher::new(&key, iv)?)
+                    Box::new(AesCipher::new_with_mode(&key, iv, &enc_info.mode)?)
                 }
                 CipherAlgorithm::Twofish => {
-                    // Twofish uses 16-byte IV
                     if iv.len() != 16 {
                         return Err(anyhow!(
                             "Twofish requires 16-byte IV, got {} bytes",
                             iv.len()
                         ));
                     }
-
-                    eprintln!(
-                        "Twofish decrypt: key_size={}, iv_len={}, iterations={}",
-                        key.len(),
-                        iv.len(),
-                        enc_info.iterations
-                    );
                     Box::new(TwofishCipher::new(&key, iv)?)
                 }
                 CipherAlgorithm::Serpent => {
-                    // Serpent uses 16-byte IV
                     if iv.len() != 16 {
                         return Err(anyhow!(
                             "Serpent requires 16-byte IV, got {} bytes",
                             iv.len()
                         ));
                     }
-
-                    eprintln!(
-                        "Serpent decrypt: key_size={}, iv_len={}, iterations={}",
-                        key.len(),
-                        iv.len(),
-                        enc_info.iterations
-                    );
                     Box::new(SerpentCipher::new(&key, iv)?)
                 }
             };
@@ -902,6 +868,59 @@ pub fn create_decryptor(
 ) -> Result<CascadedDecryptor> {
     let enc_info = EncryptionInfo::from_method_string(method_string, crypto_flags)?;
     CascadedDecryptor::new(&enc_info, password)
+}
+
+/// Derived key/IV/mode for streaming decryption of a single FreeARC cipher spec.
+pub struct DerivedCipherParams {
+    pub algorithm: CipherAlgorithm,
+    pub mode: String,
+    pub key: Vec<u8>,
+    pub iv: Vec<u8>,
+}
+
+/// Parse a single FreeARC encryption spec, verify its password check code, and
+/// return the exact derived key/IV ready for streaming decryption.
+pub fn derive_cipher_params(method: &str, password: &str) -> Result<DerivedCipherParams> {
+    let enc_info = EncryptionInfo::from_method_string(method, None)?;
+    if enc_info.algorithms.len() != 1 {
+        return Err(anyhow!(
+            "Streaming decryption expects a single cipher per stage, got {}",
+            method
+        ));
+    }
+    if !CascadedDecryptor::verify_password(&enc_info, password)? {
+        return Err(CryptoError::InvalidPassword.into());
+    }
+
+    let password_bytes = if enc_info.fixed {
+        password.as_bytes().to_vec()
+    } else {
+        password.chars().map(|c| c as u8).collect::<Vec<u8>>()
+    };
+
+    use pbkdf2::pbkdf2_hmac;
+    use sha2::Sha512;
+
+    let salt_bytes = enc_info.salt.as_deref().unwrap_or(&[]);
+    let mut raw_key = vec![0u8; enc_info.key_size];
+    pbkdf2_hmac::<Sha512>(&password_bytes, salt_bytes, enc_info.iterations, &mut raw_key);
+
+    let key = if enc_info.fixed {
+        raw_key
+    } else {
+        apply_buggy_hex_roundtrip(&raw_key)
+    };
+
+    let iv = enc_info
+        .iv
+        .ok_or_else(|| anyhow!("No IV provided in encryption parameters"))?;
+
+    Ok(DerivedCipherParams {
+        algorithm: enc_info.algorithms[0],
+        mode: enc_info.mode,
+        key,
+        iv,
+    })
 }
 
 /// Decrypt data in the decompression pipeline

@@ -152,23 +152,78 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Verify integrity of every block/file without writing to disk.
-    /// Returns `(file_count, total_uncompressed_bytes)`.
-    pub fn verify_all(&mut self) -> Result<(usize, u64)> {
+    /// Stream-extract every entry directly to `dest_dir`, invoking `on_progress`
+    /// as each file finishes. Uses constant-memory streaming pipelines for large
+    /// FreeArc solid blocks.
+    pub fn extract_to_dir<F>(&mut self, dest_dir: &std::path::Path, mut on_progress: F) -> Result<usize>
+    where
+        F: FnMut(ExtractProgress),
+    {
         match self {
+            Self::FreeArc(r) => {
+                let (count, _) = r.process_all_streaming(Some(dest_dir), on_progress)?;
+                Ok(count)
+            }
+            Self::ArcMax(_) | Self::SeaArc(_) => {
+                let mut count = 0usize;
+                self.extract_all(|progress, is_dir, data| {
+                    let safe_rel = sanitize_entry_path(&progress.path)?;
+                    let dest = dest_dir.join(safe_rel);
+                    if is_dir {
+                        std::fs::create_dir_all(&dest)?;
+                    } else {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&dest, &data)?;
+                        count += 1;
+                    }
+                    on_progress(progress);
+                    Ok(())
+                })?;
+                Ok(count)
+            }
+        }
+    }
+
+    /// Verify integrity of every block/file without writing to disk, invoking
+    /// `on_progress` as each file finishes. Uses constant-memory streaming
+    /// pipelines for large FreeArc solid blocks.
+    pub fn verify_with_progress<F>(&mut self, mut on_progress: F) -> Result<(usize, u64)>
+    where
+        F: FnMut(ExtractProgress),
+    {
+        match self {
+            Self::FreeArc(r) => r.process_all_streaming(None, on_progress),
             Self::ArcMax(r) => {
                 let mut count = 0usize;
                 let mut bytes = 0u64;
                 r.extract_all(|p, _| -> Result<()> {
                     count += 1;
                     bytes += p.file_bytes;
+                    on_progress(p);
                     Ok(())
                 })?;
                 Ok((count, bytes))
             }
-            Self::FreeArc(r) => r.verify_all(),
-            Self::SeaArc(r) => r.verify_all(),
+            Self::SeaArc(r) => {
+                let mut count = 0usize;
+                let mut bytes = 0u64;
+                r.extract_all_with_callback(|p, _| {
+                    count += 1;
+                    bytes += p.file_bytes;
+                    on_progress(p);
+                    Ok(())
+                })?;
+                Ok((count, bytes))
+            }
         }
+    }
+
+    /// Verify integrity of every block/file without writing to disk.
+    /// Returns `(file_count, total_uncompressed_bytes)`.
+    pub fn verify_all(&mut self) -> Result<(usize, u64)> {
+        self.verify_with_progress(|_| {})
     }
 }
 
