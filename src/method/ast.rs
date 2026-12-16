@@ -4,7 +4,7 @@ use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions, FloatXorOptions,
-    LpcOptions, RawBayerOptions, RowFilterOptions,
+    GlbNormalMode, GlbOptions, LpcOptions, RawBayerOptions, RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -59,6 +59,8 @@ pub enum Method {
     FloatXor(FloatXorOptions),
     /// LPC audio predictor (16-bit LE PCM).
     Lpc(LpcOptions),
+    /// glTF 2.0 binary (`.glb`) topology-aware mesh & attribute pre-compression filter.
+    Glb(GlbOptions),
     /// Sentinel for the archive writer: resolve the best method per-file at
     /// write time via the filetype router. Never stored in a block header.
     Auto,
@@ -287,6 +289,19 @@ impl fmt::Display for Method {
                 opts.stride
             ),
             Method::Lpc(opts) => write!(f, "lpc:{}", opts.max_order),
+            Method::Glb(opts) => {
+                f.write_str("glb")?;
+                if opts.reorder {
+                    f.write_str(":reorder")?;
+                }
+                if opts.fast {
+                    f.write_str(":fast")?;
+                }
+                if opts.normal_mode == GlbNormalMode::Off {
+                    f.write_str(":nrm=off")?;
+                }
+                Ok(())
+            }
             Method::Auto => f.write_str("auto"),
         }
     }
@@ -598,7 +613,15 @@ impl Method {
                 })
                 .unwrap_or_default(),
 
-            // ── Blocked / Auto / AMXF / ARM64 ────────────────────────────────
+            // ── Blocked / Auto / AMXF / ARM64 / GLB ──────────────────────────
+            Method::Glb(_) => cap!(
+                comp = 80,
+                decomp = 300,
+                ratio = 75,
+                min = 4096,
+                mem = 64,
+                par = false
+            ),
             Method::BcjArm64(_) => cap!(
                 comp = 1_200,
                 decomp = 1_200,

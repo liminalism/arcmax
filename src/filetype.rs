@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use crate::codec::filters::{AmxfMode, AmxfOptions, DeltaOptions, DispackOptions, RawBayerOptions};
+use crate::codec::filters::{
+    AmxfMode, AmxfOptions, DeltaOptions, DispackOptions, GlbOptions, RawBayerOptions,
+};
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
 use crate::codec::ppmd::PpmdOptions;
@@ -120,6 +122,9 @@ pub enum FileTypeHint {
 
     /// Mixed game/distribution containers with selectively compressed entries (`.wad`, `.client`, `.ucas`, `.pak`, `.whl`).
     MixedContainer,
+
+    /// Binary glTF 2.0 3D models (`.glb`, magic `glTF\x02\x00\x00\x00`).
+    GlbModel,
 
     /// General binary without a known beneficial filter
     Binary,
@@ -251,6 +256,9 @@ pub fn detect_by_extension(filename: &str) -> FileTypeHint {
         // ── Mixed containers (partially compressed game/wheel packages) ───────
         "wad" | "client" | "ucas" | "pak" | "whl" => FileTypeHint::MixedContainer,
 
+        // ── 3D glTF binary models ────────────────────────────────────────────
+        "glb" => FileTypeHint::GlbModel,
+
         // ── Uncompressed bundle archives ──────────────────────────────────────
         // .deb and .rpm are technically ar/cpio containers with possibly-compressed
         // payloads, but the outer container is uncompressed — SREP can still find
@@ -280,6 +288,10 @@ pub fn detect_by_magic(header: &[u8]) -> FileTypeHint {
 
     // 8-byte signatures
     if header.len() >= 8 {
+        // glTF 2.0 binary (`.glb`) — "glTF" + LE u32 version 2
+        if &header[..8] == b"glTF\x02\x00\x00\x00" {
+            return FileTypeHint::GlbModel;
+        }
         // ArcMax native archive
         if &header[..8] == b"ARCMAX\x01\x00" {
             return FileTypeHint::ArcmaxArchive;
@@ -760,6 +772,12 @@ pub fn suggest_pipeline(hint: FileTypeHint, cfg: &SuggestionConfig) -> Method {
         // Mixed containers (.wad, .ucas, .pak, .whl) -> AMXF pass-through container framer
         FileTypeHint::MixedContainer => Method::Pipeline(vec![
             Method::Amxf(AmxfOptions::with_mode(AmxfMode::Container)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // Topology-aware glTF 2.0 mesh & attribute filter before entropy coder.
+        FileTypeHint::GlbModel => Method::Pipeline(vec![
+            Method::Glb(GlbOptions::default()),
             cfg.default_codec.clone(),
         ]),
 

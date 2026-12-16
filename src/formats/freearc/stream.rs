@@ -1632,7 +1632,7 @@ impl<R: Read> Read for Blocked4x4StreamReader<R> {
 // Streaming Zstd Read adapter (`mzstd::DecoderSessionOwned`, bounded 64 KiB)
 // ============================================================================
 
-#[cfg(feature = "zstd")]
+#[cfg(feature = "zstd-decode")]
 struct ZstdStreamReader<R: Read> {
     inner: R,
     session: mzstd::DecoderSessionOwned,
@@ -1642,7 +1642,7 @@ struct ZstdStreamReader<R: Read> {
     in_eof: bool,
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(feature = "zstd-decode")]
 impl<R: Read> ZstdStreamReader<R> {
     fn new(inner: R) -> Self {
         Self {
@@ -1656,7 +1656,7 @@ impl<R: Read> ZstdStreamReader<R> {
     }
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(feature = "zstd-decode")]
 impl<R: Read> Read for ZstdStreamReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
@@ -2000,7 +2000,7 @@ pub fn can_stream_pipeline(compressors: &[CodecSpec], encryption: &[CodecSpec]) 
             | "bcj_x86" | "rep" | "ppmd" | "tor" | "tornado" | "grzip" | "dict" | "mm"
             | "tta" | "lzp" | "4x4" | "xz" => {}
             "zstd" | "zst" => {
-                #[cfg(not(feature = "zstd"))]
+                #[cfg(not(feature = "zstd-decode"))]
                 return false;
             }
             "lz4" => {
@@ -2070,14 +2070,14 @@ fn wrap_read_stage<'a>(
         )?)),
         "xz" => Ok(Box::new(XzStreamReader::new(reader))),
         "zstd" | "zst" => {
-            #[cfg(feature = "zstd")]
+            #[cfg(feature = "zstd-decode")]
             {
                 Ok(Box::new(ZstdStreamReader::new(reader)))
             }
-            #[cfg(not(feature = "zstd"))]
+            #[cfg(not(feature = "zstd-decode"))]
             {
                 let _ = reader;
-                bail!("Zstd streaming requires the 'zstd' feature")
+                bail!("Zstd streaming requires the 'zstd-decode' or 'zstd' feature")
             }
         }
         "lz4" => {

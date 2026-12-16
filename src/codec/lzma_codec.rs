@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +17,7 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct SpillBuffer {
     inline: Vec<u8>,
-    file: Option<(PathBuf, File)>,
+    file: Option<(PathBuf, BufWriter<File>)>,
 }
 
 impl SpillBuffer {
@@ -40,11 +40,12 @@ impl SpillBuffer {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(mut f) => {
-                    f.write_all(&self.inline)?;
+                Ok(f) => {
+                    let mut w = BufWriter::with_capacity(STREAM_BUF_SIZE, f);
+                    w.write_all(&self.inline)?;
                     self.inline.clear();
                     self.inline.shrink_to_fit();
-                    self.file = Some((path, f));
+                    self.file = Some((path, w));
                     return Ok(());
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -58,7 +59,9 @@ impl SpillBuffer {
     }
 
     fn copy_to(&mut self, output: &mut dyn Write) -> io::Result<u64> {
-        if let Some((_, ref mut f)) = self.file {
+        if let Some((_, ref mut w)) = self.file {
+            w.flush()?;
+            let f = w.get_mut();
             f.seek(SeekFrom::Start(0))?;
             let mut total = 0u64;
             let mut buf = vec![0u8; STREAM_BUF_SIZE];

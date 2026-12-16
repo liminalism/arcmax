@@ -1,4 +1,5 @@
 //! Integration tests for the unified `AMXF` filter specification and `AMX2` SFX workflow.
+#![cfg(feature = "filters-encode")]
 
 use std::io::Cursor;
 use std::path::PathBuf;

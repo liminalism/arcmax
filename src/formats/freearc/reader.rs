@@ -1,4 +1,7 @@
-use crate::codec::filters::{BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions, Filter};
+use crate::codec::filters::{
+    AmxfFilter, AmxfOptions, BcjArm64Filter, BcjArm64Options, BcjX86Filter, BcjX86Options,
+    DispackFilter, DispackOptions, Filter, GlbFilter, GlbOptions,
+};
 use crate::codec::traits::Codec;
 use crate::codec::{XzCodec, XzOptions};
 use crate::core::crypto::{CascadedDecryptor, EncryptionInfo};
@@ -1523,18 +1526,42 @@ fn decompress_stage(
             Ok(out)
         }
         "dispack" | "dispack070" => decompress_dispack_native(data, &codec.params, expected_size),
+        "arm64" | "aarch64" | "bcj_arm64" => {
+            let mut filter = BcjArm64Filter::new(BcjArm64Options::default());
+            let mut out = Vec::with_capacity(data.len());
+            filter
+                .decode(data, &mut out)
+                .map_err(|e| anyhow!("ARM64 BCJ decode failed: {e}"))?;
+            Ok(out)
+        }
+        "glb" | "gltf" => {
+            let mut filter = GlbFilter::new(GlbOptions::default());
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len() * 2));
+            filter
+                .decode(data, &mut out)
+                .map_err(|e| anyhow!("GLB decode failed: {e}"))?;
+            Ok(out)
+        }
+        "amxf" => {
+            let mut filter = AmxfFilter::new(AmxfOptions::default());
+            let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len() * 2));
+            filter
+                .decode(data, &mut out)
+                .map_err(|e| anyhow!("AMXF decode failed: {e}"))?;
+            Ok(out)
+        }
         "4x4" => decompress_4x4_native(data, &codec.params, password),
         "zstd" => {
-            #[cfg(feature = "zstd")]
+            #[cfg(feature = "zstd-decode")]
             {
                 mzstd::Decompressor::default()
                     .decompress(data)
                     .map_err(|e| anyhow!("Zstd decode failed: {e}"))
             }
-            #[cfg(not(feature = "zstd"))]
+            #[cfg(not(feature = "zstd-decode"))]
             {
                 let _ = data;
-                bail!("Zstd decompression requires the 'zstd' feature")
+                bail!("Zstd decompression requires the 'zstd-decode' or 'zstd' feature")
             }
         }
         "lz4" => {

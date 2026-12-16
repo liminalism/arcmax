@@ -159,6 +159,18 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         mtime_nanos: u32,
         permissions: u32,
     ) -> Result<()> {
+        #[cfg(feature = "glb-encode")]
+        let canonical_owned: Option<Vec<u8>> = if method_has_glb_reorder(&self.default_method)
+            && data.len() >= 20
+            && &data[..8] == b"glTF\x02\x00\x00\x00"
+        {
+            Some(crate::codec::filters::glb::canonicalize_glb(data))
+        } else {
+            None
+        };
+        #[cfg(feature = "glb-encode")]
+        let data: &[u8] = canonical_owned.as_deref().unwrap_or(data);
+
         if self.dedup {
             let hash = *blake3::hash(data).as_bytes();
 
@@ -541,5 +553,15 @@ struct MethodDisplay<'a>(&'a Method);
 impl<'a> fmt::Display for MethodDisplay<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.0, f)
+    }
+}
+
+#[cfg(feature = "glb-encode")]
+fn method_has_glb_reorder(method: &Method) -> bool {
+    match method {
+        Method::Glb(opts) => opts.reorder,
+        Method::Pipeline(stages) => stages.iter().any(method_has_glb_reorder),
+        Method::Blocked(b) => method_has_glb_reorder(&b.inner),
+        _ => false,
     }
 }

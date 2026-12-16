@@ -22,6 +22,7 @@ exclude = [
 [features]
 default = [
     "cli",
+    "glb",
     "filters-encode",
     "ooxml",
     "mmap",
@@ -33,14 +34,18 @@ default = [
     "deflate",
     "tar-zst",
 ]
-cli = ["dep:walkdir", "filters-encode"]
+cli = ["dep:walkdir", "filters-encode", "glb"]
+glb-decode = []
+glb-encode = ["glb-decode"]
+glb = ["glb-encode"]
 filters-encode = []
-sfx-stub = ["zstd", "argon2"]
+sfx-stub = ["glb-decode", "zstd-decode", "argon2"]
 sfx-gui = ["sfx-stub", "dep:liminalkit"]
 ooxml = ["dep:zip"]
 mmap = ["dep:memmap2"]
 argon2 = ["dep:argon2"]
-zstd = ["dep:mzstd"]
+zstd-decode = ["dep:mzstd"]
+zstd = ["zstd-decode", "mzstd?/compression"]
 brotli = ["dep:brotli"]
 snappy = ["dep:snap"]
 lz4 = ["dep:lz4_flex"]
@@ -67,7 +72,7 @@ rand = "0.9"
 flate2 = { version = "1", optional = true, default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.11", optional = true }
 ppmd-rust = "1.6"
-mzstd = { version = "0.2", optional = true }
+mzstd = { version = "0.2", optional = true, default-features = false, features = ["decompression", "std"] }
 lzma-rust2 = "0.1"
 brotli = { version = "8", optional = true, default-features = false, features = ["std"] }
 snap = { version = "1", optional = true }
@@ -124,7 +129,7 @@ strip = "none"
 [profile.sfx]
 inherits = "release"
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = "symbols"

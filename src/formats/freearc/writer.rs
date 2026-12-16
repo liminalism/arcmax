@@ -1,6 +1,7 @@
 use crate::codec::filters::{
-    compress_freearc_delta_stream, BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions,
-    Filter, DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
+    compress_freearc_delta_stream, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter,
+    BcjArm64Options, BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions, Filter,
+    GlbFilter, GlbNormalMode, GlbOptions, DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
 };
 use crate::codec::traits::Codec;
 use crate::codec::{
@@ -169,6 +170,18 @@ impl<W: Write + Seek> FreeArcWriter<W> {
     }
 
     fn add_file_with_time_inner(&mut self, path: &str, data: &[u8], mtime_unix: u32) -> Result<()> {
+        #[cfg(feature = "glb-encode")]
+        let canonical_owned: Option<Vec<u8>> = if compression_has_glb_reorder(&self.options.compression)
+            && data.len() >= 20
+            && &data[..8] == b"glTF\x02\x00\x00\x00"
+        {
+            Some(crate::codec::filters::glb::canonicalize_glb(data))
+        } else {
+            None
+        };
+        #[cfg(feature = "glb-encode")]
+        let data: &[u8] = canonical_owned.as_deref().unwrap_or(data);
+
         let normalized = path.replace('\\', "/");
         let normalized = normalized.trim_start_matches('/');
         if normalized.is_empty() {
@@ -932,6 +945,28 @@ fn compress_freearc_stage(
             Ok((out, "exe".to_string()))
         }
         "dispack" | "dispack070" => compress_freearc_dispack_stage(data, &spec.params),
+        "arm64" | "aarch64" | "bcj_arm64" => {
+            let mut filter = BcjArm64Filter::new(BcjArm64Options::default());
+            let mut out = Vec::with_capacity(data.len());
+            filter
+                .encode(data, &mut out)
+                .map_err(|e| anyhow!("ARM64 BCJ encode failed: {e}"))?;
+            Ok((out, "arm64".to_string()))
+        }
+        "glb" | "gltf" => compress_freearc_glb_stage(data, &spec.params),
+        "amxf" => {
+            let mode = spec
+                .params
+                .first()
+                .and_then(|p| AmxfMode::parse(p))
+                .unwrap_or(AmxfMode::Auto);
+            let mut filter = AmxfFilter::new(AmxfOptions::with_mode(mode));
+            let mut out = Vec::with_capacity(data.len());
+            filter
+                .encode(data, &mut out)
+                .map_err(|e| anyhow!("AMXF encode failed: {e}"))?;
+            Ok((out, format!("amxf:{mode}")))
+        }
         "mm" => compress_freearc_mm_stage(data, &spec.params),
         "tta" => compress_freearc_tta_stage(data, &spec.params),
         "delta" => {
@@ -1492,6 +1527,48 @@ fn compress_freearc_dispack_stage(data: &[u8], params: &[String]) -> Result<(Vec
     }
 
     Ok((out, "dispack".to_string()))
+}
+
+#[cfg(feature = "glb-encode")]
+fn compression_has_glb_reorder(compression: &str) -> bool {
+    parse_codec_chain(compression).iter().any(|spec| {
+        matches!(spec.name.as_str(), "glb" | "gltf")
+            && spec
+                .params
+                .iter()
+                .any(|p| matches!(p.to_ascii_lowercase().as_str(), "reorder" | "r" | "canon"))
+    })
+}
+
+fn compress_freearc_glb_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
+    let mut opts = GlbOptions::default();
+    let mut canonical = String::from("glb");
+    for param in params {
+        match param.to_ascii_lowercase().as_str() {
+            "reorder" | "r" | "canon" => opts.reorder = true,
+            "exact" | "lossless" => opts.reorder = false,
+            "fast" | "f" => opts.fast = true,
+            "max" => opts.fast = false,
+            "nrm=auto" | "normal=auto" => opts.normal_mode = GlbNormalMode::Auto,
+            "nrm=off" | "normal=off" | "nonrm" => opts.normal_mode = GlbNormalMode::Off,
+            other => bail!("unknown glb parameter: {other}"),
+        }
+    }
+    if opts.reorder {
+        canonical.push_str(":reorder");
+    }
+    if opts.fast {
+        canonical.push_str(":fast");
+    }
+    if opts.normal_mode == GlbNormalMode::Off {
+        canonical.push_str(":nrm=off");
+    }
+    let mut filter = GlbFilter::new(opts);
+    let mut out = Vec::with_capacity(data.len());
+    filter
+        .encode(data, &mut out)
+        .map_err(|e| anyhow!("GLB encode failed: {e}"))?;
+    Ok((out, canonical))
 }
 
 fn compress_freearc_mm_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {

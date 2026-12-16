@@ -19,13 +19,13 @@ impl ZstdCodec {
     }
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(any(feature = "zstd", feature = "zstd-decode"))]
 struct CountingReader<R> {
     inner: R,
     bytes: u64,
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(any(feature = "zstd", feature = "zstd-decode"))]
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -34,13 +34,13 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(any(feature = "zstd", feature = "zstd-decode"))]
 struct CountingWriter<W> {
     inner: W,
     bytes: u64,
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(any(feature = "zstd", feature = "zstd-decode"))]
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
@@ -111,13 +111,13 @@ impl Codec for ZstdCodec {
         {
             let _ = (input, output);
             Err(ArcError::UnsupportedCodec(
-                "zstd requires the 'zstd' feature".into(),
+                "zstd compression requires the 'zstd' feature".into(),
             ))
         }
     }
 
     fn decompress(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
-        #[cfg(feature = "zstd")]
+        #[cfg(feature = "zstd-decode")]
         {
             use mzstd::Decompressor;
 
@@ -155,11 +155,11 @@ impl Codec for ZstdCodec {
             })
         }
 
-        #[cfg(not(feature = "zstd"))]
+        #[cfg(not(feature = "zstd-decode"))]
         {
             let _ = (input, output);
             Err(ArcError::UnsupportedCodec(
-                "zstd requires the 'zstd' feature".into(),
+                "zstd decompression requires the 'zstd-decode' or 'zstd' feature".into(),
             ))
         }
     }

@@ -4,7 +4,7 @@ use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfMode, AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions,
-    FloatPrecision, FloatXorOptions, LpcOptions, RowFilterOptions,
+    FloatPrecision, FloatXorOptions, GlbNormalMode, GlbOptions, LpcOptions, RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -128,6 +128,7 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "sqltemplate" | "sqlt" => Ok(Method::SqlTemplate),
         "floatxor" | "float-xor" | "float_xor" => parse_floatxor(&params),
         "lpc" => parse_lpc(&params),
+        "glb" | "gltf" => parse_glb(&params),
         "encrypt" | "encryption" => parse_encryption(&name, &params),
         _ => Err(ArcError::InvalidMethod(format!("unknown method: {stage}"))),
     }
@@ -618,6 +619,26 @@ fn parse_bcj_arm64(params: &[&str]) -> Result<Method, ArcError> {
         }
     }
     Ok(Method::BcjArm64(opts))
+}
+
+fn parse_glb(params: &[&str]) -> Result<Method, ArcError> {
+    let mut opts = GlbOptions::default();
+    for param in params {
+        match param.to_ascii_lowercase().as_str() {
+            "reorder" | "r" | "canon" => opts.reorder = true,
+            "exact" | "lossless" => opts.reorder = false,
+            "fast" | "f" => opts.fast = true,
+            "max" => opts.fast = false,
+            "nrm=auto" | "normal=auto" => opts.normal_mode = GlbNormalMode::Auto,
+            "nrm=off" | "normal=off" | "nonrm" => opts.normal_mode = GlbNormalMode::Off,
+            _ => {
+                return Err(ArcError::InvalidMethod(format!(
+                    "unknown glb parameter: {param}"
+                )));
+            }
+        }
+    }
+    Ok(Method::Glb(opts))
 }
 
 fn parse_amxf(default_mode: AmxfMode, params: &[&str]) -> Result<Method, ArcError> {

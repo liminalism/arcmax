@@ -5,6 +5,7 @@ pub mod delta;
 pub mod dispack;
 pub mod float_xor;
 pub mod freearc_delta;
+pub mod glb;
 pub mod lpc;
 pub mod rawbayer;
 pub mod row_filter;
@@ -20,6 +21,7 @@ pub use freearc_delta::{
     compress_freearc_delta_stream, decompress_freearc_delta_stream,
     DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
 };
+pub use glb::{GlbCodec, GlbFilter, GlbNormalMode, GlbOptions};
 pub use lpc::{LpcFilter, LpcOptions};
 pub use rawbayer::{RawBayerFilter, RawBayerOptions};
 pub use row_filter::{RowFilter, RowFilterOptions};

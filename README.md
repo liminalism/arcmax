@@ -60,9 +60,10 @@ arcmax list archive.arc
 # Verify integrity without writing files to disk
 arcmax verify archive.arc
 
-# Create an ArcMax archive (optional multi-volume split, AMXF filters, or Reed-Solomon recovery)
+# Create an ArcMax archive (optional multi-volume split, AMXF / GLB filters, or Reed-Solomon recovery)
 arcmax create out.arc ./folder --method zstd --level 22
 arcmax create weights.arc ./model.safetensors --method safetensors+zstd:3
+arcmax create meshes.arc ./models/ --method glb+zstd:3
 arcmax create bundle.arc ./mixed_dir --method auto
 arcmax create out.arc ./folder --volume 10M --recovery 10
 

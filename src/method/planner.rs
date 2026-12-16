@@ -5,9 +5,9 @@ use crate::codec::filters::{
     FloatXorFilter, LpcFilter, RawBayerFilter, RowFilter,
 };
 use crate::codec::{
-    BlockedCodec, BrotliCodec, Codec, DictCodec, EncryptionCodec, GrzipCodec, Lz4Codec, LzmaCodec,
-    LzpCodec, MmCodec, OoxmlCodec, PpmdCodec, RepCodec, SnappyCodec, SqlTemplateCodec, SrepCodec,
-    TokenDictCodec, TornadoCodec, TtaCodec, XzCodec, ZstdCodec,
+    BlockedCodec, BrotliCodec, Codec, DictCodec, EncryptionCodec, GlbCodec, GrzipCodec, Lz4Codec,
+    LzmaCodec, LzpCodec, MmCodec, OoxmlCodec, PpmdCodec, RepCodec, SnappyCodec, SqlTemplateCodec,
+    SrepCodec, TokenDictCodec, TornadoCodec, TtaCodec, XzCodec, ZstdCodec,
 };
 use crate::error::{ArcError, Result};
 use crate::method::Method;
@@ -178,6 +178,8 @@ pub fn plan_with_context(method: &Method, ctx: &PipelineContext) -> Vec<Stage> {
             Ok(f) => vec![Stage::Filter(Box::new(f))],
             Err(e) => vec![Stage::Unsupported(e.to_string())],
         },
+
+        Method::Glb(opts) => vec![Stage::Codec(Box::new(GlbCodec::new(*opts)))],
 
         Method::Blocked(opts) => vec![Stage::Codec(Box::new(BlockedCodec::new(
             opts.clone(),
