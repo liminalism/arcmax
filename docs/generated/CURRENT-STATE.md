@@ -19,7 +19,7 @@ _(none)_
 
 During the crates.io readiness review, cargo package --allow-dirty --no-verify rejected the versionless liminalkit dependency even with sfx-gui disabled. The package list also selected local tooling artifacts in the dirty checkout. Verify the upload list from a clean checkout after separating or publishing the GUI dependency.
 
-> **Stale** — `watches "Cargo.toml"` was matched by `715ec9b9`, which touched `Cargo.toml`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#optional-gui-dependency-prevents-packaging-the-core-crate).
+> **Stale** — `watches "Cargo.toml"` was matched by `16ab1672`, which touched `Cargo.toml`. See [REVIEW-REQUIRED.md](REVIEW-REQUIRED.md#optional-gui-dependency-prevents-packaging-the-core-crate).
 
 ## Evidence
 

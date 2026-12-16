@@ -13,7 +13,7 @@ What should not be trusted without re-checking: records the build flagged `stale
 
 `verified` · `@arcmax.observation.registry-packaging/1` · observation · **stale** · [Optional GUI dependency prevents packaging the core crate](CURRENT-STATE.md#optional-gui-dependency-prevents-packaging-the-core-crate)
 
-**Cause** — `watches "Cargo.toml"` was matched by `715ec9b9`, which touched `Cargo.toml`.
+**Cause** — `watches "Cargo.toml"` was matched by `16ab1672`, which touched `Cargo.toml`.
 
 ## At risk (0)
 
