@@ -1278,382 +1278,296 @@ fn st4_encode(data: &mut [u8]) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Safe Rust u32 SA-IS BWT forward transform (compatible with StrongBWT_Decode)
+// Safe Rust in-place i32 SA-IS BWT forward transform (compatible with StrongBWT_Decode)
 // ---------------------------------------------------------------------------
 
-struct TypeBits {
-    words: Vec<u64>,
+trait SaisSymbol: Copy + Eq + Ord {
+    fn idx(self) -> usize;
 }
 
-impl TypeBits {
-    fn new(len: usize) -> Self {
-        Self {
-            words: vec![0u64; (len + 63) >> 6],
-        }
-    }
-
+impl SaisSymbol for u8 {
     #[inline(always)]
-    fn get(&self, idx: usize) -> bool {
-        (self.words[idx >> 6] >> (idx & 63)) & 1 != 0
-    }
-
-    #[inline(always)]
-    fn set(&mut self, idx: usize) {
-        self.words[idx >> 6] |= 1u64 << (idx & 63);
-    }
-
-    #[inline(always)]
-    fn is_lms(&self, i: usize) -> bool {
-        i > 0 && self.get(i) && !self.get(i - 1)
+    fn idx(self) -> usize {
+        self as usize
     }
 }
 
-fn fill_buckets(bkt_size: &[u32], bkt: &mut [u32], end: bool) {
-    let mut sum = 0u32;
+impl SaisSymbol for i32 {
+    #[inline(always)]
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+fn fill_buckets_i32(counts: &[i32], bkt: &mut [i32], end: bool) {
+    let mut sum = 0i32;
     if end {
-        for (dst, &cnt) in bkt.iter_mut().zip(bkt_size.iter()) {
-            sum += cnt;
-            *dst = sum;
+        for (&c, b) in counts.iter().zip(bkt.iter_mut()) {
+            sum += c;
+            *b = sum;
         }
     } else {
-        for (dst, &cnt) in bkt.iter_mut().zip(bkt_size.iter()) {
-            *dst = sum;
-            sum += cnt;
+        for (&c, b) in counts.iter().zip(bkt.iter_mut()) {
+            *b = sum;
+            sum += c;
         }
     }
 }
 
-fn sais_u32(s: &[u32], k: usize) -> Vec<u32> {
-    const EMPTY: u32 = u32::MAX;
-    let m = s.len();
-    if m == 0 {
-        return Vec::new();
-    }
-    if m == 1 {
-        return vec![0];
-    }
-    if m == 2 {
-        return vec![1, 0];
-    }
-
-    let mut t = TypeBits::new(m);
-    t.set(m - 1);
-    let mut next_is_s = true;
-    for i in (0..m - 1).rev() {
-        let is_s = s[i] < s[i + 1] || (s[i] == s[i + 1] && next_is_s);
-        if is_s {
-            t.set(i);
-        }
-        next_is_s = is_s;
-    }
-
-    let mut bkt_size = vec![0u32; k];
-    for &ch in s {
-        bkt_size[ch as usize] += 1;
-    }
-    let mut bkt = vec![0u32; k];
-
-    let induce_sort = |sa: &mut [u32], bkt: &mut [u32]| {
-        fill_buckets(&bkt_size, bkt, false);
-        for i in 0..m {
-            let v = sa[i];
-            if v != EMPTY && v > 0 {
-                let j = (v - 1) as usize;
-                if !t.get(j) {
-                    let ch = s[j] as usize;
-                    let dst = bkt[ch] as usize;
-                    sa[dst] = j as u32;
-                    bkt[ch] += 1;
-                }
-            }
-        }
-        fill_buckets(&bkt_size, bkt, true);
-        for i in (0..m).rev() {
-            let v = sa[i];
-            if v != EMPTY && v > 0 {
-                let j = (v - 1) as usize;
-                if t.get(j) {
-                    let ch = s[j] as usize;
-                    bkt[ch] -= 1;
-                    sa[bkt[ch] as usize] = j as u32;
-                }
-            }
-        }
-    };
-
-    let mut sa = vec![EMPTY; m];
-    fill_buckets(&bkt_size, &mut bkt, true);
-    for i in 1..m {
-        if t.is_lms(i) {
-            let ch = s[i] as usize;
-            bkt[ch] -= 1;
-            sa[bkt[ch] as usize] = i as u32;
-        }
-    }
-    induce_sort(&mut sa, &mut bkt);
-
-    let mut n1 = 0usize;
-    for i in 0..m {
-        let pos = sa[i] as usize;
-        if t.is_lms(pos) {
-            sa[n1] = pos as u32;
-            n1 += 1;
-        }
-    }
-    sa[n1..m].fill(EMPTY);
-
-    let mut name = 0u32;
-    let mut prev = EMPTY;
-    for i in 0..n1 {
-        let pos = sa[i] as usize;
-        if prev == EMPTY {
-            prev = pos as u32;
-        } else {
-            let prev_u = prev as usize;
-            let mut diff = false;
-            let mut d = 0usize;
-            loop {
-                if s[pos + d] != s[prev_u + d] || t.get(pos + d) != t.get(prev_u + d) {
-                    diff = true;
-                    break;
-                }
-                if d > 0 && (t.is_lms(pos + d) || t.is_lms(prev_u + d)) {
-                    break;
-                }
-                d += 1;
-            }
-            if diff {
-                name += 1;
-                prev = pos as u32;
-            }
-        }
-        sa[n1 + (pos >> 1)] = name;
-    }
-
-    let mut j = m - 1;
-    for i in (n1..m).rev() {
-        let v = sa[i];
-        if v != EMPTY {
-            sa[j] = v;
-            j -= 1;
-        }
-    }
-
-    let mut sa1 = if (name as usize) + 1 < n1 {
-        sais_u32(&sa[m - n1..m], (name as usize) + 1)
+#[inline(always)]
+fn place_l_entry<S: SaisSymbol>(t: &[S], sa: &mut [i32], bkt: &mut [i32], j: usize) {
+    let c1 = t[j];
+    let val = if j > 0 && t[j - 1] < c1 {
+        !(j as i32)
     } else {
-        let mut direct = vec![0u32; n1];
-        for (idx, &val) in sa[m - n1..m].iter().enumerate() {
-            direct[val as usize] = idx as u32;
-        }
-        direct
+        j as i32
     };
-
-    // Store LMS positions in the free tail of `sa` (`n1 <= m / 2`), avoiding extra allocation.
-    let lms_base = m - n1;
-    let mut lms_idx = 0usize;
-    for i in 1..m {
-        if t.is_lms(i) {
-            sa[lms_base + lms_idx] = i as u32;
-            lms_idx += 1;
-        }
-    }
-    for slot in &mut sa1 {
-        *slot = sa[lms_base + (*slot as usize)];
-    }
-
-    sa.fill(EMPTY);
-    fill_buckets(&bkt_size, &mut bkt, true);
-    for i in (0..n1).rev() {
-        let pos = sa1[i] as usize;
-        let ch = s[pos] as usize;
-        bkt[ch] -= 1;
-        sa[bkt[ch] as usize] = pos as u32;
-    }
-    induce_sort(&mut sa, &mut bkt);
-
-    sa
+    let idx = c1.idx();
+    sa[bkt[idx] as usize] = val;
+    bkt[idx] += 1;
 }
 
-/// Top-level byte-specialized SA-IS reading `&[u8]` directly (zero `Vec<usize>` copy).
-fn sais_u8(data: &[u8]) -> Vec<u32> {
-    const EMPTY: u32 = u32::MAX;
-    let n = data.len();
-    let m = n + 1;
-    if n == 0 {
-        return vec![0];
-    }
-    if n == 1 {
-        return vec![1, 0];
+#[inline(always)]
+fn place_s_entry<S: SaisSymbol>(t: &[S], sa: &mut [i32], bkt: &mut [i32], j: usize) {
+    let c1 = t[j];
+    let val = if j > 0 && t[j - 1] > c1 {
+        !(j as i32)
+    } else {
+        j as i32
+    };
+    let idx = c1.idx();
+    bkt[idx] -= 1;
+    sa[bkt[idx] as usize] = val;
+}
+
+fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Vec<i32>) {
+    let n = t.len();
+    match n {
+        0 => return,
+        1 => {
+            sa[0] = 0;
+            return;
+        }
+        2 => {
+            let first_smaller = t[0] < t[1];
+            sa[0] = i32::from(!first_smaller);
+            sa[1] = i32::from(first_smaller);
+            return;
+        }
+        _ => {}
     }
 
-    let mut t = TypeBits::new(m);
-    t.set(n); // sentinel is S-type; data[n-1] > sentinel so n-1 is L-type (0)
-    let mut next_is_s = false;
+    // Stage 1: count symbols, scatter LMS suffixes, induce LMS order without TypeBits.
+    sa[..n].fill(0);
+    if scratch.len() < k * 2 {
+        scratch.resize(k * 2, 0);
+    }
+    let (counts, bkt) = scratch[..k * 2].split_at_mut(k);
+    counts.fill(0);
+    for &c in t {
+        counts[c.idx()] += 1;
+    }
+
+    fill_buckets_i32(counts, bkt, true);
+    let mut is_s = false;
     for i in (0..n - 1).rev() {
-        let a = data[i];
-        let b = data[i + 1];
-        let is_s = a < b || (a == b && next_is_s);
-        if is_s {
-            t.set(i);
+        let next_is_s = t[i] < t[i + 1] || (t[i] == t[i + 1] && is_s);
+        if is_s && !next_is_s {
+            let p = i + 1;
+            let c = t[p].idx();
+            bkt[c] -= 1;
+            sa[bkt[c] as usize] = p as i32;
         }
-        next_is_s = is_s;
+        is_s = next_is_s;
     }
 
-    let mut bkt_size = [0u32; 257];
-    bkt_size[0] = 1; // virtual sentinel at index n
-    for &b in data {
-        bkt_size[b as usize + 1] += 1;
-    }
-    let mut bkt = [0u32; 257];
-
-    let induce_sort = |sa: &mut [u32], bkt: &mut [u32; 257]| {
-        fill_buckets(&bkt_size, bkt, false);
-        for i in 0..m {
-            let v = sa[i];
-            if v != EMPTY && v > 0 {
-                let j = (v - 1) as usize;
-                if !t.get(j) {
-                    let ch = data[j] as usize + 1;
-                    let dst = bkt[ch] as usize;
-                    sa[dst] = j as u32;
-                    bkt[ch] += 1;
-                }
-            }
-        }
-        fill_buckets(&bkt_size, bkt, true);
-        for i in (0..m).rev() {
-            let v = sa[i];
-            if v != EMPTY && v > 0 {
-                let j = (v - 1) as usize;
-                if t.get(j) {
-                    let ch = data[j] as usize + 1;
-                    bkt[ch] -= 1;
-                    sa[bkt[ch] as usize] = j as u32;
-                }
-            }
-        }
-    };
-
-    let mut sa = vec![EMPTY; m];
-    fill_buckets(&bkt_size, &mut bkt, true);
-    for i in 1..n {
-        if t.is_lms(i) {
-            let ch = data[i] as usize + 1;
-            bkt[ch] -= 1;
-            sa[bkt[ch] as usize] = i as u32;
-        }
-    }
-    // Sentinel at index `n` is always LMS and belongs in bucket 0.
-    bkt[0] -= 1;
-    sa[bkt[0] as usize] = n as u32;
-    induce_sort(&mut sa, &mut bkt);
-
-    let mut n1 = 0usize;
-    for i in 0..m {
-        let pos = sa[i] as usize;
-        if t.is_lms(pos) {
-            sa[n1] = pos as u32;
-            n1 += 1;
-        }
-    }
-    sa[n1..m].fill(EMPTY);
-
-    let ch_at = |idx: usize| -> u16 {
-        if idx < n {
-            data[idx] as u16 + 1
-        } else {
-            0
-        }
-    };
-
-    let mut name = 0u32;
-    let mut prev = EMPTY;
-    for i in 0..n1 {
-        let pos = sa[i] as usize;
-        if prev == EMPTY {
-            prev = pos as u32;
-        } else {
-            let prev_u = prev as usize;
-            let mut diff = false;
-            let mut d = 0usize;
-            loop {
-                if ch_at(pos + d) != ch_at(prev_u + d) || t.get(pos + d) != t.get(prev_u + d) {
-                    diff = true;
-                    break;
-                }
-                if d > 0 && (t.is_lms(pos + d) || t.is_lms(prev_u + d)) {
-                    break;
-                }
-                d += 1;
-            }
-            if diff {
-                name += 1;
-                prev = pos as u32;
-            }
-        }
-        sa[n1 + (pos >> 1)] = name;
-    }
-
-    let mut j = m - 1;
-    for i in (n1..m).rev() {
+    fill_buckets_i32(counts, bkt, false);
+    place_l_entry(t, sa, bkt, n - 1);
+    for i in 0..n {
         let v = sa[i];
-        if v != EMPTY {
-            sa[j] = v;
-            j -= 1;
+        if v > 0 {
+            sa[i] = 0;
+            let j = (v - 1) as usize;
+            if j > 0 {
+                place_l_entry(t, sa, bkt, j);
+            }
+        } else if v < 0 {
+            sa[i] = !v;
         }
     }
 
-    let mut sa1 = if (name as usize) + 1 < n1 {
-        sais_u32(&sa[m - n1..m], (name as usize) + 1)
-    } else {
-        let mut direct = vec![0u32; n1];
-        for (idx, &val) in sa[m - n1..m].iter().enumerate() {
-            direct[val as usize] = idx as u32;
-        }
-        direct
-    };
-
-    // Reuse `sa[m - n1..m]` to map reduced LMS indices back to positions.
-    let lms_base = m - n1;
-    let mut lms_idx = 0usize;
-    for i in 1..m {
-        if t.is_lms(i) {
-            sa[lms_base + lms_idx] = i as u32;
-            lms_idx += 1;
+    fill_buckets_i32(counts, bkt, true);
+    for i in (0..n).rev() {
+        let v = sa[i];
+        if v > 0 {
+            sa[i] = 0;
+            let j = (v - 1) as usize;
+            if j > 0 {
+                place_s_entry(t, sa, bkt, j);
+            }
+        } else if v < 0 {
+            sa[i] = !v;
         }
     }
-    for slot in &mut sa1 {
-        *slot = sa[lms_base + (*slot as usize)];
+
+    let mut m = 0usize;
+    for i in 0..n {
+        let v = sa[i];
+        if v > 0 {
+            sa[m] = v;
+            m += 1;
+        }
     }
 
-    sa.fill(EMPTY);
-    fill_buckets(&bkt_size, &mut bkt, true);
-    for i in (0..n1).rev() {
-        let pos = sa1[i] as usize;
-        let ch = if pos < n { data[pos] as usize + 1 } else { 0 };
-        bkt[ch] -= 1;
-        sa[bkt[ch] as usize] = pos as u32;
-    }
-    induce_sort(&mut sa, &mut bkt);
+    // Stage 2: name LMS substrings and recursively sort in-place into sa[0..m].
+    if m > 1 {
+        sa[m..n].fill(0);
+        let mut is_s = false;
+        let mut last_lms = n;
+        for i in (0..n - 1).rev() {
+            let next_is_s = t[i] < t[i + 1] || (t[i] == t[i + 1] && is_s);
+            if is_s && !next_is_s {
+                let p = i + 1;
+                let lms_len = if last_lms == n { n - p } else { last_lms - p + 1 };
+                sa[m + (p >> 1)] = lms_len as i32;
+                last_lms = p;
+            }
+            is_s = next_is_s;
+        }
 
-    sa
+        let mut name = 0i32;
+        let mut prev_pos = n;
+        let mut prev_len = 0usize;
+        for i in 0..m {
+            let pos = sa[i] as usize;
+            let len = sa[m + (pos >> 1)] as usize;
+            let same = prev_pos != n
+                && prev_len == len
+                && prev_pos + prev_len != n
+                && pos + len != n
+                && t[prev_pos..prev_pos + prev_len] == t[pos..pos + len];
+            if !same {
+                name += 1;
+                prev_pos = pos;
+                prev_len = len;
+            }
+            sa[m + (pos >> 1)] = name;
+        }
+
+        let mut dst = n;
+        for i in (m..n).rev() {
+            let v = sa[i];
+            if v > 0 {
+                dst -= 1;
+                sa[dst] = v - 1;
+            }
+        }
+        debug_assert_eq!(dst, n - m);
+
+        let name_count = name as usize;
+        if name_count < m {
+            let (sa1, s1) = sa[..n].split_at_mut(n - m);
+            sais_slice(s1, &mut sa1[..m], name_count, scratch);
+        } else {
+            let s1_base = n - m;
+            for i in 0..m {
+                let rank = sa[s1_base + i] as usize;
+                sa[rank] = i as i32;
+            }
+        }
+
+        let mut dst = n;
+        let mut is_s = false;
+        for i in (0..n - 1).rev() {
+            let next_is_s = t[i] < t[i + 1] || (t[i] == t[i + 1] && is_s);
+            if is_s && !next_is_s {
+                dst -= 1;
+                sa[dst] = (i + 1) as i32;
+            }
+            is_s = next_is_s;
+        }
+        let lms_base = n - m;
+        for i in 0..m {
+            let idx = sa[i] as usize;
+            sa[i] = sa[lms_base + idx];
+        }
+    }
+
+    // Stage 3: scatter sorted LMS suffixes and induce final suffix array.
+    sa[m..n].fill(0);
+    if scratch.len() < k * 2 {
+        scratch.resize(k * 2, 0);
+    }
+    let (counts, bkt) = scratch[..k * 2].split_at_mut(k);
+    counts.fill(0);
+    for &c in t {
+        counts[c.idx()] += 1;
+    }
+
+    fill_buckets_i32(counts, bkt, true);
+    for i in (0..m).rev() {
+        let p = sa[i];
+        sa[i] = 0;
+        let c = t[p as usize].idx();
+        bkt[c] -= 1;
+        sa[bkt[c] as usize] = p;
+    }
+
+    fill_buckets_i32(counts, bkt, false);
+    place_l_entry(t, sa, bkt, n - 1);
+    for i in 0..n {
+        let v = sa[i];
+        if v > 0 {
+            sa[i] = !v;
+            place_l_entry(t, sa, bkt, (v - 1) as usize);
+        } else if v < 0 {
+            sa[i] = !v;
+        }
+    }
+
+    fill_buckets_i32(counts, bkt, true);
+    for i in (0..n).rev() {
+        let v = sa[i];
+        if v > 0 {
+            place_s_entry(t, sa, bkt, (v - 1) as usize);
+        } else if v < 0 {
+            sa[i] = !v;
+        }
+    }
 }
 
-fn bwt_strong_encode(data: &mut [u8]) -> i32 {
-    let sa = sais_u8(data);
-    let orig = data.to_vec();
-    let mut out_idx = 0usize;
+/// Non-destructive StrongBWT forward transform into a fresh output buffer
+/// (avoids cloning `src` and preserves `src` for entropy-fallback paths).
+fn bwt_strong_encode_to_vec(src: &[u8]) -> (Vec<u8>, i32) {
+    let n = src.len();
+    if n == 0 {
+        return (Vec::new(), STRONG_BWT_FLAG);
+    }
+    let mut sa = vec![0i32; n];
+    let mut scratch = vec![0i32; 512];
+    sais_slice(src, &mut sa, 256, &mut scratch);
+
+    let mut out = vec![0u8; n];
+    // Virtual sentinel at index n is always first in SA, emitting src[n - 1].
+    out[0] = src[n - 1];
+    let mut out_idx = 1usize;
     let mut fbp = 0usize;
     for &pos in &sa {
         if pos == 0 {
             fbp = out_idx;
         } else {
-            data[out_idx] = orig[(pos - 1) as usize];
+            out[out_idx] = src[(pos - 1) as usize];
             out_idx += 1;
         }
     }
-    (fbp as i32) | STRONG_BWT_FLAG
+    (out, (fbp as i32) | STRONG_BWT_FLAG)
+}
+
+#[cfg(test)]
+fn bwt_strong_encode(data: &mut [u8]) -> i32 {
+    let (out, fbp) = bwt_strong_encode_to_vec(data);
+    data.copy_from_slice(&out);
+    fbp
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,17 +2028,48 @@ pub(crate) fn compress_block(input: &[u8], mut mode: i32) -> Vec<u8> {
     let padded_size = (lzp_size + 7) & !7;
     lzp_buf.resize(padded_size, 0);
 
-    let fbp = if (mode & GRZ_COMPRESSION_ST4) != 0 {
-        st4_encode(&mut lzp_buf)
+    let (transformed, fbp) = if (mode & GRZ_COMPRESSION_ST4) != 0 {
+        let fbp = st4_encode(&mut lzp_buf);
+        (lzp_buf, fbp)
     } else {
         mode &= !GRZ_BWT_SORTING_FAST;
-        bwt_strong_encode(&mut lzp_buf)
+        let (bwt_buf, fbp) = bwt_strong_encode_to_vec(&lzp_buf);
+        // If entropy encoding fails and LZP was applied, lzp_buf is still intact
+        // so we avoid re-running lzp_encode on fallback.
+        let body = if (mode & GRZ_COMPRESSION_MTF) != 0 {
+            mtf_ari_encode(&bwt_buf)
+        } else {
+            wfc_ari_encode(&bwt_buf)
+        };
+        drop(bwt_buf);
+        return match body {
+            Some(encoded) => {
+                let hdr = make_header(
+                    orig_size,
+                    mode,
+                    lzp_size as i32,
+                    fbp,
+                    encoded.len() as i32,
+                );
+                let mut out = Vec::with_capacity(28 + encoded.len());
+                out.extend_from_slice(&hdr);
+                out.extend_from_slice(&encoded);
+                out
+            }
+            None => {
+                if lzp_applied {
+                    store_block(orig_size, &lzp_buf[..lzp_size], mode)
+                } else {
+                    store_block(orig_size, input, 0)
+                }
+            }
+        };
     };
 
     let body = if (mode & GRZ_COMPRESSION_MTF) != 0 {
-        mtf_ari_encode(&lzp_buf)
+        mtf_ari_encode(&transformed)
     } else {
-        wfc_ari_encode(&lzp_buf)
+        wfc_ari_encode(&transformed)
     };
 
     match body {
@@ -2161,9 +2106,16 @@ pub fn compress_stream(input: &[u8], options: GrzipOptions) -> Result<Vec<u8>> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(input.len() / 2 + 28);
-    for chunk in input.chunks(GRZ_MAX_BLOCK_SIZE) {
-        let block = compress_block(chunk, options.mode);
+    if input.len() <= GRZ_MAX_BLOCK_SIZE {
+        return Ok(compress_block(input, options.mode));
+    }
+    let blocks: Vec<Vec<u8>> = input
+        .par_chunks(GRZ_MAX_BLOCK_SIZE)
+        .map(|chunk| compress_block(chunk, options.mode))
+        .collect();
+    let total: usize = blocks.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for block in blocks {
         out.extend_from_slice(&block);
     }
     Ok(out)
@@ -2444,5 +2396,131 @@ mod tests {
             *b = 0xFF;
         }
         assert!(decompress_stream(&valid).is_err());
+    }
+
+    #[test]
+    fn sais_bwt_roundtrips_edge_cases_and_matches_naive() {
+        fn naive_bwt_strong(src: &[u8]) -> (Vec<u8>, i32) {
+            let n = src.len();
+            let mut order: Vec<usize> = (0..=n).collect();
+            order.sort_by(|&a, &b| src[a..].cmp(&src[b..]));
+            let mut out = Vec::with_capacity(n);
+            let mut fbp = 0usize;
+            for pos in order {
+                if pos == 0 {
+                    fbp = out.len();
+                } else {
+                    out.push(src[pos - 1]);
+                }
+            }
+            (out, (fbp as i32) | STRONG_BWT_FLAG)
+        }
+
+        let check = |src: &[u8]| {
+            let expected = naive_bwt_strong(src);
+            let actual = bwt_strong_encode_to_vec(src);
+            assert_eq!(actual, expected, "BWT mismatch for len={}", src.len());
+            if !src.is_empty() {
+                let mut dec = actual.0;
+                bwt_decode(&mut dec, actual.1).unwrap();
+                assert_eq!(dec, src);
+            }
+        };
+
+        let mut st = 0x1234_5678u32;
+        for len in 0..=33 {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                st ^= st << 13;
+                st ^= st >> 17;
+                st ^= st << 5;
+                v.push(st as u8);
+            }
+            check(&v);
+        }
+
+        for &len in &[1usize, 2, 7, 64, 513] {
+            check(&vec![b'z'; len]);
+            check(&vec![0u8; len]);
+        }
+        let all_bytes: Vec<u8> = (0..=255u8).collect();
+        check(&all_bytes);
+
+        let mut a = vec![b'a'];
+        let mut b = vec![b'a', b'b'];
+        while b.len() < 1500 {
+            let mut next = b.clone();
+            next.extend_from_slice(&a);
+            a = b;
+            b = next;
+        }
+        check(&b);
+
+        let tm: Vec<u8> = (0..1024usize)
+            .map(|i| if i.count_ones() % 2 == 0 { b'0' } else { b'1' })
+            .collect();
+        check(&tm);
+    }
+
+    #[test]
+    fn multi_block_parallel_compress_matches_sequential_bit_for_bit() {
+        let len = GRZ_MAX_BLOCK_SIZE + 4096;
+        let mut data = vec![0u8; len];
+        for (i, slot) in data.iter_mut().enumerate() {
+            *slot = ((i * 31 + (i >> 8) * 17) & 0xFF) as u8;
+        }
+        let opts = GrzipOptions::default();
+        let par_stream = compress_stream(&data, opts).unwrap();
+
+        let mut seq_stream = Vec::new();
+        for chunk in data.chunks(GRZ_MAX_BLOCK_SIZE) {
+            seq_stream.extend_from_slice(&compress_block(chunk, opts.mode));
+        }
+        assert_eq!(par_stream, seq_stream);
+        assert_eq!(decompress_stream(&par_stream).unwrap(), data);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_grzip() {
+        let make_text = |len: usize| -> Vec<u8> {
+            let pattern = b"The Nong-Zhang-Chan SA-IS algorithm constructs suffix arrays in linear time O(n) via induced sorting. ";
+            let mut out = Vec::with_capacity(len);
+            let mut state = 0x9E37_79B9u32;
+            while out.len() < len {
+                out.extend_from_slice(pattern);
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                out.push(b'a' + (state % 26) as u8);
+            }
+            out.truncate(len);
+            out
+        };
+
+        for &sz in &[1024 * 1024usize, 8 * 1024 * 1024] {
+            let mut buf = make_text(sz);
+            let t0 = std::time::Instant::now();
+            let _fbp = bwt_strong_encode(&mut buf);
+            let dt = t0.elapsed();
+            eprintln!(
+                "bwt_strong_encode {:2} MiB: {:8.2} ms ({:6.1} MiB/s)",
+                sz / (1024 * 1024),
+                dt.as_secs_f64() * 1000.0,
+                (sz as f64 / 1_048_576.0) / dt.as_secs_f64(),
+            );
+        }
+
+        let multi = make_text(16 * 1024 * 1024);
+        let t0 = std::time::Instant::now();
+        let compressed = compress_stream(&multi, GrzipOptions::default()).unwrap();
+        let dt = t0.elapsed();
+        eprintln!(
+            "compress_stream   16 MiB: {:8.2} ms ({:6.1} MiB/s, ratio={:.2}%)",
+            dt.as_secs_f64() * 1000.0,
+            16.0 / dt.as_secs_f64(),
+            compressed.len() as f64 * 100.0 / multi.len() as f64,
+        );
+        assert_eq!(decompress_stream(&compressed).unwrap(), multi);
     }
 }
