@@ -95,8 +95,25 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let cd = CentralDirectory::deserialize(&cd_bytes)?;
         let entries: Vec<FileEntry> = cd.entries().to_vec();
 
-        // Build a block-offset index by scanning block headers in order.
-        let block_offsets = build_block_offsets(&mut source, footer.num_blocks, &entries)?;
+        // Build block-offset index: O(1) direct table read when FLAG_BLOCK_OFFSETS
+        // is set, or backward-compatible linear block-header scan for older archives.
+        let table_bytes_expected = (footer.num_blocks as u64).saturating_mul(8);
+        let table_start = footer.cd_offset.saturating_add(footer.cd_size as u64);
+        let block_offsets = if (footer.flags & crate::formats::arcmax::wire::FLAG_BLOCK_OFFSETS)
+            != 0
+            && table_start.saturating_add(table_bytes_expected) <= locator.footer_offset
+        {
+            source.seek(SeekFrom::Start(table_start))?;
+            let mut raw_table = vec![0u8; table_bytes_expected as usize];
+            source.read_exact(&mut raw_table)?;
+            let mut offs = Vec::with_capacity(footer.num_blocks as usize);
+            for chunk in raw_table.chunks_exact(8) {
+                offs.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            offs
+        } else {
+            build_block_offsets(&mut source, footer.num_blocks, &entries)?
+        };
 
         Ok(Self {
             source,

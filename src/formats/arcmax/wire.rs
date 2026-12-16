@@ -19,9 +19,9 @@ pub const RECOVERY_MAGIC: &[u8; 4] = b"AMXR";
 pub const LOCATOR_SIZE: usize = 16;
 pub const FOOTER_SIZE: usize = 64;
 
-#[allow(dead_code)]
 pub const FLAG_ENCRYPTED: u8 = 0b0000_0001;
 pub const FLAG_RECOVERY: u8 = 0b0000_0010;
+pub const FLAG_BLOCK_OFFSETS: u8 = 0b0000_0100;
 
 // ---------------------------------------------------------------------------
 // Locator — last 16 bytes of the archive

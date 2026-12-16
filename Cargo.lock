@@ -171,6 +171,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcmax-gameship"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "arcmax",
+ "blake3",
+ "crc32fast",
+ "flate2",
+ "rayon",
+ "thiserror 2.0.18",
+ "walkdir",
+]
+
+[[package]]
 name = "arcmax-sfx-gui"
 version = "0.2.0"
 dependencies = [

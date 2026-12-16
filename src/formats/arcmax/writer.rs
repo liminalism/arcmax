@@ -11,8 +11,8 @@ use crate::error::{ArcError, Result};
 use crate::filetype::SuggestionConfig;
 use crate::formats::arcmax::index::CentralDirectory;
 use crate::formats::arcmax::wire::{
-    BlockHeader, FileEntry, Footer, Locator, FLAG_ENCRYPTED, FLAG_RECOVERY, FOOTER_SIZE,
-    STREAM_MAGIC,
+    BlockHeader, FileEntry, Footer, Locator, FLAG_BLOCK_OFFSETS, FLAG_ENCRYPTED, FLAG_RECOVERY,
+    FOOTER_SIZE, STREAM_MAGIC,
 };
 use crate::formats::recovery::write_arcmax_recovery;
 use crate::formats::volume::VolumeWriter;
@@ -82,6 +82,8 @@ pub struct ArchiveWriter<W: Write + Seek> {
     pool: Option<Arc<rayon::ThreadPool>>,
     /// Ordered FIFO queue of in-flight parallel block compression jobs.
     in_flight: VecDeque<mpsc::Receiver<Result<CompletedBlock>>>,
+    /// Recorded byte offset of each written block header (for O(1) seekable open).
+    block_offsets: Vec<u64>,
 }
 
 struct CompletedBlock {
@@ -130,6 +132,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             compressed_buf: Vec::new(),
             pool: None,
             in_flight: VecDeque::new(),
+            block_offsets: Vec::new(),
         })
     }
 
@@ -298,11 +301,16 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self.check_cancelled()?;
 
         #[cfg(feature = "glb-encode")]
-        let canonical_owned: Option<Vec<u8>> = if method_has_glb_reorder(&self.default_method)
-            && data.len() >= 20
-            && &data[..8] == b"glTF\x02\x00\x00\x00"
+        let canonical_owned: Option<Vec<u8>> = if let Some(glb_opts) =
+            method_glb_reorder_opts(&self.default_method)
         {
-            Some(crate::codec::filters::glb::canonicalize_glb(data))
+            if data.len() >= 20 && &data[..8] == b"glTF\x02\x00\x00\x00" {
+                Some(crate::codec::filters::glb::canonicalize_glb_with_opts(
+                    data, &glb_opts,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -600,6 +608,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             compressed_sz: compressed_len,
             block_checksum,
         };
+        let block_offset = self.output.stream_position()?;
+        self.block_offsets.push(block_offset);
         block_header.serialize(&mut self.output)?;
         if let Some(ref mut rec_spool) = self.recovery_spool {
             block_header.serialize(rec_spool)?;
@@ -673,6 +683,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             compressed_sz: done.compressed.len() as u64,
             block_checksum: done.block_checksum,
         };
+        let block_offset = self.output.stream_position()?;
+        self.block_offsets.push(block_offset);
         block_header.serialize(&mut self.output)?;
         self.output.write_all(&done.compressed)?;
         if let Some(ref mut spool) = self.recovery_spool {
@@ -825,6 +837,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             block_checksum,
         };
 
+        let block_offset = self.output.stream_position()?;
+        self.block_offsets.push(block_offset);
         block_header.serialize(&mut self.output)?;
         self.output.write_all(&self.compressed_buf)?;
         if let Some(ref mut spool) = self.recovery_spool {
@@ -922,12 +936,22 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             spool.write_all(&cd_bytes)?;
         }
 
+        // Write O(1) seekable block-offset table immediately after central directory.
+        let mut offset_table = Vec::with_capacity(self.block_offsets.len() * 8);
+        for &off in &self.block_offsets {
+            offset_table.extend_from_slice(&off.to_le_bytes());
+        }
+        self.output.write_all(&offset_table)?;
+        if let Some(ref mut spool) = self.recovery_spool {
+            spool.write_all(&offset_table)?;
+        }
+
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        let mut flags = 0u8;
+        let mut flags = FLAG_BLOCK_OFFSETS;
         if self.recovery_percent > 0 && self.recovery_spool.is_some() {
             flags |= FLAG_RECOVERY;
         }
@@ -1117,13 +1141,18 @@ impl<'a> fmt::Display for MethodDisplay<'a> {
 }
 
 #[cfg(feature = "glb-encode")]
-fn method_has_glb_reorder(method: &Method) -> bool {
+fn method_glb_reorder_opts(method: &Method) -> Option<crate::codec::filters::glb::GlbOptions> {
     match method {
-        Method::Glb(opts) => opts.reorder,
-        Method::Pipeline(stages) => stages.iter().any(method_has_glb_reorder),
-        Method::Blocked(b) => method_has_glb_reorder(&b.inner),
-        _ => false,
+        Method::Glb(opts) if opts.reorder => Some(*opts),
+        Method::Pipeline(stages) => stages.iter().find_map(method_glb_reorder_opts),
+        Method::Blocked(b) => method_glb_reorder_opts(&b.inner),
+        _ => None,
     }
+}
+
+#[cfg(feature = "glb-encode")]
+fn method_has_glb_reorder(method: &Method) -> bool {
+    method_glb_reorder_opts(method).is_some()
 }
 
 fn method_contains_encryption(method: &Method) -> bool {

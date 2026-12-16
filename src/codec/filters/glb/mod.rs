@@ -21,6 +21,8 @@ pub mod encode;
 pub mod parse_glb;
 
 pub mod decode;
+pub mod jpeg_lossless;
+pub mod png_lossless;
 pub mod wire;
 
 use std::io::{Read, Write};
@@ -30,8 +32,8 @@ use crate::codec::traits::{Codec, CodecCapabilities, CodecReport, Direction, Mem
 use crate::error::Result;
 
 #[cfg(feature = "glb-encode")]
-pub use encode::canonicalize_glb;
-pub use wire::{GlbNormalMode, GlbOptions};
+pub use encode::{canonicalize_glb, canonicalize_glb_with_opts};
+pub use wire::{GlbImageMode, GlbNormalMode, GlbOptions};
 
 /// Pre-compression filter for `.glb` (glTF 2.0) files and solid blocks
 /// containing `.glb` files.

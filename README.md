@@ -183,7 +183,7 @@ Default features enable the `arcmax` CLI binary, specialized filters, and all op
 | `glb-encode` | via `glb` | GLB/glTF 2.0 encoding & canonical mesh reordering (`glb-decode`) |
 | `glb-decode` | via `glb-encode` | Decode-only GLB/glTF 2.0 inverse filter (minimal footprint for stubs) |
 | `filters-encode` | Yes | Encoding paths for specialized AMXF & domain prefilters (decoders are always compiled) |
-| `sfx-stub` | No | Minimal decode-only `arcmax-sfx` self-extractor stub (`glb-decode`, `zstd-decode`, `argon2`) |
+| `sfx-stub` | No | Minimal decode-only `arcmax-sfx` self-extractor stub (`glb-decode`, `zstd-decode`, `argon2`, `deflate`) |
 | `zstd` | Yes | Full Zstandard compression & decompression via pure-Rust `mzstd` (`zstd-decode` + `mzstd/compression`) |
 | `zstd-decode` | via `zstd` | Decode-only Zstandard via `mzstd` (no encoder tables) |
 | `lz4` | Yes | LZ4 via `lz4_flex` |
@@ -197,6 +197,11 @@ Default features enable the `arcmax` CLI binary, specialized filters, and all op
 | `unstable-tagged-offsets` | No | Experimental tagged-offset allocator optimization in PPMd-H |
 
 The WinZip-style GUI self-extractor stub (`arcmax-sfx-gui`, powered by `liminalkit`) lives in the unpublished workspace crate [`crates/arcmax-sfx-gui`](crates/arcmax-sfx-gui/Cargo.toml) so the published `arcmax` crate remains 100% crates.io-compatible.
+
+### GLB / glTF 2.0 Compression & Game-Ship Asset Packages
+
+- **Core `arcmax` (100% lossless, `GLBF v2`):** `glb` (100% bit-exact, including pure-Rust baseline JPEG Huffman↔DCT band-plane transcoding and 64-entry edge/vertex FIFO index coding) and `glb:reorder` (semantic-lossless vertex canonicalization + pixel-exact PNG `IDAT` SubGreen/MED unwrap with exact byte-length preservation via RFC 2083 `aMXp` padding). Pass `:img=raw` to disable embedded image transcoding. ArcMax archives also embed an O(1) seekable block-offset table (`FLAG_BLOCK_OFFSETS`) while staying backward-compatible with older archives.
+- **Lossy Game-Ship Mode & GPU-Ready `AMXG` Packages (non-default workspace crate [`crates/arcmax-gameship`](crates/arcmax-gameship/Cargo.toml)):** Keeps core `arcmax` strictly lossless while providing the `arcmax-ship` CLI and `arcmax_gameship` Rust library (`cook_glb`, `compress_glb_ship`, `AmxgAsset`, `AmxgPackage`): Tipsify GPU vertex-cache optimization, 10–16-bit AABB quantization, octahedral (`oct8`/`oct10`/`oct16`) or zero-byte recomputed normals, optional `KHR_mesh_quantization` output, pure-Rust texture downscaling + BC1/BC5 GPU block encoding, cross-model BLAKE3 texture deduplication, and O(1) seekable loading directly into Rust engines (`cargo run --release -p arcmax-gameship --bin arcmax-ship -- --help`).
 
 ---
 

@@ -1,6 +1,52 @@
 akr 0.1
 project arcmax
 
+record arcmax.work.glb-lossless-and-gameship/1 : work {
+    title "GLBF v2 lossless upgrades and non-default arcmax-gameship crate"
+    state completed
+    intent """
+        Upgrade lossless GLB compression in core arcmax (GLBF v2: bit-exact baseline JPEG
+        DCT entropy transcoding, pixel-exact canonical PNG YCoCg-R unwrap in glb:reorder,
+        valence/FIFO-32 index coding, and O(1) seekable ArcMax block offsets) and add a
+        dedicated non-default workspace crate crates/arcmax-gameship implementing lossy
+        game-ship GLB cooking (clean-grid f32 and KHR_mesh_quantization), texture
+        downscaling/re-quantization/BCn encoding, and the zero-JSON AMXG GPU-ready binary
+        asset package format and runtime loader.
+        """
+    trace [
+        "Implemented GLBF v2 (JLO1 bit-exact JPEG DCT transcoder, PLO1 pixel-exact PNG unwrap with aMXp exact-len padding, IDX_FIFO64, :img=lossless|raw) and O(1) seekable ArcMax FLAG_BLOCK_OFFSETS in core arcmax.",
+        "Built non-default workspace crate crates/arcmax-gameship (Tipsify, AABB quant, oct8/10/16 + recomputed normals, KHR_mesh_quantization, BC1/BC5 + JPEG/PNG cooking, zero-JSON AMXG + AmxgPackage O(1) Rust loader, arcmax-ship CLI).",
+        "Release bench on 3 real 46-70MB GLBs: glb v2 saved 860KB bit-exact on colony-ship via JLO1 (-15.9% vs lzma2); ship=compact hit -62.9% to -73.1% vs lzma2; AMXG+BCn opened+loaded in 119-241ms with 57-60% less mesh VRAM."
+    ]
+    acceptance {
+        check core-tests {
+            statement """
+                """
+            method command
+            passed_at git:715ec9b9dac51d01dcf1699fb4c049e9f2b5bc03
+        }
+        check gameship-tests {
+            statement """
+                """
+            method command
+            passed_at git:715ec9b9dac51d01dcf1699fb4c049e9f2b5bc03
+        }
+        check minimal {
+            statement """
+                """
+            method command
+            passed_at git:715ec9b9dac51d01dcf1699fb4c049e9f2b5bc03
+        }
+        check package {
+            statement """
+                """
+            method command
+            passed_at git:715ec9b9dac51d01dcf1699fb4c049e9f2b5bc03
+        }
+    }
+    author "dk"
+}
+
 record arcmax.work.release-readiness/1 : work {
     title "Release readiness, streaming, parallelism, usability, and benchmarks"
     state completed

@@ -40,8 +40,8 @@ pub use encrypt::EncryptionCodec;
 pub use filters::{
     AmxfCodec, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter, BcjArm64Options, BcjX86Filter,
     BcjX86Options, DeltaFilter, DeltaOptions, DispackFilter, DispackOptions, Filter,
-    FloatPrecision, FloatXorFilter, FloatXorOptions, GlbCodec, GlbFilter, GlbNormalMode,
-    GlbOptions, LpcFilter, LpcOptions, RawBayerFilter, RawBayerOptions, RowFilter,
+    FloatPrecision, FloatXorFilter, FloatXorOptions, GlbCodec, GlbFilter, GlbImageMode,
+    GlbNormalMode, GlbOptions, LpcFilter, LpcOptions, RawBayerFilter, RawBayerOptions, RowFilter,
     RowFilterOptions,
 };
 pub use grzip::GrzipOptions;

@@ -4,7 +4,8 @@ use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfMode, AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions,
-    FloatPrecision, FloatXorOptions, GlbNormalMode, GlbOptions, LpcOptions, RowFilterOptions,
+    FloatPrecision, FloatXorOptions, GlbImageMode, GlbNormalMode, GlbOptions, LpcOptions,
+    RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -650,6 +651,8 @@ fn parse_glb(params: &[&str]) -> Result<Method, ArcError> {
             "max" => opts.fast = false,
             "nrm=auto" | "normal=auto" => opts.normal_mode = GlbNormalMode::Auto,
             "nrm=off" | "normal=off" | "nonrm" => opts.normal_mode = GlbNormalMode::Off,
+            "img=lossless" | "img=auto" => opts.image_mode = GlbImageMode::Lossless,
+            "img=raw" | "noimg" => opts.image_mode = GlbImageMode::Raw,
             _ => {
                 return Err(ArcError::InvalidMethod(format!(
                     "unknown glb parameter: {param}"

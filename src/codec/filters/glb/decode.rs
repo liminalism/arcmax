@@ -4,6 +4,8 @@
 //! parser — compiled into both the full `arcmax` library and the minimal
 //! `arcmax-sfx` self-extractor stub.
 
+use crate::codec::filters::glb::jpeg_lossless::decode_jpeg_lossless;
+use crate::codec::filters::glb::png_lossless::decode_png_lossless;
 use crate::codec::filters::glb::wire::*;
 use crate::error::Result;
 
@@ -26,6 +28,7 @@ struct PrimDesc {
     idx_bin_offset: usize,
     idx_bin_len: usize,
     idx_is_u32: bool,
+    idx_mode: u8,
     idx_count: usize,
     nverts: usize,
     nref: usize,
@@ -47,6 +50,12 @@ struct RawDesc {
     bin_len: usize,
 }
 
+struct TranscodedImgDesc {
+    bin_offset: usize,
+    bin_len: usize,
+    payload_len: usize,
+}
+
 /// Decode a `GLBF`-framed stream back into the exact original bytes (or
 /// canonicalized `.glb` bytes when encoded with `glb:reorder`).
 pub fn decode_stream(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
@@ -56,7 +65,7 @@ pub fn decode_stream(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
         return Err(glb_err(format!("bad GLBF magic: {magic:02x?}")));
     }
     let ver = read_u8(input, &mut pos)?;
-    if ver != GLBF_VERSION {
+    if ver != GLBF_VERSION_V1 && ver != GLBF_VERSION {
         return Err(glb_err(format!("unsupported GLBF version {ver}")));
     }
     let _flags = read_u8(input, &mut pos)?;
@@ -77,7 +86,7 @@ pub fn decode_stream(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
                 }
                 let payload_len = read_varint(input, &mut pos)? as usize;
                 let payload = read_slice(input, &mut pos, payload_len)?;
-                decode_one_glb(payload, orig_len, output)?;
+                decode_one_glb(ver, payload, orig_len, output)?;
             }
             other => {
                 return Err(glb_err(format!("unknown GLBF record tag 0x{other:02x}")));
@@ -88,7 +97,12 @@ pub fn decode_stream(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>) -> Result<()> {
+fn decode_one_glb(
+    ver: u8,
+    payload: &[u8],
+    expected_orig_len: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let mut pos = 0usize;
 
     // 1. Container shell
@@ -117,6 +131,8 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
     let mut prims = Vec::new();
     let mut standalones = Vec::new();
     let mut raws = Vec::new();
+    let mut jpegs = Vec::new();
+    let mut pngs = Vec::new();
     let mut images = Vec::new();
 
     for _ in 0..num_regions {
@@ -133,6 +149,28 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
                 let bin_len = read_varint(payload, &mut pos)? as usize;
                 check_bounds(bin_offset, bin_len, bin_chunk_len)?;
                 images.push(RawDesc { bin_offset, bin_len });
+            }
+            REGION_JPEG_LOSSLESS => {
+                let bin_offset = read_varint(payload, &mut pos)? as usize;
+                let bin_len = read_varint(payload, &mut pos)? as usize;
+                let payload_len = read_varint(payload, &mut pos)? as usize;
+                check_bounds(bin_offset, bin_len, bin_chunk_len)?;
+                jpegs.push(TranscodedImgDesc {
+                    bin_offset,
+                    bin_len,
+                    payload_len,
+                });
+            }
+            REGION_PNG_LOSSLESS => {
+                let bin_offset = read_varint(payload, &mut pos)? as usize;
+                let bin_len = read_varint(payload, &mut pos)? as usize;
+                let payload_len = read_varint(payload, &mut pos)? as usize;
+                check_bounds(bin_offset, bin_len, bin_chunk_len)?;
+                pngs.push(TranscodedImgDesc {
+                    bin_offset,
+                    bin_len,
+                    payload_len,
+                });
             }
             REGION_STANDALONE => {
                 let bin_offset = read_varint(payload, &mut pos)? as usize;
@@ -155,6 +193,11 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
             REGION_PRIM => {
                 let idx_bin_offset = read_varint(payload, &mut pos)? as usize;
                 let idx_is_u32 = read_u8(payload, &mut pos)? != 0;
+                let idx_mode = if ver >= GLBF_VERSION {
+                    read_u8(payload, &mut pos)?
+                } else {
+                    IDX_FIFO16
+                };
                 let idx_count = read_varint(payload, &mut pos)? as usize;
                 if idx_count > MAX_INDICES || idx_count % 3 != 0 {
                     return Err(glb_err(format!("invalid index count {idx_count}")));
@@ -213,6 +256,7 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
                     idx_bin_offset,
                     idx_bin_len,
                     idx_is_u32,
+                    idx_mode,
                     idx_count,
                     nverts,
                     nref,
@@ -234,7 +278,11 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
         let codes = read_slice(payload, &mut pos, codes_len)?;
         let vdata_len = read_varint(payload, &mut pos)? as usize;
         let vdata = read_slice(payload, &mut pos, vdata_len)?;
-        let canon = decode_indices_fifo(codes, vdata, prim.idx_count, prim.nref)?;
+        let canon = match prim.idx_mode {
+            IDX_FIFO16 => decode_indices_fifo(codes, vdata, prim.idx_count, prim.nref)?,
+            IDX_FIFO64 => decode_indices_fifo64(codes, vdata, prim.idx_count, prim.nref)?,
+            other => return Err(glb_err(format!("unknown index mode {other}"))),
+        };
         prim_canon_idxs.push(canon);
     }
 
@@ -439,7 +487,35 @@ fn decode_one_glb(payload: &[u8], expected_orig_len: usize, output: &mut Vec<u8>
         bin_buf[r.bin_offset..r.bin_offset + r.bin_len].copy_from_slice(raw);
     }
 
-    // Section F: Image blobs (placed last).
+    // Section F1: Transcoded lossless JPEG & PNG payloads.
+    for jp in &jpegs {
+        let jlo = read_slice(payload, &mut pos, jp.payload_len)?;
+        let mut restored = Vec::with_capacity(jp.bin_len);
+        decode_jpeg_lossless(jlo, &mut restored)?;
+        if restored.len() != jp.bin_len {
+            return Err(glb_err(format!(
+                "decoded lossless JPEG length {} != expected {}",
+                restored.len(),
+                jp.bin_len
+            )));
+        }
+        bin_buf[jp.bin_offset..jp.bin_offset + jp.bin_len].copy_from_slice(&restored);
+    }
+    for pn in &pngs {
+        let plo = read_slice(payload, &mut pos, pn.payload_len)?;
+        let mut restored = Vec::with_capacity(pn.bin_len);
+        decode_png_lossless(plo, &mut restored)?;
+        if restored.len() != pn.bin_len {
+            return Err(glb_err(format!(
+                "decoded lossless PNG length {} != expected {}",
+                restored.len(),
+                pn.bin_len
+            )));
+        }
+        bin_buf[pn.bin_offset..pn.bin_offset + pn.bin_len].copy_from_slice(&restored);
+    }
+
+    // Section F2: Untouched image blobs (placed last).
     for im in &images {
         let raw = read_slice(payload, &mut pos, im.bin_len)?;
         bin_buf[im.bin_offset..im.bin_offset + im.bin_len].copy_from_slice(raw);
@@ -598,6 +674,131 @@ fn decode_indices_fifo(
 
     if cpos != codes.len() || vpos != vdata.len() {
         return Err(glb_err("index stream trailing bytes"));
+    }
+    Ok(out)
+}
+
+fn decode_indices_fifo64(
+    codes: &[u8],
+    vdata: &[u8],
+    idx_count: usize,
+    nref: usize,
+) -> Result<Vec<u32>> {
+    let ntris = idx_count / 3;
+    let mut out = Vec::with_capacity(idx_count);
+    let mut cpos = 0usize;
+    let mut vpos = 0usize;
+
+    let mut hwm: u32 = 0;
+    let mut ef_a = [0u32; 64];
+    let mut ef_b = [0u32; 64];
+    let mut ef_pos: usize = 0;
+    let mut vf = [0u32; 64];
+    let mut vf_pos: usize = 0;
+
+    let mut decode_v = |vc: u8, vf: &[u32; 64], vf_pos: usize, hwm: &mut u32| -> Result<u32> {
+        let v = if vc == 0 {
+            let cur = *hwm;
+            *hwm = cur.wrapping_add(1);
+            cur
+        } else if vc <= 64 {
+            vf[vf_pos.wrapping_sub(vc as usize) & 63]
+        } else if vc == 65 {
+            let u = read_varint(vdata, &mut vpos)?;
+            if (u & 1) == 0 {
+                let d = (u >> 1) as u32;
+                hwm.checked_sub(d)
+                    .ok_or_else(|| glb_err("index delta underflow"))?
+            } else {
+                let d = (u >> 1) as u32;
+                let v = hwm.wrapping_add(d);
+                *hwm = v.wrapping_add(1);
+                v
+            }
+        } else {
+            return Err(glb_err(format!("invalid fifo64 vertex code {vc}")));
+        };
+        if (v as usize) >= nref {
+            return Err(glb_err(format!("decoded index {v} >= nref {nref}")));
+        }
+        Ok(v)
+    };
+
+    for _ in 0..ntris {
+        let tag = read_u8(codes, &mut cpos)?;
+        let (a, b, c) = if tag < 0xC0 {
+            let rot = tag >> 6;
+            let k = (tag & 0x3F) as usize;
+            let e_idx = ef_pos.wrapping_sub(1 + k) & 63;
+            let ea = ef_a[e_idx];
+            let eb = ef_b[e_idx];
+            let third = hwm;
+            hwm = hwm.wrapping_add(1);
+            if (third as usize) >= nref {
+                return Err(glb_err(format!("decoded index {third} >= nref {nref}")));
+            }
+            vf[vf_pos] = third;
+            vf_pos = (vf_pos + 1) & 63;
+            match rot {
+                0 => (eb, ea, third),
+                1 => (third, eb, ea),
+                _ => (ea, third, eb),
+            }
+        } else if tag == 0xFE {
+            let ebyte = read_u8(codes, &mut cpos)?;
+            let rot = ebyte >> 6;
+            let k = (ebyte & 0x3F) as usize;
+            let e_idx = ef_pos.wrapping_sub(1 + k) & 63;
+            let ea = ef_a[e_idx];
+            let eb = ef_b[e_idx];
+            let vc = read_u8(codes, &mut cpos)?;
+            let third = decode_v(vc, &vf, vf_pos, &mut hwm)?;
+            vf[vf_pos] = third;
+            vf_pos = (vf_pos + 1) & 63;
+            match rot {
+                0 => (eb, ea, third),
+                1 => (third, eb, ea),
+                2 => (ea, third, eb),
+                _ => return Err(glb_err(format!("invalid fifo64 edge rot {rot}"))),
+            }
+        } else if tag == 0xFF {
+            let c0 = read_u8(codes, &mut cpos)?;
+            let v0 = decode_v(c0, &vf, vf_pos, &mut hwm)?;
+            vf[vf_pos] = v0;
+            vf_pos = (vf_pos + 1) & 63;
+
+            let c1 = read_u8(codes, &mut cpos)?;
+            let v1 = decode_v(c1, &vf, vf_pos, &mut hwm)?;
+            vf[vf_pos] = v1;
+            vf_pos = (vf_pos + 1) & 63;
+
+            let c2 = read_u8(codes, &mut cpos)?;
+            let v2 = decode_v(c2, &vf, vf_pos, &mut hwm)?;
+            vf[vf_pos] = v2;
+            vf_pos = (vf_pos + 1) & 63;
+
+            (v0, v1, v2)
+        } else {
+            return Err(glb_err(format!("invalid fifo64 triangle tag 0x{tag:02x}")));
+        };
+
+        out.push(a);
+        out.push(b);
+        out.push(c);
+
+        ef_a[ef_pos] = a;
+        ef_b[ef_pos] = b;
+        ef_pos = (ef_pos + 1) & 63;
+        ef_a[ef_pos] = b;
+        ef_b[ef_pos] = c;
+        ef_pos = (ef_pos + 1) & 63;
+        ef_a[ef_pos] = c;
+        ef_b[ef_pos] = a;
+        ef_pos = (ef_pos + 1) & 63;
+    }
+
+    if cpos != codes.len() || vpos != vdata.len() {
+        return Err(glb_err("fifo64 index stream trailing bytes"));
     }
     Ok(out)
 }

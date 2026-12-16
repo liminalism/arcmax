@@ -4,7 +4,7 @@ use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions, FloatXorOptions,
-    GlbNormalMode, GlbOptions, LpcOptions, RawBayerOptions, RowFilterOptions,
+    GlbImageMode, GlbNormalMode, GlbOptions, LpcOptions, RawBayerOptions, RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -299,6 +299,9 @@ impl fmt::Display for Method {
                 }
                 if opts.normal_mode == GlbNormalMode::Off {
                     f.write_str(":nrm=off")?;
+                }
+                if opts.image_mode == GlbImageMode::Raw {
+                    f.write_str(":img=raw")?;
                 }
                 Ok(())
             }

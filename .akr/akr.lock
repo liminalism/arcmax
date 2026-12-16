@@ -5,7 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:1f45c5b35026710e1bc5fbd4ee20f094f3990fd831efa4c61d270fbb9834ee1e"
+    source_graph "sha256:8e178fefb14a358c1d1bc6eb8849d795faefb6676c5ad47634d5f0e118eace14"
 }
 
 source ".akr/project.akr" {
@@ -19,13 +19,18 @@ source ".akr/records/arcmax/observations.akr" {
 }
 
 source ".akr/records/arcmax/work.akr" {
-    hash "sha256:a51958306cecabe2532293ca3232fcc201a259c77e8ef9b49153cd8d3a01373d"
-    records 1
+    hash "sha256:4877a601d808edd12163f94669b2eb52f81876e163579ea9d9ea1984de0ae07c"
+    records 2
 }
 
 seal @arcmax.observation.registry-packaging/1 {
     state verified
     hash "sha256:3a900b319aa112380b7808832e9b595f1e84caf836e6c7592433f1f99936c914"
+}
+
+seal @arcmax.work.glb-lossless-and-gameship/1 {
+    state completed
+    hash "sha256:0f49b4cdb34a350ae6fb0592f7d6e7331162dc56d3f26f9a9712138c15d2e132"
 }
 
 seal @arcmax.work.release-readiness/1 {

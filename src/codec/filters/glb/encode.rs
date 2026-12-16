@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
+use crate::codec::filters::glb::jpeg_lossless::encode_jpeg_lossless;
 use crate::codec::filters::glb::parse_glb::{parse_glb, AccType, ParsedGlb, GLB_MAGIC};
+#[cfg(feature = "deflate")]
+use crate::codec::filters::glb::png_lossless::{canonicalize_png_exact_len, encode_png_lossless};
 use crate::codec::filters::glb::wire::*;
 use crate::error::Result;
 
@@ -56,6 +59,12 @@ pub fn encode_stream(input: &[u8], opts: GlbOptions, output: &mut Vec<u8>) -> Re
 ///
 /// Non-GLB inputs or GLBs without reorderable primitives are returned unchanged.
 pub fn canonicalize_glb(input: &[u8]) -> Vec<u8> {
+    canonicalize_glb_with_opts(input, &GlbOptions::default())
+}
+
+/// Canonicalize a `.glb` honoring [`GlbOptions::image_mode`]: when
+/// `GlbImageMode::Raw` is set, embedded PNG bytes are left completely untouched.
+pub fn canonicalize_glb_with_opts(input: &[u8], opts: &GlbOptions) -> Vec<u8> {
     let Some(glb) = parse_glb(input) else {
         return input.to_vec();
     };
@@ -117,6 +126,31 @@ pub fn canonicalize_glb(input: &[u8]) -> Vec<u8> {
         }
     }
 
+    // Also canonicalize embedded PNGs in-place (exact byte length via `aMXp`
+    // ancillary chunk) so `glb:reorder` archives match BLAKE3/CRC-32 verbatim
+    // when `REGION_PNG_LOSSLESS` unwraps PNG scanlines.
+    #[cfg(feature = "deflate")]
+    if opts.image_mode != GlbImageMode::Raw {
+        for im in &glb.meta.images {
+            if let Some(bvi) = im.buffer_view {
+                if let Some(bv) = glb.meta.buffer_views.get(bvi) {
+                    let end = bv.byte_offset.saturating_add(bv.byte_length);
+                    if bv.buffer == 0 && bv.byte_length > 33 && end <= bin.len() {
+                        let raw_img = &bin[bv.byte_offset..end];
+                        if raw_img.starts_with(b"\x89PNG\r\n\x1a\n") {
+                            if let Some(canon_png) = canonicalize_png_exact_len(raw_img) {
+                                if canon_png.len() == bv.byte_length {
+                                    bin_mut[bv.byte_offset..end].copy_from_slice(&canon_png);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = opts;
     out
 }
 
@@ -409,6 +443,7 @@ struct EncodedPrimAttr {
 struct EncodedPrim {
     idx_offset: usize,
     idx_is_u32: bool,
+    idx_mode: u8,
     idx_count: usize,
     nverts: usize,
     nref: usize,
@@ -455,8 +490,13 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         }
     }
 
-    // 2. Claim embedded image bufferViews -> placed in Section F (tail).
+    // 2. Claim embedded image bufferViews -> transcode baseline JPEGs (bit-exact)
+    //    and canonical PNGs (pixel-exact in reorder mode) when image_mode == Lossless.
     let mut image_regions: Vec<(usize, usize)> = Vec::new();
+    let mut jpeg_regions: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut png_regions: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let try_img_transcode = opts.image_mode == GlbImageMode::Lossless && !opts.fast;
+
     for im in &glb.meta.images {
         if let Some(bvi) = im.buffer_view {
             if let Some(bv) = glb.meta.buffer_views.get(bvi) {
@@ -470,6 +510,21 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
                     )
                 {
                     claim_interval(&mut claimed, bv.byte_offset, bv.byte_offset + bv.byte_length);
+                    let raw_img = &bin[bv.byte_offset..bv.byte_offset + bv.byte_length];
+                    if try_img_transcode && raw_img.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                        if let Some(jlo) = encode_jpeg_lossless(raw_img) {
+                            jpeg_regions.push((bv.byte_offset, bv.byte_length, jlo));
+                            continue;
+                        }
+                    }
+                    #[cfg(feature = "deflate")]
+                    if try_img_transcode && opts.reorder && raw_img.starts_with(b"\x89PNG\r\n\x1a\n")
+                    {
+                        if let Some(plo) = encode_png_lossless(raw_img) {
+                            png_regions.push((bv.byte_offset, bv.byte_length, plo));
+                            continue;
+                        }
+                    }
                     image_regions.push((bv.byte_offset, bv.byte_length));
                 }
             }
@@ -539,7 +594,11 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
     }
 
     // If nothing in this GLB benefited from structured transforms, pass through as TAG_RAW.
-    if encoded_prims.is_empty() && standalones.is_empty() {
+    if encoded_prims.is_empty()
+        && standalones.is_empty()
+        && jpeg_regions.is_empty()
+        && png_regions.is_empty()
+    {
         return Ok(None);
     }
 
@@ -556,9 +615,13 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         raw_gaps.push((cursor, bin.len() - cursor));
     }
 
-    // 5. Serialize GlbPayload.
-    let total_regions =
-        encoded_prims.len() + standalones.len() + raw_gaps.len() + image_regions.len();
+    // 5. Serialize GlbPayload (GLBF v2).
+    let total_regions = encoded_prims.len()
+        + standalones.len()
+        + raw_gaps.len()
+        + jpeg_regions.len()
+        + png_regions.len()
+        + image_regions.len();
     let mut out = Vec::with_capacity(bin.len() / 2 + glb.json_bytes.len() + 256);
 
     // Shell
@@ -576,6 +639,7 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         out.push(REGION_PRIM);
         write_varint(&mut out, ep.idx_offset as u64);
         out.push(if ep.idx_is_u32 { 1 } else { 0 });
+        out.push(ep.idx_mode);
         write_varint(&mut out, ep.idx_count as u64);
         write_varint(&mut out, ep.nverts as u64);
         write_varint(&mut out, ep.nref as u64);
@@ -606,6 +670,18 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         out.push(REGION_RAW);
         write_varint(&mut out, off as u64);
         write_varint(&mut out, len as u64);
+    }
+    for (off, len, payload) in &jpeg_regions {
+        out.push(REGION_JPEG_LOSSLESS);
+        write_varint(&mut out, *off as u64);
+        write_varint(&mut out, *len as u64);
+        write_varint(&mut out, payload.len() as u64);
+    }
+    for (off, len, payload) in &png_regions {
+        out.push(REGION_PNG_LOSSLESS);
+        write_varint(&mut out, *off as u64);
+        write_varint(&mut out, *len as u64);
+        write_varint(&mut out, payload.len() as u64);
     }
     for &(off, len) in &image_regions {
         out.push(REGION_IMAGE);
@@ -643,7 +719,15 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         out.extend_from_slice(&bin[off..off + len]);
     }
 
-    // Section F: Embedded image blobs (incompressible tail)
+    // Section F1: Transcoded lossless JPEG & PNG payloads (compressible)
+    for (_, _, payload) in &jpeg_regions {
+        out.extend_from_slice(payload);
+    }
+    for (_, _, payload) in &png_regions {
+        out.extend_from_slice(payload);
+    }
+
+    // Section F2: Untouched embedded image blobs (incompressible tail)
     for &(off, len) in &image_regions {
         out.extend_from_slice(&bin[off..off + len]);
     }
@@ -657,7 +741,19 @@ fn encode_primitive(ip: &InspectedPrim, bin: &[u8], opts: GlbOptions) -> Encoded
     let (canon_idxs, full_perm, is_identity, nref) =
         build_canonical_order(&ip.raw_indices, ip.nverts);
 
-    let (codes, vdata) = encode_indices_fifo(&canon_idxs);
+    let (idx_mode, codes, vdata) = {
+        let (c64, v64) = encode_indices_fifo64(&canon_idxs);
+        if opts.fast {
+            (IDX_FIFO64, c64, v64)
+        } else {
+            let (c16, v16) = encode_indices_fifo(&canon_idxs);
+            if c64.len() + v64.len() <= c16.len() + v16.len() {
+                (IDX_FIFO64, c64, v64)
+            } else {
+                (IDX_FIFO16, c16, v16)
+            }
+        }
+    };
 
     let use_reorder = opts.reorder && ip.all_prim_attrs_claimed;
     let (perm_mode, perm_bytes, perm_data) = if use_reorder {
@@ -737,6 +833,7 @@ fn encode_primitive(ip: &InspectedPrim, bin: &[u8], opts: GlbOptions) -> Encoded
     EncodedPrim {
         idx_offset: ip.idx_offset,
         idx_is_u32: ip.idx_is_u32,
+        idx_mode,
         idx_count: ip.raw_indices.len(),
         nverts: ip.nverts,
         nref,
@@ -1038,6 +1135,107 @@ fn encode_indices_fifo(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
         ef_a[ef_pos] = c;
         ef_b[ef_pos] = a;
         ef_pos = (ef_pos + 1) & 15;
+    }
+
+    (codes, vdata)
+}
+
+/// Upgraded GLBF v2 index coder: 64-entry edge FIFO + 64-entry vertex FIFO with
+/// 1-byte fast-path opcodes whenever an edge matches and the third vertex is `hwm`.
+fn encode_indices_fifo64(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
+    let ntris = canon_idxs.len() / 3;
+    let mut codes = Vec::with_capacity(ntris + ntris / 2);
+    let mut vdata = Vec::with_capacity(ntris / 2);
+
+    let mut hwm: u32 = 0;
+    let mut ef_a = [u32::MAX; 64];
+    let mut ef_b = [u32::MAX; 64];
+    let mut ef_pos: usize = 0;
+    let mut vf = [u32::MAX; 64];
+    let mut vf_pos: usize = 0;
+
+    let encode_v = |v: u32, vf: &[u32; 64], vf_pos: usize, hwm: &mut u32, vdata: &mut Vec<u8>| -> u8 {
+        if v == *hwm {
+            *hwm = v.wrapping_add(1);
+            return 0;
+        }
+        for k in 0..64usize {
+            if vf[vf_pos.wrapping_sub(1 + k) & 63] == v {
+                return (1 + k) as u8;
+            }
+        }
+        if v < *hwm {
+            let d = (*hwm - v) as u64;
+            write_varint(vdata, d << 1);
+        } else {
+            let d = (v - *hwm) as u64;
+            write_varint(vdata, (d << 1) | 1);
+            *hwm = v.wrapping_add(1);
+        }
+        65
+    };
+
+    for t in 0..ntris {
+        let a = canon_idxs[t * 3];
+        let b = canon_idxs[t * 3 + 1];
+        let c = canon_idxs[t * 3 + 2];
+
+        let mut matched: Option<(usize, u8)> = None;
+        for k in 0..64usize {
+            let e_idx = ef_pos.wrapping_sub(1 + k) & 63;
+            let ea = ef_a[e_idx];
+            let eb = ef_b[e_idx];
+            if ea == b && eb == a {
+                matched = Some((k, 0));
+                break;
+            }
+            if ea == c && eb == b {
+                matched = Some((k, 1));
+                break;
+            }
+            if ea == a && eb == c {
+                matched = Some((k, 2));
+                break;
+            }
+        }
+
+        if let Some((k, rot)) = matched {
+            let third = match rot {
+                0 => c,
+                1 => a,
+                _ => b,
+            };
+            if third == hwm {
+                hwm = hwm.wrapping_add(1);
+                // Single-byte fast path: rot in 0..=2, k in 0..=63 -> 0x00..=0xBF!
+                codes.push((rot << 6) | (k as u8));
+            } else {
+                let vc = encode_v(third, &vf, vf_pos, &mut hwm, &mut vdata);
+                codes.push(0xFE);
+                codes.push((rot << 6) | (k as u8));
+                codes.push(vc);
+            }
+            vf[vf_pos] = third;
+            vf_pos = (vf_pos + 1) & 63;
+        } else {
+            codes.push(0xFF);
+            for v in [a, b, c] {
+                let vc = encode_v(v, &vf, vf_pos, &mut hwm, &mut vdata);
+                codes.push(vc);
+                vf[vf_pos] = v;
+                vf_pos = (vf_pos + 1) & 63;
+            }
+        }
+
+        ef_a[ef_pos] = a;
+        ef_b[ef_pos] = b;
+        ef_pos = (ef_pos + 1) & 63;
+        ef_a[ef_pos] = b;
+        ef_b[ef_pos] = c;
+        ef_pos = (ef_pos + 1) & 63;
+        ef_a[ef_pos] = c;
+        ef_b[ef_pos] = a;
+        ef_pos = (ef_pos + 1) & 63;
     }
 
     (codes, vdata)

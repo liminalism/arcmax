@@ -9,7 +9,8 @@ use crate::error::{ArcError, Result};
 // ── Stream & Region Tags ──────────────────────────────────────────────────────
 
 pub const GLBF_MAGIC: &[u8; 4] = b"GLBF";
-pub const GLBF_VERSION: u8 = 1;
+pub const GLBF_VERSION_V1: u8 = 1;
+pub const GLBF_VERSION: u8 = 2;
 
 pub const TAG_EOF: u8 = 0x00;
 pub const TAG_RAW: u8 = 0x01;
@@ -19,6 +20,11 @@ pub const REGION_RAW: u8 = 0;
 pub const REGION_PRIM: u8 = 1;
 pub const REGION_STANDALONE: u8 = 2;
 pub const REGION_IMAGE: u8 = 3;
+pub const REGION_JPEG_LOSSLESS: u8 = 4;
+pub const REGION_PNG_LOSSLESS: u8 = 5;
+
+pub const IDX_FIFO16: u8 = 0;
+pub const IDX_FIFO64: u8 = 1;
 
 pub const PERM_IDENTITY: u8 = 0;
 pub const PERM_DELTA_PLANES: u8 = 1;
@@ -62,7 +68,18 @@ pub enum GlbNormalMode {
     Off,
 }
 
-/// Configuration for [`GlbFilter`] / [`GlbCodec`].
+/// Embedded image handling policy for the lossless GLB filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlbImageMode {
+    /// Automatically apply bit-exact JPEG DCT entropy transcoding (and pixel-exact
+    /// canonical PNG unwrapping when `reorder` is enabled).
+    #[default]
+    Lossless,
+    /// Pass embedded PNG/JPEG blobs through verbatim (faster, GLBF v1 behavior).
+    Raw,
+}
+
+/// Configuration for [`crate::codec::filters::glb::GlbFilter`] / [`crate::codec::filters::glb::GlbCodec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlbOptions {
     /// When `false` (default), output is **100% bit-exact lossless** (every byte
@@ -70,12 +87,15 @@ pub struct GlbOptions {
     ///
     /// When `true` (`glb:reorder`), triangle-indexed primitives are canonicalized
     /// into triangle-discovery vertex order, eliminating the vertex permutation
-    /// stream (~1.8–2.0 MB saved per scrambled 750K-vertex mesh) while keeping
-    /// 100% valid, identical-geometry glTF 2.0 files.
+    /// stream (~1.8–2.0 MB saved per scrambled 750K-vertex mesh) and enabling
+    /// pixel-exact canonical PNG unwrapping while keeping 100% valid,
+    /// identical-geometry glTF 2.0 files.
     pub reorder: bool,
     /// Face-normal prediction policy.
     pub normal_mode: GlbNormalMode,
-    /// Fast mode: skips palette/angle probes for maximum encode throughput.
+    /// Embedded image transform policy (`Lossless` by default).
+    pub image_mode: GlbImageMode,
+    /// Fast mode: skips palette/angle/image probes for maximum encode throughput.
     pub fast: bool,
 }
 
@@ -84,6 +104,7 @@ impl Default for GlbOptions {
         Self {
             reorder: false,
             normal_mode: GlbNormalMode::Auto,
+            image_mode: GlbImageMode::Lossless,
             fast: false,
         }
     }

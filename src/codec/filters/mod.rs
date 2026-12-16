@@ -21,7 +21,7 @@ pub use freearc_delta::{
     compress_freearc_delta_stream, decompress_freearc_delta_stream,
     DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
 };
-pub use glb::{GlbCodec, GlbFilter, GlbNormalMode, GlbOptions};
+pub use glb::{GlbCodec, GlbFilter, GlbImageMode, GlbNormalMode, GlbOptions};
 pub use lpc::{LpcFilter, LpcOptions};
 pub use rawbayer::{RawBayerFilter, RawBayerOptions};
 pub use row_filter::{RowFilter, RowFilterOptions};

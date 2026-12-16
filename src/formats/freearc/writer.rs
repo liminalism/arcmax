@@ -1,7 +1,7 @@
 use crate::codec::filters::{
     compress_freearc_delta_stream, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter,
     BcjArm64Options, BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions, Filter,
-    GlbFilter, GlbNormalMode, GlbOptions, DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
+    GlbFilter, GlbImageMode, GlbNormalMode, GlbOptions, DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
 };
 use crate::codec::traits::Codec;
 use crate::codec::{
@@ -269,11 +269,16 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         }
 
         #[cfg(feature = "glb-encode")]
-        let canonical_owned: Option<Vec<u8>> = if compression_has_glb_reorder(&self.options.compression)
-            && data.len() >= 20
-            && &data[..8] == b"glTF\x02\x00\x00\x00"
+        let canonical_owned: Option<Vec<u8>> = if let Some(glb_opts) =
+            compression_glb_reorder_opts(&self.options.compression)
         {
-            Some(crate::codec::filters::glb::canonicalize_glb(data))
+            if data.len() >= 20 && &data[..8] == b"glTF\x02\x00\x00\x00" {
+                Some(crate::codec::filters::glb::canonicalize_glb_with_opts(
+                    data, &glb_opts,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1998,14 +2003,25 @@ fn compress_freearc_dispack_stage(data: &[u8], params: &[String]) -> Result<(Vec
 }
 
 #[cfg(feature = "glb-encode")]
-fn compression_has_glb_reorder(compression: &str) -> bool {
-    parse_codec_chain(compression).iter().any(|spec| {
-        matches!(spec.name.as_str(), "glb" | "gltf")
-            && spec
-                .params
-                .iter()
-                .any(|p| matches!(p.to_ascii_lowercase().as_str(), "reorder" | "r" | "canon"))
-    })
+fn compression_glb_reorder_opts(compression: &str) -> Option<GlbOptions> {
+    use crate::codec::filters::glb::GlbImageMode;
+    for spec in parse_codec_chain(compression) {
+        if matches!(spec.name.as_str(), "glb" | "gltf") {
+            let mut opts = GlbOptions::default();
+            for p in &spec.params {
+                match p.to_ascii_lowercase().as_str() {
+                    "reorder" | "r" | "canon" => opts.reorder = true,
+                    "img=raw" | "noimg" | "noimage" => opts.image_mode = GlbImageMode::Raw,
+                    "img=lossless" => opts.image_mode = GlbImageMode::Lossless,
+                    _ => {}
+                }
+            }
+            if opts.reorder {
+                return Some(opts);
+            }
+        }
+    }
+    None
 }
 
 fn compress_freearc_glb_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
@@ -2019,6 +2035,8 @@ fn compress_freearc_glb_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>
             "max" => opts.fast = false,
             "nrm=auto" | "normal=auto" => opts.normal_mode = GlbNormalMode::Auto,
             "nrm=off" | "normal=off" | "nonrm" => opts.normal_mode = GlbNormalMode::Off,
+            "img=lossless" | "img=auto" => opts.image_mode = GlbImageMode::Lossless,
+            "img=raw" | "noimg" => opts.image_mode = GlbImageMode::Raw,
             other => bail!("unknown glb parameter: {other}"),
         }
     }
@@ -2030,6 +2048,9 @@ fn compress_freearc_glb_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>
     }
     if opts.normal_mode == GlbNormalMode::Off {
         canonical.push_str(":nrm=off");
+    }
+    if opts.image_mode == GlbImageMode::Raw {
+        canonical.push_str(":img=raw");
     }
     let mut filter = GlbFilter::new(opts);
     let mut out = Vec::with_capacity(data.len());
