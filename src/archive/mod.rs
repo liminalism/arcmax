@@ -1,10 +1,11 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use crate::error::{ArcError, Result};
 
 pub use crate::formats::arcmax::{
-    ArchiveReader, ArchiveWriter, ExtractProgress, FileEntry, Footer, Locator, WriteProgress,
+    ArchiveReader, ArchiveReader as ArcMaxReader, ArchiveWriter, ArchiveWriter as ArcMaxWriter,
+    ExtractProgress, FileEntry, Footer, Locator, WriteProgress,
 };
 pub use crate::formats::freearc::reader::FreeArcReader;
 pub use crate::formats::freearc::writer::{ArchiveOptions as FreeArcOptions, FreeArcWriter};
@@ -18,7 +19,7 @@ pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
     let mut magic = [0u8; 8];
     let n = file.read(&mut magic)?;
     if n == 8 && &magic == crate::formats::arcmax::wire::STREAM_MAGIC {
-        return crate::formats::recovery::repair_arcmax_archive(path).map_err(Into::into);
+        return crate::formats::recovery::repair_arcmax_archive(path);
     }
     file.seek(SeekFrom::Start(0))?;
     if (n >= 4 && &magic[..4] == crate::formats::freearc::constants::ARC_SIGNATURE)
@@ -34,9 +35,9 @@ pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
     match crate::formats::recovery::repair_arcmax_archive(path) {
         Ok(report) => Ok(report),
         Err(arcmax_err) => FreeArcReader::repair_file(path).map_err(|freearc_err| {
-            anyhow!(
+            ArcError::Archive(format!(
                 "Failed to repair archive as ArcMax ({arcmax_err}) or FreeArc ({freearc_err})"
-            )
+            ))
         }),
     }
 }
@@ -151,8 +152,8 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
             return Ok(Self::SeaArc(reader));
         }
 
-        Err(anyhow!(
-            "Unrecognized archive format (not ArcMax, FreeArc, or Classic SEA ARC)"
+        Err(ArcError::InvalidArchive(
+            "unrecognized archive format (not ArcMax, FreeArc, or Classic SEA ARC)",
         ))
     }
 
@@ -306,7 +307,7 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
 
 /// Sanitize a relative archive entry path to prevent directory traversal.
 pub fn sanitize_entry_path(raw: &str) -> Result<std::path::PathBuf> {
-    crate::formats::freearc::reader::sanitize_relative_path(raw)
+    crate::formats::freearc::reader::sanitize_relative_path(raw).map_err(ArcError::from_anyhow)
 }
 
 #[cfg(test)]

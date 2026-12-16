@@ -2,8 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use arcmax::archive::{
-    repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, VolumeWriter, WriteProgress,
+    repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, FreeArcOptions,
+    FreeArcWriter, VolumeWriter, WriteProgress,
 };
+#[cfg(feature = "zstd")]
 use arcmax::codec::ZstdOptions;
 use arcmax::Method;
 use std::io::{self, IsTerminal, Seek, Write};
@@ -245,10 +247,21 @@ fn run_renderer(rx: mpsc::Receiver<ProgressEvent>) {
 // Argument parsing
 // ============================================================================
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateFormat {
+    ArcMax,
+    FreeArc,
+}
+
 struct CreateOpts {
     output: PathBuf,
     inputs: Vec<PathBuf>,
+    format: CreateFormat,
     method: Method,
+    method_str: String,
+    level: i32,
+    encryption: Option<String>,
+    password: Option<String>,
     block_threshold: usize,
     volume_size: Option<u64>,
     recovery_percent: u8,
@@ -314,13 +327,16 @@ fn parse_args(args: &[String]) -> Result<Command> {
 
 fn parse_create(args: &[String]) -> Result<Command> {
     if args.is_empty() {
-        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>]");
+        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--format arcmax|freearc] [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-p <PASS>]");
     }
 
     let mut output: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut method_str = "zstd".to_string();
-    let mut level: i32 = 22;
+    let mut format = CreateFormat::ArcMax;
+    let mut method_str: Option<String> = None;
+    let mut level: Option<i32> = None;
+    let mut encryption: Option<String> = None;
+    let mut password: Option<String> = None;
     let mut block_threshold: usize = 256 * 1024 * 1024;
     let mut volume_size: Option<u64> = None;
     let mut recovery_percent: u8 = 0;
@@ -328,21 +344,50 @@ fn parse_create(args: &[String]) -> Result<Command> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--format" | "-f" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --format"))?;
+                format = match v.trim().to_ascii_lowercase().as_str() {
+                    "arcmax" | "amx" => CreateFormat::ArcMax,
+                    "freearc" | "fa" | "arc" => CreateFormat::FreeArc,
+                    other => bail!("Unknown --format '{other}'. Use 'arcmax' or 'freearc'."),
+                };
+            }
             "--method" | "-m" => {
                 i += 1;
-                method_str = args
-                    .get(i)
-                    .ok_or_else(|| anyhow::anyhow!("Missing value after --method"))?
-                    .clone();
+                method_str = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("Missing value after --method"))?
+                        .clone(),
+                );
             }
             "--level" | "-l" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --level"))?;
-                level = v
-                    .parse()
-                    .with_context(|| format!("Invalid --level '{v}'"))?;
+                level = Some(
+                    v.parse()
+                        .with_context(|| format!("Invalid --level '{v}'"))?,
+                );
+            }
+            "--encrypt" | "-e" => {
+                i += 1;
+                encryption = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("Missing value after --encrypt"))?
+                        .clone(),
+                );
+            }
+            "--password" | "-p" => {
+                i += 1;
+                password = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("Missing value after --password"))?
+                        .clone(),
+                );
             }
             "--block" | "-b" => {
                 i += 1;
@@ -398,11 +443,51 @@ fn parse_create(args: &[String]) -> Result<Command> {
         bail!("create requires at least one input path");
     }
 
-    let method = build_method(&method_str, level)?;
+    let default_method = match format {
+        CreateFormat::FreeArc => "lzma",
+        CreateFormat::ArcMax => {
+            #[cfg(feature = "zstd")]
+            {
+                "zstd"
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                "lzma"
+            }
+        }
+    };
+    let method_str = method_str.unwrap_or_else(|| default_method.to_string());
+    let level = level.unwrap_or(match format {
+        CreateFormat::FreeArc => 5,
+        CreateFormat::ArcMax => {
+            #[cfg(feature = "zstd")]
+            {
+                22
+            }
+            #[cfg(not(feature = "zstd"))]
+            {
+                5
+            }
+        }
+    });
+
+    if password.is_some() && encryption.is_none() && format == CreateFormat::FreeArc {
+        encryption = Some("aes-256".to_string());
+    }
+
+    let method = match format {
+        CreateFormat::ArcMax => build_method(&method_str, level)?,
+        CreateFormat::FreeArc => Method::Store,
+    };
     Ok(Command::Create(CreateOpts {
         output,
         inputs,
+        format,
         method,
+        method_str,
+        level,
+        encryption,
+        password,
         block_threshold,
         volume_size,
         recovery_percent,
@@ -563,9 +648,13 @@ fn build_method(name: &str, level: i32) -> Result<Method> {
     // works without having to enumerate them here.
     match name.trim().to_ascii_lowercase().as_str() {
         "store" => return Ok(Method::Store),
+        #[cfg(feature = "lz4")]
         "lz4" => return Ok(Method::Lz4(arcmax::codec::Lz4Options::default())),
+        #[cfg(feature = "zstd")]
         "zstd" => return Ok(Method::Zstd(ZstdOptions { level })),
-        _ => {}
+        _ => {
+            let _ = level;
+        }
     }
     // Delegate to the full parser (supports tornado, lzma, ppmd, brotli,
     // pipeline chains like "lz4+zstd:3", etc.)
@@ -675,7 +764,12 @@ fn wizard_create() -> Result<()> {
     cmd_create(CreateOpts {
         output,
         inputs,
+        format: CreateFormat::ArcMax,
         method,
+        method_str,
+        level,
+        encryption: None,
+        password: None,
         block_threshold: 256 * 1024 * 1024,
         volume_size: None,
         recovery_percent: 0,
@@ -774,80 +868,140 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
     let tx2 = tx.clone();
     let start = Instant::now();
 
-    let (arc_size, vol_count) = if let Some(vol_size) = opts.volume_size {
-        let mut writer = ArchiveWriter::create_volumes(&opts.output, vol_size)
-            .context("initializing multi-volume archive writer")?
-            .with_method(opts.method)
-            .with_block_threshold(opts.block_threshold)
-            .with_recovery_percent(opts.recovery_percent)
-            .with_progress(move |p: WriteProgress| {
-                let _ = tx2.try_send(ProgressEvent::Writing {
-                    block_id: p.block_id,
-                    total_blocks_hint: est_blocks,
-                    files_in_block: p.files_in_block,
-                    ratio: p.block_ratio,
-                    bytes_done: p.total_uncompressed_bytes,
-                    total_bytes,
-                });
-            });
-
-        let write_res = (|| -> Result<Vec<PathBuf>> {
-            for input in &opts.inputs {
-                add_path(&mut writer, input)?;
-            }
-            let vol = writer.finish().context("finalizing archive")?;
-            vol.finish_volumes().context("flushing volumes")
-        })();
-        match write_res {
-            Ok(paths) => {
-                let total_vol_bytes: u64 = paths
-                    .iter()
-                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                    .sum();
-                (total_vol_bytes, Some(paths.len()))
-            }
-            Err(err) => {
-                drop(tx);
-                let _ = renderer.join();
-                return Err(err);
+    let (arc_size, vol_count) = match opts.format {
+        CreateFormat::FreeArc => {
+            let fa_opts = FreeArcOptions {
+                compression: opts.method_str,
+                compression_level: opts.level,
+                encryption: opts.encryption,
+                password: opts.password,
+            };
+            if let Some(vol_size) = opts.volume_size {
+                let mut writer = FreeArcWriter::create_volumes(&opts.output, vol_size, fa_opts)
+                    .context("initializing multi-volume FreeArc writer")?
+                    .with_recovery_percent(opts.recovery_percent);
+                let write_res = (|| -> Result<Vec<PathBuf>> {
+                    for input in &opts.inputs {
+                        add_path_freearc(&mut writer, input)?;
+                    }
+                    let vol = writer.finish().context("finalizing FreeArc archive")?;
+                    vol.finish_volumes().context("flushing volumes")
+                })();
+                match write_res {
+                    Ok(paths) => {
+                        let total_vol_bytes: u64 = paths
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                            .sum();
+                        (total_vol_bytes, Some(paths.len()))
+                    }
+                    Err(err) => {
+                        drop(tx);
+                        let _ = renderer.join();
+                        return Err(err);
+                    }
+                }
+            } else {
+                let file = std::fs::File::create(&opts.output)
+                    .with_context(|| format!("creating {}", opts.output.display()))?;
+                let mut writer = FreeArcWriter::new(file, fa_opts)
+                    .context("initializing FreeArc writer")?
+                    .with_recovery_percent(opts.recovery_percent);
+                let write_res = (|| -> Result<()> {
+                    for input in &opts.inputs {
+                        add_path_freearc(&mut writer, input)?;
+                    }
+                    writer.finish().context("finalizing FreeArc archive")?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    drop(tx);
+                    let _ = renderer.join();
+                    return Err(err);
+                }
+                let size = std::fs::metadata(&opts.output)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                (size, None)
             }
         }
-    } else {
-        let file = std::fs::File::create(&opts.output)
-            .with_context(|| format!("creating {}", opts.output.display()))?;
-        let mut writer = ArchiveWriter::new(file)
-            .context("initializing archive writer")?
-            .with_method(opts.method)
-            .with_block_threshold(opts.block_threshold)
-            .with_recovery_percent(opts.recovery_percent)
-            .with_progress(move |p: WriteProgress| {
-                let _ = tx2.try_send(ProgressEvent::Writing {
-                    block_id: p.block_id,
-                    total_blocks_hint: est_blocks,
-                    files_in_block: p.files_in_block,
-                    ratio: p.block_ratio,
-                    bytes_done: p.total_uncompressed_bytes,
-                    total_bytes,
-                });
-            });
+        CreateFormat::ArcMax => {
+            if let Some(vol_size) = opts.volume_size {
+                let mut writer = ArchiveWriter::create_volumes(&opts.output, vol_size)
+                    .context("initializing multi-volume archive writer")?
+                    .with_method(opts.method)
+                    .with_block_threshold(opts.block_threshold)
+                    .with_recovery_percent(opts.recovery_percent)
+                    .with_progress(move |p: WriteProgress| {
+                        let _ = tx2.try_send(ProgressEvent::Writing {
+                            block_id: p.block_id,
+                            total_blocks_hint: est_blocks,
+                            files_in_block: p.files_in_block,
+                            ratio: p.block_ratio,
+                            bytes_done: p.total_uncompressed_bytes,
+                            total_bytes,
+                        });
+                    });
 
-        let write_res = (|| -> Result<()> {
-            for input in &opts.inputs {
-                add_path(&mut writer, input)?;
+                let write_res = (|| -> Result<Vec<PathBuf>> {
+                    for input in &opts.inputs {
+                        add_path(&mut writer, input)?;
+                    }
+                    let vol = writer.finish().context("finalizing archive")?;
+                    vol.finish_volumes().context("flushing volumes")
+                })();
+                match write_res {
+                    Ok(paths) => {
+                        let total_vol_bytes: u64 = paths
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                            .sum();
+                        (total_vol_bytes, Some(paths.len()))
+                    }
+                    Err(err) => {
+                        drop(tx);
+                        let _ = renderer.join();
+                        return Err(err);
+                    }
+                }
+            } else {
+                let file = std::fs::File::create(&opts.output)
+                    .with_context(|| format!("creating {}", opts.output.display()))?;
+                let mut writer = ArchiveWriter::new(file)
+                    .context("initializing archive writer")?
+                    .with_method(opts.method)
+                    .with_block_threshold(opts.block_threshold)
+                    .with_recovery_percent(opts.recovery_percent)
+                    .with_progress(move |p: WriteProgress| {
+                        let _ = tx2.try_send(ProgressEvent::Writing {
+                            block_id: p.block_id,
+                            total_blocks_hint: est_blocks,
+                            files_in_block: p.files_in_block,
+                            ratio: p.block_ratio,
+                            bytes_done: p.total_uncompressed_bytes,
+                            total_bytes,
+                        });
+                    });
+
+                let write_res = (|| -> Result<()> {
+                    for input in &opts.inputs {
+                        add_path(&mut writer, input)?;
+                    }
+                    writer.finish().context("finalizing archive")?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    drop(tx);
+                    let _ = renderer.join();
+                    return Err(err);
+                }
+
+                let size = std::fs::metadata(&opts.output)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                (size, None)
             }
-            writer.finish().context("finalizing archive")?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            drop(tx);
-            let _ = renderer.join();
-            return Err(err);
         }
-
-        let size = std::fs::metadata(&opts.output)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        (size, None)
     };
 
     let elapsed = start.elapsed();
@@ -1075,6 +1229,47 @@ fn add_path<W: Write + Seek>(writer: &mut ArchiveWriter<W>, path: &Path) -> Resu
     Ok(())
 }
 
+/// Recursively walk a path and add all files/directories to a `FreeArcWriter`.
+fn add_path_freearc<W: Write + Seek>(writer: &mut FreeArcWriter<W>, path: &Path) -> Result<()> {
+    if path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| format!("non-UTF-8 filename: {}", path.display()))?;
+        writer
+            .add_path(path, name)
+            .with_context(|| format!("adding {name}"))?;
+        return Ok(());
+    }
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("non-UTF-8 directory name: {}", path.display()))?;
+
+    for entry in WalkDir::new(path).sort_by_file_name() {
+        let entry = entry.with_context(|| format!("walking {}", path.display()))?;
+        let rel = entry
+            .path()
+            .strip_prefix(path)
+            .expect("walkdir always returns paths under root");
+        let arc_path = if rel.as_os_str().is_empty() {
+            base_name.to_string()
+        } else {
+            let rel_str = rel
+                .to_str()
+                .with_context(|| format!("non-UTF-8 path: {}", rel.display()))?;
+            format!("{base_name}/{}", rel_str.replace('\\', "/"))
+        };
+        if entry.file_type().is_dir() || entry.file_type().is_file() {
+            writer
+                .add_path(entry.path(), &arc_path)
+                .with_context(|| format!("adding {arc_path}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Return (file_count, total_bytes) for a file or directory tree.
 fn scan_path(path: &Path) -> Result<(u64, u64)> {
     let mut count = 0u64;
@@ -1105,14 +1300,16 @@ fn print_help() {
     println!("  arcmax list    <input.arc> [-p <password>]");
     println!("  arcmax verify  <input.arc> [-p <password>]");
     println!("  arcmax repair  <input.arc>");
-    println!("  arcmax create  <output.arc> <path...> [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>]");
+    println!("  arcmax create  <output.arc> <path...> [--format arcmax|freearc] [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>]");
     println!("  arcmax                                           — interactive wizard");
     println!();
     println!("OPTIONS:");
+    println!("  -f, --format   FMT         Archive format for create: arcmax (default) or freearc");
     println!("  -o, --output   DIR         Destination directory for extract (default: .)");
     println!("  -p, --password PASS        Password for encrypted FreeArc archives");
-    println!("  -m, --method   METHOD      Compression algorithm for create (default: zstd)");
-    println!("  -l, --level    N           Zstd level 1-22 (default: 22)");
+    println!("  -e, --encrypt  CIPHER      Encryption cipher for --format freearc (e.g. aes-256, twofish-256/cfb)");
+    println!("  -m, --method   METHOD      Compression method for create (default: zstd for arcmax, lzma for freearc)");
+    println!("  -l, --level    N           Compression level (default: 22 for zstd, 5 for freearc)");
     println!("  -b, --block    N[K|M|G]    Solid block size for create (default: 256M)");
     println!("  -v, --volume   N[K|M|G]    Split output into multi-volume files (.001, .002, ...)");
     println!("  -r, --recovery PCT         Add Reed-Solomon recovery record (1-100%)");

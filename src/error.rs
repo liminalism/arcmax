@@ -30,6 +30,29 @@ pub enum ArcError {
 
     #[error("wrong password or corrupted encrypted data")]
     CryptoVerificationFailed,
+
+    #[error("{0}")]
+    Archive(String),
+}
+
+impl ArcError {
+    /// Convert an internal `anyhow::Error` into a typed public [`ArcError`]
+    /// without exposing `anyhow` in the public API.
+    pub(crate) fn from_anyhow(err: anyhow::Error) -> Self {
+        match err.downcast::<ArcError>() {
+            Ok(arc_err) => arc_err,
+            Err(err) => match err.downcast::<crate::core::crypto::CryptoError>() {
+                Ok(crate::core::crypto::CryptoError::InvalidPassword) => {
+                    ArcError::CryptoVerificationFailed
+                }
+                Ok(other) => ArcError::Archive(other.to_string()),
+                Err(err) => match err.downcast::<std::io::Error>() {
+                    Ok(io_err) => ArcError::Io(io_err),
+                    Err(err) => ArcError::Archive(format!("{err:#}")),
+                },
+            },
+        }
+    }
 }
 
 impl From<crate::srep::SrepError> for ArcError {

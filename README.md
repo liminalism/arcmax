@@ -64,6 +64,10 @@ arcmax verify archive.arc
 arcmax create out.arc ./folder --method zstd --level 22
 arcmax create out.arc ./folder --volume 10M --recovery 10
 
+# Create an official FreeArc 0.67-compatible archive (with optional encryption & recovery)
+arcmax create out.arc ./folder --format freearc --method rep:16m+exe+delta+lzma:16m
+arcmax create secret.arc ./folder --format freearc -e aes-256 -p mypassword --recovery 10
+
 # Repair a damaged archive in place using its recovery record
 arcmax repair out.arc
 
@@ -76,7 +80,7 @@ arcmax
 | `extract <input.arc> [dest] [-o dir] [-p pass]` | `x`, `e` | Extract archive contents |
 | `list <input.arc> [-p pass]` | `l`, `t` | List archive entries and format |
 | `verify <input.arc> [-p pass]` | `v` | Verify checksums without extracting |
-| `create <out.arc> <paths...> [opts]` | `c` | Create an ArcMax archive |
+| `create <out.arc> <paths...> [opts]` | `c` | Create an ArcMax or FreeArc (`--format freearc`) archive |
 | `repair <input.arc>` | `r` | Repair a damaged archive via Reed-Solomon recovery |
 
 ---

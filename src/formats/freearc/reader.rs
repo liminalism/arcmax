@@ -2,6 +2,7 @@ use crate::codec::filters::{BcjX86Filter, BcjX86Options, DispackFilter, DispackO
 use crate::codec::traits::Codec;
 use crate::codec::{XzCodec, XzOptions};
 use crate::core::crypto::{CascadedDecryptor, EncryptionInfo};
+use crate::error::{ArcError, Result as ArcResult};
 use crate::formats::arcmax::ExtractProgress;
 use crate::formats::freearc::block::BlockDescriptor;
 use crate::formats::freearc::constants::{BlockType, ARC_SIGNATURE};
@@ -48,7 +49,11 @@ impl<R: Read + Seek> FreeArcReader<R> {
         found_footer
     }
 
-    pub fn new(mut reader: R, password: Option<String>) -> Result<Self> {
+    pub fn new(reader: R, password: Option<String>) -> ArcResult<Self> {
+        Self::new_inner(reader, password).map_err(ArcError::from_anyhow)
+    }
+
+    fn new_inner(mut reader: R, password: Option<String>) -> Result<Self> {
         let file_size = reader.seek(SeekFrom::End(0))?;
 
         // 1. Find Footer Descriptor (and set its payload position immediately before it).
@@ -189,6 +194,16 @@ impl<R: Read + Seek> FreeArcReader<R> {
         data: &[u8],
         orig_size: usize,
         password: Option<&str>,
+    ) -> ArcResult<Vec<u8>> {
+        Self::decompress_data_inner(method, data, orig_size, password)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn decompress_data_inner(
+        method: &str,
+        data: &[u8],
+        orig_size: usize,
+        password: Option<&str>,
     ) -> Result<Vec<u8>> {
         let chain = parse_codec_chain(method);
         let first_encryption = chain
@@ -295,7 +310,12 @@ impl<R: Read + Seek> FreeArcReader<R> {
         })
     }
 
-    pub fn extract_file(&self, file_index: usize) -> Result<Vec<u8>> {
+    pub fn extract_file(&self, file_index: usize) -> ArcResult<Vec<u8>> {
+        self.extract_file_inner(file_index)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn extract_file_inner(&self, file_index: usize) -> Result<Vec<u8>> {
         let file_info = self
             .directory
             .files
@@ -337,7 +357,17 @@ impl<R: Read + Seek> FreeArcReader<R> {
 
     /// Extract every file in the archive, decompressing each solid block only
     /// ONCE (instead of once per file) and invoking `on_file` for each file.
-    pub fn extract_all_with_callback<F>(&self, mut on_file: F) -> Result<()>
+    pub fn extract_all_with_callback<F>(&self, mut on_file: F) -> ArcResult<()>
+    where
+        F: FnMut(ExtractProgress, bool, Vec<u8>) -> ArcResult<()>,
+    {
+        self.extract_all_with_callback_inner(|p, is_dir, data| {
+            on_file(p, is_dir, data).map_err(anyhow::Error::from)
+        })
+        .map_err(ArcError::from_anyhow)
+    }
+
+    fn extract_all_with_callback_inner<F>(&self, mut on_file: F) -> Result<()>
     where
         F: FnMut(ExtractProgress, bool, Vec<u8>) -> Result<()>,
     {
@@ -455,7 +485,23 @@ impl<R: Read + Seek> FreeArcReader<R> {
     /// `dest_dir` is `None`), decompressing each solid block once and using
     /// constant-memory streaming pipelines for large blocks (like multi-GB
     /// `rep+exe+delta+lzma+aes` solid blocks).
-    pub fn process_all_streaming<F>(&self, dest_dir: Option<&Path>, mut on_progress: F) -> Result<(usize, u64)>
+    pub fn process_all_streaming<F>(
+        &self,
+        dest_dir: Option<&Path>,
+        on_progress: F,
+    ) -> ArcResult<(usize, u64)>
+    where
+        F: FnMut(ExtractProgress),
+    {
+        self.process_all_streaming_inner(dest_dir, on_progress)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn process_all_streaming_inner<F>(
+        &self,
+        dest_dir: Option<&Path>,
+        mut on_progress: F,
+    ) -> Result<(usize, u64)>
     where
         F: FnMut(ExtractProgress),
     {
@@ -625,7 +671,7 @@ impl<R: Read + Seek> FreeArcReader<R> {
     }
 
     /// Verify every solid block and file CRC-32 without writing to disk.
-    pub fn verify_all(&self) -> Result<(usize, u64)> {
+    pub fn verify_all(&self) -> ArcResult<(usize, u64)> {
         self.process_all_streaming(None, |_| {})
     }
 }
@@ -636,7 +682,11 @@ impl FreeArcReader<std::fs::File> {
     /// per-shard CRC-32s, repair corrupted data, header, directory, or
     /// descriptor bytes in place using Reed-Solomon reconstruction, and
     /// re-verify the repaired archive.
-    pub fn repair_file(path: &Path) -> Result<RecoveryReport> {
+    pub fn repair_file(path: &Path) -> ArcResult<RecoveryReport> {
+        Self::repair_file_inner(path).map_err(ArcError::from_anyhow)
+    }
+
+    fn repair_file_inner(path: &Path) -> Result<RecoveryReport> {
         let (report, hdr) = {
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
@@ -1823,7 +1873,7 @@ fn decompress_4x4_native(
             } else if out_size < 0 {
                 bail!("Invalid negative 4x4 chunk output size: {out_size}");
             } else {
-                FreeArcReader::<Cursor<Vec<u8>>>::decompress_data(
+                FreeArcReader::<Cursor<Vec<u8>>>::decompress_data_inner(
                     &inner_method,
                     payload,
                     out_size as usize,

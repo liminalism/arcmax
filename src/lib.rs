@@ -22,5 +22,9 @@ pub use api::{
     compress, compress_stream, compress_with, decompress, decompress_stream, decompress_with,
     CompressionOptions, DecompressionOptions,
 };
+pub use archive::{
+    repair_archive, AnyArchiveReader, ArcMaxReader, ArcMaxWriter, ArchiveFormat, FreeArcOptions,
+    FreeArcReader, FreeArcWriter, RecoveryReport, UnifiedEntry,
+};
 pub use error::{ArcError, Result};
 pub use method::{CodecPipeline, Method};

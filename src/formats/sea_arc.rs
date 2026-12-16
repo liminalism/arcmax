@@ -13,6 +13,7 @@
 //! - Method 9: Squashed (PKARC dynamic 9..13-bit LZW with clear code, no RLE90)
 //! - Informational subheaders (methods 20..=29) are skipped cleanly.
 
+use crate::error::{ArcError, Result as ArcResult};
 use crate::formats::arcmax::ExtractProgress;
 use anyhow::{anyhow, bail, Result};
 use std::io::{Read, Seek, SeekFrom};
@@ -100,7 +101,11 @@ impl<R: Read + Seek> SeaArcReader<R> {
         hdr_len.saturating_add(comp_size) <= file_size
     }
 
-    pub fn open(mut reader: R) -> Result<Self> {
+    pub fn open(reader: R) -> ArcResult<Self> {
+        Self::open_inner(reader).map_err(ArcError::from_anyhow)
+    }
+
+    fn open_inner(mut reader: R) -> Result<Self> {
         let file_size = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
 
@@ -227,7 +232,12 @@ impl<R: Read + Seek> SeaArcReader<R> {
         &self.entries
     }
 
-    pub fn extract_entry(&mut self, index: usize) -> Result<Vec<u8>> {
+    pub fn extract_entry(&mut self, index: usize) -> ArcResult<Vec<u8>> {
+        self.extract_entry_inner(index)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn extract_entry_inner(&mut self, index: usize) -> Result<Vec<u8>> {
         let entry = self
             .entries
             .get(index)
@@ -262,9 +272,9 @@ impl<R: Read + Seek> SeaArcReader<R> {
         Ok(decoded)
     }
 
-    pub fn extract_all_with_callback<F>(&mut self, mut on_file: F) -> Result<()>
+    pub fn extract_all_with_callback<F>(&mut self, mut on_file: F) -> ArcResult<()>
     where
-        F: FnMut(ExtractProgress, Vec<u8>) -> Result<()>,
+        F: FnMut(ExtractProgress, Vec<u8>) -> ArcResult<()>,
     {
         let total_files = self.entries.len();
         let total_bytes: u64 = self.entries.iter().map(|e| e.original_size as u64).sum();
@@ -291,7 +301,7 @@ impl<R: Read + Seek> SeaArcReader<R> {
         Ok(())
     }
 
-    pub fn verify_all(&mut self) -> Result<(usize, u64)> {
+    pub fn verify_all(&mut self) -> ArcResult<(usize, u64)> {
         let mut count = 0usize;
         let mut bytes = 0u64;
         self.extract_all_with_callback(|progress, _data| {

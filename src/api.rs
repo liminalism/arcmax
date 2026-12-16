@@ -6,7 +6,6 @@
 
 use std::io::{Cursor, Read, Write};
 
-use crate::codec::zstd::ZstdOptions;
 use crate::error::{ArcError, Result};
 use crate::method::{CodecPipeline, Method};
 
@@ -27,8 +26,13 @@ pub struct CompressionOptions {
 
 impl Default for CompressionOptions {
     fn default() -> Self {
+        #[cfg(feature = "zstd")]
+        let method = Method::Zstd(crate::codec::zstd::ZstdOptions { level: 3 });
+        #[cfg(not(feature = "zstd"))]
+        let method = Method::Lzma(crate::codec::lzma::LzmaOptions::default());
+
         Self {
-            method: Method::Zstd(ZstdOptions { level: 3 }),
+            method,
             password: None,
             block_size: 8 * 1024 * 1024,
         }
@@ -66,7 +70,8 @@ impl DecompressionOptions {
     }
 }
 
-/// Compress bytes with the default public method (`zstd:3`).
+/// Compress bytes with the default public method (`zstd:3` when the `zstd`
+/// feature is enabled, or `lzma` when built with `--no-default-features`).
 pub fn compress(input: &[u8]) -> Result<Vec<u8>> {
     compress_with(input, CompressionOptions::default())
 }
@@ -136,6 +141,14 @@ mod tests {
     use crate::codec::lzma::LzmaOptions;
     use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions};
     use crate::method::ast::BlockedOptions;
+
+    #[test]
+    fn default_compress_roundtrips_under_any_feature_set() {
+        let payload = b"Default public compress/decompress roundtrip! ".repeat(64);
+        let compressed = compress(&payload).unwrap();
+        let plain = decompress(&compressed).unwrap();
+        assert_eq!(plain, payload);
+    }
 
     #[test]
     fn encrypted_roundtrip_multi_chunk_distinct_ivs() {

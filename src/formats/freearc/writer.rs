@@ -7,6 +7,7 @@ use crate::codec::{
     DictOptions, GrzipOptions, MmOptions, RepOptions, TtaOptions, XzCodec, XzOptions,
 };
 use crate::core::crypto::{CascadedDecryptor, EncryptionGenerator, EncryptionInfo};
+use crate::error::{ArcError, Result as ArcResult};
 use crate::formats::freearc::block::BlockDescriptor;
 use crate::formats::freearc::constants::BlockType;
 use crate::formats::freearc::directory::{DataBlockInfo, DirectoryBlock, FileInfo};
@@ -70,7 +71,11 @@ pub struct FreeArcWriter<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> FreeArcWriter<W> {
-    pub fn new(mut writer: W, options: ArchiveOptions) -> Result<Self> {
+    pub fn new(writer: W, options: ArchiveOptions) -> ArcResult<Self> {
+        Self::new_inner(writer, options).map_err(ArcError::from_anyhow)
+    }
+
+    fn new_inner(mut writer: W, options: ArchiveOptions) -> Result<Self> {
         let start_offset = writer.stream_position()?;
 
         // Official FreeArc 0.67 layout starts at offset 0 with the 8-byte Header
@@ -154,11 +159,16 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         }
     }
 
-    pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
+    pub fn add_file(&mut self, path: &str, data: &[u8]) -> ArcResult<()> {
         self.add_file_with_time(path, data, 0)
     }
 
-    pub fn add_file_with_time(&mut self, path: &str, data: &[u8], mtime_unix: u32) -> Result<()> {
+    pub fn add_file_with_time(&mut self, path: &str, data: &[u8], mtime_unix: u32) -> ArcResult<()> {
+        self.add_file_with_time_inner(path, data, mtime_unix)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn add_file_with_time_inner(&mut self, path: &str, data: &[u8], mtime_unix: u32) -> Result<()> {
         let normalized = path.replace('\\', "/");
         let normalized = normalized.trim_start_matches('/');
         if normalized.is_empty() {
@@ -191,7 +201,12 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         Ok(())
     }
 
-    pub fn add_dir(&mut self, path: &str, mtime_unix: u32) -> Result<()> {
+    pub fn add_dir(&mut self, path: &str, mtime_unix: u32) -> ArcResult<()> {
+        self.add_dir_inner(path, mtime_unix)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn add_dir_inner(&mut self, path: &str, mtime_unix: u32) -> Result<()> {
         let normalized = path.replace('\\', "/");
         let normalized = normalized.trim_matches('/');
         if normalized.is_empty() {
@@ -217,7 +232,12 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         Ok(())
     }
 
-    pub fn add_path(&mut self, disk_path: &Path, archive_path: &str) -> Result<()> {
+    pub fn add_path(&mut self, disk_path: &Path, archive_path: &str) -> ArcResult<()> {
+        self.add_path_inner(disk_path, archive_path)
+            .map_err(ArcError::from_anyhow)
+    }
+
+    fn add_path_inner(&mut self, disk_path: &Path, archive_path: &str) -> Result<()> {
         let meta = std::fs::metadata(disk_path)?;
         let mtime_unix = meta
             .modified()
@@ -227,7 +247,7 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             .unwrap_or(0);
 
         if meta.is_dir() {
-            self.add_dir(archive_path, mtime_unix)
+            self.add_dir_inner(archive_path, mtime_unix)
         } else {
             let normalized = archive_path.replace('\\', "/");
             let normalized = normalized.trim_start_matches('/');
@@ -277,7 +297,11 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         }
     }
 
-    pub fn flush_block(&mut self) -> Result<()> {
+    pub fn flush_block(&mut self) -> ArcResult<()> {
+        self.flush_block_inner().map_err(ArcError::from_anyhow)
+    }
+
+    fn flush_block_inner(&mut self) -> Result<()> {
         if self.pending_data.is_empty() {
             return Ok(());
         }
@@ -432,7 +456,11 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         Ok((processed, method_stages.join("+")))
     }
 
-    pub fn finish(mut self) -> Result<W> {
+    pub fn finish(self) -> ArcResult<W> {
+        self.finish_inner().map_err(ArcError::from_anyhow)
+    }
+
+    fn finish_inner(mut self) -> Result<W> {
         self.flush_block()?;
         self.flush_empty_files_block()?;
 
@@ -573,8 +601,8 @@ impl FreeArcWriter<VolumeWriter> {
         base_path: &Path,
         volume_size: u64,
         options: ArchiveOptions,
-    ) -> Result<Self> {
-        let writer = VolumeWriter::new(base_path, volume_size).map_err(|e| anyhow!("{e}"))?;
+    ) -> ArcResult<Self> {
+        let writer = VolumeWriter::new(base_path, volume_size)?;
         Self::new(writer, options)
     }
 }

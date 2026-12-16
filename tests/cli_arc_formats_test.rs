@@ -165,3 +165,62 @@ fn cli_lists_verifies_and_extracts_sea_arc_archive() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_creates_and_roundtrips_freearc_format() {
+    let root = temp_dir("cli_create_freearc");
+    let src = root.join("bundle");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("a.txt"), b"FreeArc created from CLI! ".repeat(64)).unwrap();
+    fs::write(src.join("nested/b.txt"), b"Nested FreeArc file payload").unwrap();
+
+    let arc_path = root.join("created.arc");
+    let out_dir = root.join("out");
+
+    let status = Command::new(arcmax_bin())
+        .args([
+            "create",
+            arc_path.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "--format",
+            "freearc",
+            "--method",
+            "lzma",
+            "--level",
+            "3",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let list_out = Command::new(arcmax_bin())
+        .args(["list", arc_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(stdout.contains("FreeArc (.arc)"), "stdout was: {stdout}");
+    assert!(stdout.contains("bundle/nested/b.txt"), "stdout was: {stdout}");
+
+    let status = Command::new(arcmax_bin())
+        .args(["verify", arc_path.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let status = Command::new(arcmax_bin())
+        .args(["extract", arc_path.to_str().unwrap(), "-o", out_dir.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        fs::read(out_dir.join("bundle/a.txt")).unwrap(),
+        b"FreeArc created from CLI! ".repeat(64)
+    );
+    assert_eq!(
+        fs::read(out_dir.join("bundle/nested/b.txt")).unwrap(),
+        b"Nested FreeArc file payload"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
