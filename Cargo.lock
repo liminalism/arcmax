@@ -151,7 +151,6 @@ dependencies = [
  "crypto-common",
  "ctr",
  "flate2",
- "liminalkit",
  "lz4_flex",
  "lzma-rust2",
  "memmap2",
@@ -169,6 +168,15 @@ dependencies = [
  "twofish",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "arcmax-sfx-gui"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "arcmax",
+ "liminalkit",
 ]
 
 [[package]]

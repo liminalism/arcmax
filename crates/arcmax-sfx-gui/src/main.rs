@@ -1,8 +1,8 @@
 //! WinZip Self-Extractor-style GUI stub (`arcmax-sfx-gui`) powered by `liminalkit`.
 //!
-//! Build with (GUI feature is off by default):
+//! Build with (separate unpublished workspace crate):
 //! ```text
-//! cargo build --profile sfx --no-default-features --features sfx-gui --bin arcmax-sfx-gui
+//! cargo build --profile sfx -p arcmax-sfx-gui --bin arcmax-sfx-gui
 //! ```
 //!
 //! Supports:

@@ -4,13 +4,14 @@
 //! chosen compression method is stored in the frame, so callers do not need to
 //! remember external codec parameters when decompressing later.
 
+use std::fmt;
 use std::io::{Cursor, Read, Write};
 
 use crate::error::{ArcError, Result};
 use crate::method::{CodecPipeline, Method};
 
 /// Options for creating a self-describing compressed frame.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CompressionOptions {
     /// Compression method to apply. The method string is embedded in the frame.
     pub method: Method,
@@ -56,11 +57,29 @@ impl CompressionOptions {
     }
 }
 
+impl fmt::Debug for CompressionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompressionOptions")
+            .field("method", &self.method)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("block_size", &self.block_size)
+            .finish()
+    }
+}
+
 /// Options for decompressing a self-describing compressed frame.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DecompressionOptions {
     /// Password for encrypted methods.
     pub password: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DecompressionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecompressionOptions")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl DecompressionOptions {
@@ -101,6 +120,11 @@ pub fn compress_stream<R: Read, W: Write>(
     output: W,
     options: CompressionOptions,
 ) -> Result<()> {
+    if options.block_size == 0 {
+        return Err(ArcError::InvalidMethod(
+            "block size must be greater than zero".to_string(),
+        ));
+    }
     if method_contains_encryption(&options.method) && options.password.is_none() {
         return Err(ArcError::PasswordRequired);
     }
@@ -139,7 +163,7 @@ fn method_contains_encryption(method: &Method) -> bool {
 mod tests {
     use super::*;
     use crate::codec::lzma::LzmaOptions;
-    use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions};
+    use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions, KdfAlgorithm};
     use crate::method::ast::BlockedOptions;
 
     #[test]
@@ -169,6 +193,7 @@ mod tests {
             let enc = EncryptionOptions {
                 cipher,
                 mode,
+                kdf: KdfAlgorithm::Pbkdf2,
                 iterations: 10,
                 ..EncryptionOptions::default()
             };
@@ -210,6 +235,7 @@ mod tests {
         let enc = EncryptionOptions {
             cipher: CipherAlgorithm::Twofish256,
             mode: CipherMode::Ctr,
+            kdf: KdfAlgorithm::Pbkdf2,
             iterations: 10,
             ..EncryptionOptions::default()
         };
@@ -260,6 +286,7 @@ mod tests {
         let enc = EncryptionOptions {
             cipher: CipherAlgorithm::Aes256,
             mode: CipherMode::Ctr,
+            kdf: KdfAlgorithm::Pbkdf2,
             iterations: 10,
             ..EncryptionOptions::default()
         };

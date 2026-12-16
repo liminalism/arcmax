@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::Cursor;
 
 use crate::codec::filters::{
@@ -14,11 +15,19 @@ use crate::method::Method;
 
 /// Runtime context passed to the planner so it can construct context-dependent
 /// stages (e.g. the encryption codec needs the password at planning time).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PipelineContext {
     /// Raw password bytes. When `None`, `Method::Encryption` stages are left
     /// as `Stage::Unsupported` rather than failing at construction.
     pub password: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for PipelineContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineContext")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// A single planned pipeline stage ready for execution.

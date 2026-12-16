@@ -71,9 +71,9 @@ arcmax create out.arc ./folder --volume 10M --recovery 10
 arcmax sfx out.arc installer.exe --sfx-ui gui --sfx-title "MyApp Setup" --sfx-banner "Extract MyApp files" --sfx-dir "{cwd}/MyApp" --sfx-overwrite always
 arcmax create installer.exe ./folder --method amxf+zstd:3 --sfx --sfx-ui cli --sfx-run setup.bat --sfx-run-wait
 
-# Build the SFX stubs (GUI feature is off by default)
+# Build the SFX stubs (CLI stub is in the root crate; GUI stub is in unpublished crates/arcmax-sfx-gui)
 cargo build --profile sfx --no-default-features --features sfx-stub --bin arcmax-sfx
-cargo build --profile sfx --no-default-features --features sfx-gui  --bin arcmax-sfx-gui
+cargo build --profile sfx -p arcmax-sfx-gui --bin arcmax-sfx-gui
 
 # Create an official FreeArc 0.67-compatible archive (with optional encryption & recovery)
 arcmax create out.arc ./folder --format freearc --method rep:16m+exe+delta+lzma:16m
@@ -172,20 +172,31 @@ let plain = decompress(&frame)?;
 
 ## Cargo Features
 
-Default features enable the CLI binary and all optional codecs:
+Minimum Supported Rust Version (MSRV): **1.89** (verified in CI).
 
-| Feature | Enables |
-|---|---|
-| `cli` | `arcmax` CLI binary (`walkdir`) |
-| `zstd` | Zstandard via pure-Rust `mzstd` |
-| `lz4` | LZ4 via `lz4_flex` |
-| `brotli` | Brotli via `brotli` |
-| `snappy` | Snappy via `snap` |
-| `deflate` | Deflate / zlib via `flate2` (`zlib-rs`) |
-| `ooxml` | OOXML / ODF container unwrapper (`zip`) |
-| `tar-zst` | `.tar.zst` archive helpers (`tar`, `zstd`) |
-| `mmap` | Memory-mapped file reads (`memmap2`) |
-| `argon2` | Argon2id key derivation (`argon2`) |
+Default features enable the `arcmax` CLI binary, specialized filters, and all optional pure-Rust codecs:
+
+| Feature | Default | Enables |
+|---|:---:|---|
+| `cli` | Yes | `arcmax` CLI binary (`walkdir`, `filters-encode`, `glb`) |
+| `glb` | Yes | Full GLB/glTF 2.0 mesh prefilter (`glb-encode` + `glb-decode`) |
+| `glb-encode` | via `glb` | GLB/glTF 2.0 encoding & canonical mesh reordering (`glb-decode`) |
+| `glb-decode` | via `glb-encode` | Decode-only GLB/glTF 2.0 inverse filter (minimal footprint for stubs) |
+| `filters-encode` | Yes | Encoding paths for specialized AMXF & domain prefilters (decoders are always compiled) |
+| `sfx-stub` | No | Minimal decode-only `arcmax-sfx` self-extractor stub (`glb-decode`, `zstd-decode`, `argon2`) |
+| `zstd` | Yes | Full Zstandard compression & decompression via pure-Rust `mzstd` (`zstd-decode` + `mzstd/compression`) |
+| `zstd-decode` | via `zstd` | Decode-only Zstandard via `mzstd` (no encoder tables) |
+| `lz4` | Yes | LZ4 via `lz4_flex` |
+| `brotli` | Yes | Brotli via `brotli` |
+| `snappy` | Yes | Snappy via `snap` |
+| `deflate` | Yes | Deflate / zlib via `flate2` (`zlib-rs`) |
+| `ooxml` | Yes | OOXML / ODF container unwrapper (`zip`) |
+| `tar-zst` | Yes | `.tar.zst` archive helpers (`tar`, `zstd`) |
+| `mmap` | Yes | Memory-mapped file reads (`memmap2`) |
+| `argon2` | Yes | Argon2id key derivation (`argon2`; default KDF for new ArcMax encryption) |
+| `unstable-tagged-offsets` | No | Experimental tagged-offset allocator optimization in PPMd-H |
+
+The WinZip-style GUI self-extractor stub (`arcmax-sfx-gui`, powered by `liminalkit`) lives in the unpublished workspace crate [`crates/arcmax-sfx-gui`](crates/arcmax-sfx-gui/Cargo.toml) so the published `arcmax` crate remains 100% crates.io-compatible.
 
 ---
 

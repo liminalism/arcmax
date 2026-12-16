@@ -43,6 +43,8 @@ pub struct ArchiveReader<R: Read + Seek> {
     /// Avoids re-decompressing the same solid block when multiple consecutive
     /// calls to `extract()` target files in the same block.
     block_cache: Option<(u32, Vec<u8>)>,
+    /// Optional password for decrypting encrypted solid blocks.
+    password: Option<Vec<u8>>,
 }
 
 impl<R: Read + Seek> ArchiveReader<R> {
@@ -50,7 +52,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
     ///
     /// This reads the locator (last 16 bytes), the footer, and the central
     /// directory. Block data is not read until [`extract`] is called.
-    pub fn open(mut source: R) -> Result<Self> {
+    pub fn open(source: R) -> Result<Self> {
+        Self::open_with_password(source, None)
+    }
+
+    /// Open an archive with an optional password for encrypted blocks.
+    pub fn open_with_password(mut source: R, password: Option<Vec<u8>>) -> Result<Self> {
         // Verify stream magic.
         let mut magic = [0u8; 8];
         source.read_exact(&mut magic)?;
@@ -97,7 +104,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
             entries,
             block_offsets,
             block_cache: None,
+            password,
         })
+    }
+
+    /// Whether the archive footer indicates encrypted blocks.
+    pub fn is_encrypted(&self) -> bool {
+        (self.footer.flags & crate::formats::arcmax::wire::FLAG_ENCRYPTED) != 0
     }
 
     /// List all file entries in the archive.
@@ -144,42 +157,43 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     // --- internal -----------------------------------------------------------
 
-    fn decompress_block(&mut self, block_id: u32) -> Result<Vec<u8>> {
-        // Return cached data if we already decompressed this block.
-        if let Some((cached_id, ref data)) = self.block_cache {
-            if cached_id == block_id {
-                return Ok(data.clone());
+    fn decompress_block(&mut self, block_id: u32) -> Result<&[u8]> {
+        // Populate cache on miss, then return a zero-copy borrow of the cached block.
+        let cache_hit = matches!(self.block_cache, Some((cached_id, _)) if cached_id == block_id);
+        if !cache_hit {
+            let offset = *self
+                .block_offsets
+                .get(block_id as usize)
+                .ok_or(ArcError::InvalidArchive("block_id out of range"))?;
+
+            self.source.seek(SeekFrom::Start(offset))?;
+            let header = BlockHeader::deserialize(&mut self.source)?;
+
+            let mut compressed = vec![0u8; header.compressed_sz as usize];
+            self.source.read_exact(&mut compressed)?;
+
+            // Verify block CRC32.
+            let actual_crc = crc32fast::hash(&compressed);
+            if actual_crc != header.block_checksum {
+                return Err(ArcError::ChecksumMismatch {
+                    expected: header.block_checksum,
+                    actual: actual_crc,
+                });
             }
+
+            let method = Method::from_str(&header.method)
+                .map_err(|e| ArcError::InvalidMethod(format!("bad method in block header: {}", e)))?;
+            let mut pipeline = match &self.password {
+                Some(pw) => CodecPipeline::with_password(method, pw.clone()),
+                None => CodecPipeline::new(method),
+            };
+            let mut decompressed = Vec::new();
+            pipeline.decompress(&compressed[..], &mut decompressed)?;
+
+            self.block_cache = Some((block_id, decompressed));
         }
 
-        let offset = *self
-            .block_offsets
-            .get(block_id as usize)
-            .ok_or(ArcError::InvalidArchive("block_id out of range"))?;
-
-        self.source.seek(SeekFrom::Start(offset))?;
-        let header = BlockHeader::deserialize(&mut self.source)?;
-
-        let mut compressed = vec![0u8; header.compressed_sz as usize];
-        self.source.read_exact(&mut compressed)?;
-
-        // Verify block CRC32.
-        let actual_crc = crc32fast::hash(&compressed);
-        if actual_crc != header.block_checksum {
-            return Err(ArcError::ChecksumMismatch {
-                expected: header.block_checksum,
-                actual: actual_crc,
-            });
-        }
-
-        let method = Method::from_str(&header.method)
-            .map_err(|e| ArcError::InvalidMethod(format!("bad method in block header: {}", e)))?;
-        let mut pipeline = CodecPipeline::new(method);
-        let mut decompressed = Vec::new();
-        pipeline.decompress(&compressed[..], &mut decompressed)?;
-
-        self.block_cache = Some((block_id, decompressed.clone()));
-        Ok(decompressed)
+        Ok(self.block_cache.as_ref().unwrap().1.as_slice())
     }
 
     /// Extract all files, calling `on_file` for each one.

@@ -1,0 +1,34 @@
+akr-lock 0.1
+project arcmax
+
+build {
+    tool "akr 0.8.5"
+    grammar "0.1"
+    vocabulary "0.3"
+    source_graph "sha256:1f45c5b35026710e1bc5fbd4ee20f094f3990fd831efa4c61d270fbb9834ee1e"
+}
+
+source ".akr/project.akr" {
+    hash "sha256:02fd0212e60e82a0e05e54600f28bd20acc3100cb40b93edce990a50fdb11c55"
+    records 0
+}
+
+source ".akr/records/arcmax/observations.akr" {
+    hash "sha256:7abed2948fb5514e2c98ead8ac4b83ee735fece66d3d15064a3f6be0b33fc03e"
+    records 1
+}
+
+source ".akr/records/arcmax/work.akr" {
+    hash "sha256:a51958306cecabe2532293ca3232fcc201a259c77e8ef9b49153cd8d3a01373d"
+    records 1
+}
+
+seal @arcmax.observation.registry-packaging/1 {
+    state verified
+    hash "sha256:3a900b319aa112380b7808832e9b595f1e84caf836e6c7592433f1f99936c914"
+}
+
+seal @arcmax.work.release-readiness/1 {
+    state completed
+    hash "sha256:046184f0b8e5e4202c210281d5486c6c0549a207a4b62c621b155abd83468e1b"
+}

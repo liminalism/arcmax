@@ -25,10 +25,12 @@ use crate::formats::volume::VolumeWriter;
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Standard 8-byte FreeArc 0.67 Header block payload (`ArC\x01\x00\x00\x06\x06`).
 const HEADER_PAYLOAD: [u8; 8] = [0x41, 0x72, 0x43, 0x01, 0x00, 0x00, 0x06, 0x06];
@@ -39,11 +41,23 @@ const SOLID_BLOCK_THRESHOLD: usize = 16 * 1024 * 1024;
 /// Maximum permitted `4x4` chunk size (256 MiB).
 const MAX_4X4_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct ArchiveOptions {
     pub compression: String, // e.g. "lzma", "ppmd", "rep+exe+delta+lzma"
     pub compression_level: i32,
     pub encryption: Option<String>, // e.g. "aes-256", "twofish-256/cfb"
     pub password: Option<String>,
+}
+
+impl fmt::Debug for ArchiveOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArchiveOptions")
+            .field("compression", &self.compression)
+            .field("compression_level", &self.compression_level)
+            .field("encryption", &self.encryption)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 pub struct FreeArcWriter<W: Write + Seek> {
@@ -64,6 +78,9 @@ pub struct FreeArcWriter<W: Write + Seek> {
     // Pending data for solid block
     pending_data: Vec<u8>,
     pending_files: Vec<FileInfo>, // Files & directories in current pending block
+    block_threshold: usize,
+    memory_limit: Option<usize>,
+    cancel_token: Option<Arc<AtomicBool>>,
 
     // Recovery record state (0 = disabled, 1..=100 = enabled)
     recovery_percent: u8,
@@ -117,10 +134,83 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             current_offset,
             pending_data: Vec::new(),
             pending_files: Vec::new(),
+            block_threshold: SOLID_BLOCK_THRESHOLD,
+            memory_limit: None,
+            cancel_token: None,
             recovery_percent: 0,
             recovery_spool: None,
             recovery_invalid: false,
         })
+    }
+
+    /// Override the solid-block auto-flush threshold (default 16 MiB).
+    ///
+    /// Setting `0` is rejected with [`ArcError::InvalidMethod`] when writing or finalizing.
+    pub fn with_block_threshold(mut self, bytes: usize) -> Self {
+        self.block_threshold = bytes;
+        self
+    }
+
+    /// Validated variant of [`Self::with_block_threshold`] that rejects zero immediately.
+    pub fn try_with_block_threshold(mut self, bytes: usize) -> ArcResult<Self> {
+        if bytes == 0 {
+            return Err(ArcError::InvalidMethod(
+                "block threshold must be greater than zero".to_string(),
+            ));
+        }
+        self.block_threshold = bytes;
+        Ok(self)
+    }
+
+    /// Set a soft memory budget (in bytes) to bound solid block accumulation.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = Some(bytes);
+        self
+    }
+
+    /// Validated variant of [`Self::with_memory_limit`] that rejects zero budgets.
+    pub fn try_with_memory_limit(mut self, bytes: usize) -> ArcResult<Self> {
+        if bytes == 0 {
+            return Err(ArcError::InvalidMethod(
+                "memory limit must be greater than zero".to_string(),
+            ));
+        }
+        self.memory_limit = Some(bytes);
+        Ok(self)
+    }
+
+    /// Attach a cooperative cancellation flag checked between files and blocks.
+    pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel_token = Some(cancel);
+        self
+    }
+
+    fn validate_limits(&self) -> Result<()> {
+        if self.block_threshold == 0 {
+            return Err(anyhow!(ArcError::InvalidMethod(
+                "block threshold must be greater than zero".to_string(),
+            )));
+        }
+        if self.memory_limit == Some(0) {
+            return Err(anyhow!(ArcError::InvalidMethod(
+                "memory limit must be greater than zero".to_string(),
+            )));
+        }
+        if let Some(ref flag) = self.cancel_token {
+            if flag.load(Ordering::Relaxed) {
+                return Err(anyhow!(ArcError::Cancelled));
+            }
+        }
+        Ok(())
+    }
+
+    fn effective_block_threshold(&self) -> usize {
+        if let Some(mem) = self.memory_limit {
+            let cap = (mem / 2).max(64 * 1024).min(mem.max(1));
+            self.block_threshold.min(cap).max(1)
+        } else {
+            self.block_threshold
+        }
     }
 
     /// Enable Reed-Solomon recovery records (`BlockType::Recovery`) with `pct`%
@@ -170,6 +260,14 @@ impl<W: Write + Seek> FreeArcWriter<W> {
     }
 
     fn add_file_with_time_inner(&mut self, path: &str, data: &[u8], mtime_unix: u32) -> Result<()> {
+        self.validate_limits()?;
+        let effective_threshold = self.effective_block_threshold();
+        if !self.pending_data.is_empty()
+            && self.pending_data.len().saturating_add(data.len()) > effective_threshold
+        {
+            self.flush_block_inner()?;
+        }
+
         #[cfg(feature = "glb-encode")]
         let canonical_owned: Option<Vec<u8>> = if compression_has_glb_reorder(&self.options.compression)
             && data.len() >= 20
@@ -207,8 +305,8 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         self.pending_data.extend_from_slice(data);
         self.pending_files.push(file_info);
 
-        if self.pending_data.len() > SOLID_BLOCK_THRESHOLD {
-            self.flush_block()?;
+        if self.pending_data.len() >= effective_threshold {
+            self.flush_block_inner()?;
         }
 
         Ok(())
@@ -250,7 +348,25 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             .map_err(ArcError::from_anyhow)
     }
 
+    /// Stream a file from any [`Read`] source into the FreeArc archive.
+    ///
+    /// Large files exceeding the effective block threshold are streamed directly
+    /// to disk without buffering the entire file in RAM when the configured
+    /// codec supports single-stage streaming (`store`, `lzma`, `lzma2`, `zstd`,
+    /// `deflate`, `zlib`, `delta`).
+    pub fn add_reader<R: Read>(
+        &mut self,
+        archive_path: &str,
+        reader: &mut R,
+        size_hint: Option<u64>,
+        mtime_unix: u32,
+    ) -> ArcResult<()> {
+        self.add_reader_inner(archive_path, reader, size_hint, mtime_unix)
+            .map_err(ArcError::from_anyhow)
+    }
+
     fn add_path_inner(&mut self, disk_path: &Path, archive_path: &str) -> Result<()> {
+        self.validate_limits()?;
         let meta = std::fs::metadata(disk_path)?;
         let mtime_unix = meta
             .modified()
@@ -262,52 +378,234 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         if meta.is_dir() {
             self.add_dir_inner(archive_path, mtime_unix)
         } else {
-            let normalized = archive_path.replace('\\', "/");
-            let normalized = normalized.trim_start_matches('/');
-            if normalized.is_empty() {
-                bail!("Archive file path cannot be empty");
-            }
-            let (dir_part, base_name) = match normalized.rsplit_once('/') {
-                Some((d, f)) => (d, f),
-                None => ("", normalized),
-            };
-            let dir_index = self.intern_dir(dir_part);
-
-            let offset_in_block = self.pending_data.len() as u64;
-            let file_len_hint = usize::try_from(meta.len()).unwrap_or(0);
-            self.pending_data.reserve(file_len_hint);
-
             let mut file = File::open(disk_path)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut written = 0u64;
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                let n = file.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&chunk[..n]);
-                self.pending_data.extend_from_slice(&chunk[..n]);
-                written += n as u64;
-            }
-
-            self.pending_files.push(FileInfo {
-                name: base_name.to_string(),
-                dir_index,
-                size: written,
-                time: mtime_unix,
-                is_dir: false,
-                crc: hasher.finalize(),
-                data_block_index: None,
-                offset_in_block,
-            });
-
-            if self.pending_data.len() > SOLID_BLOCK_THRESHOLD {
-                self.flush_block()?;
-            }
-
-            Ok(())
+            self.add_reader_inner(archive_path, &mut file, Some(meta.len()), mtime_unix)
         }
+    }
+
+    fn add_reader_inner<R: Read>(
+        &mut self,
+        archive_path: &str,
+        reader: &mut R,
+        size_hint: Option<u64>,
+        mtime_unix: u32,
+    ) -> Result<()> {
+        self.validate_limits()?;
+        let normalized = archive_path.replace('\\', "/");
+        let normalized = normalized.trim_start_matches('/');
+        if normalized.is_empty() {
+            bail!("Archive file path cannot be empty");
+        }
+        let (dir_part, base_name) = match normalized.rsplit_once('/') {
+            Some((d, f)) => (d, f),
+            None => ("", normalized),
+        };
+        let dir_index = self.intern_dir(dir_part);
+        let effective_threshold = self.effective_block_threshold();
+
+        // Direct streaming path for large unencrypted files with streaming-capable codecs.
+        if size_hint.is_some_and(|sz| sz > effective_threshold as u64)
+            && self.options.encryption.is_none()
+            && self.can_stream_single_stage()
+        {
+            self.flush_block_inner()?;
+            return self.stream_large_single_file(base_name, dir_index, reader, mtime_unix);
+        }
+
+        if !self.pending_data.is_empty()
+            && size_hint.is_some_and(|sz| {
+                (self.pending_data.len() as u64).saturating_add(sz) > effective_threshold as u64
+            })
+        {
+            self.flush_block_inner()?;
+        }
+
+        let offset_in_block = self.pending_data.len() as u64;
+        if let Some(sz) = size_hint {
+            let file_len_hint = (sz as usize).min(effective_threshold);
+            self.pending_data.reserve(file_len_hint);
+        }
+
+        let mut hasher = crc32fast::Hasher::new();
+        let mut written = 0u64;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            self.validate_limits()?;
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+            self.pending_data.extend_from_slice(&chunk[..n]);
+            written += n as u64;
+        }
+
+        self.pending_files.push(FileInfo {
+            name: base_name.to_string(),
+            dir_index,
+            size: written,
+            time: mtime_unix,
+            is_dir: false,
+            crc: hasher.finalize(),
+            data_block_index: None,
+            offset_in_block,
+        });
+
+        if self.pending_data.len() >= effective_threshold {
+            self.flush_block_inner()?;
+        }
+
+        Ok(())
+    }
+
+    fn can_stream_single_stage(&self) -> bool {
+        let specs = parse_codec_chain(&self.options.compression);
+        if specs.is_empty() {
+            return true;
+        }
+        if specs.len() != 1 {
+            return false;
+        }
+        matches!(
+            specs[0].name.as_str(),
+            "" | "store" | "storing" | "0" | "lzma" | "lzma2" | "zstd" | "zst" | "deflate" | "zlib" | "delta"
+        )
+    }
+
+    fn stream_large_single_file<R: Read>(
+        &mut self,
+        base_name: &str,
+        dir_index: usize,
+        reader: &mut R,
+        mtime_unix: u32,
+    ) -> Result<()> {
+        let specs = parse_codec_chain(&self.options.compression);
+        let offset = self.current_offset;
+
+        let mut crc_reader = FreeArcCrcReader {
+            inner: reader,
+            hasher: crc32fast::Hasher::new(),
+            bytes_read: 0,
+            cancel: self.cancel_token.clone(),
+        };
+        let mut sink = FreeArcTeeWriter {
+            writer: &mut self.writer,
+            spool: self.recovery_spool.as_mut(),
+            bytes_written: 0,
+        };
+
+        let method_string = if specs.is_empty()
+            || matches!(specs[0].name.as_str(), "" | "store" | "storing" | "0")
+        {
+            io::copy(&mut crc_reader, &mut sink)?;
+            "storing".to_string()
+        } else {
+            let spec = &specs[0];
+            match spec.name.as_str() {
+                "lzma" => stream_freearc_lzma(&mut crc_reader, &mut sink, &spec.params, self.options.compression_level)?,
+                "lzma2" => stream_freearc_lzma2(&mut crc_reader, &mut sink, &spec.params, self.options.compression_level)?,
+                "delta" => {
+                    compress_freearc_delta_stream(
+                        &mut crc_reader,
+                        &mut sink,
+                        DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
+                    )
+                    .map_err(|e| anyhow!("FreeArc delta stream encode failed: {e}"))?;
+                    "delta".to_string()
+                }
+                "zstd" | "zst" => {
+                    #[cfg(feature = "zstd")]
+                    {
+                        let level = spec
+                            .params
+                            .first()
+                            .and_then(|p| p.parse::<i32>().ok())
+                            .unwrap_or(self.options.compression_level.clamp(1, 19));
+                        let mut codec =
+                            crate::codec::ZstdCodec::new(crate::codec::ZstdOptions { level });
+                        codec
+                            .compress(&mut crc_reader, &mut sink)
+                            .map_err(|e| anyhow!("Zstd stream encode failed: {e}"))?;
+                        "zstd".to_string()
+                    }
+                    #[cfg(not(feature = "zstd"))]
+                    {
+                        bail!("Zstd compression requires the 'zstd' feature")
+                    }
+                }
+                "deflate" => {
+                    #[cfg(feature = "deflate")]
+                    {
+                        let lvl = spec
+                            .params
+                            .first()
+                            .and_then(|p| p.parse::<u32>().ok())
+                            .unwrap_or_else(|| self.options.compression_level.clamp(0, 9) as u32);
+                        let mut enc = flate2::write::DeflateEncoder::new(
+                            &mut sink,
+                            flate2::Compression::new(lvl),
+                        );
+                        io::copy(&mut crc_reader, &mut enc)?;
+                        enc.finish()?;
+                        "deflate".to_string()
+                    }
+                    #[cfg(not(feature = "deflate"))]
+                    {
+                        bail!("Deflate compression requires the 'deflate' feature")
+                    }
+                }
+                "zlib" => {
+                    #[cfg(feature = "deflate")]
+                    {
+                        let lvl = spec
+                            .params
+                            .first()
+                            .and_then(|p| p.parse::<u32>().ok())
+                            .unwrap_or_else(|| self.options.compression_level.clamp(0, 9) as u32);
+                        let mut enc = flate2::write::ZlibEncoder::new(
+                            &mut sink,
+                            flate2::Compression::new(lvl),
+                        );
+                        io::copy(&mut crc_reader, &mut enc)?;
+                        enc.finish()?;
+                        "zlib".to_string()
+                    }
+                    #[cfg(not(feature = "deflate"))]
+                    {
+                        bail!("Zlib compression requires the 'deflate' feature")
+                    }
+                }
+                other => bail!("Unsupported streaming FreeArc stage: '{other}'"),
+            }
+        };
+
+        let original_size = crc_reader.bytes_read;
+        let file_crc = crc_reader.hasher.finalize();
+        let compressed_size = sink.bytes_written;
+        self.current_offset += compressed_size;
+
+        let block_idx = self.data_blocks.len();
+        self.data_blocks.push(DataBlockInfo {
+            compressor: method_string,
+            original_size,
+            compressed_size,
+            offset,
+            abs_pos: Some(offset),
+            num_files: 1,
+        });
+
+        self.files.push(FileInfo {
+            name: base_name.to_string(),
+            dir_index,
+            size: original_size,
+            time: mtime_unix,
+            is_dir: false,
+            crc: file_crc,
+            data_block_index: Some(block_idx),
+            offset_in_block: 0,
+        });
+
+        Ok(())
     }
 
     pub fn flush_block(&mut self) -> ArcResult<()> {
@@ -474,7 +772,8 @@ impl<W: Write + Seek> FreeArcWriter<W> {
     }
 
     fn finish_inner(mut self) -> Result<W> {
-        self.flush_block()?;
+        self.validate_limits()?;
+        self.flush_block_inner()?;
         self.flush_empty_files_block()?;
 
         let dir_start_pos = self.current_offset;
@@ -1021,10 +1320,12 @@ fn compress_freearc_stage(
             #[cfg(feature = "brotli")]
             {
                 let mut opts = crate::codec::BrotliOptions::default();
+                let mut saw_quality = false;
                 for p in &spec.params {
                     if let Some(v) = p.strip_prefix('q') {
                         if let Ok(q) = v.parse::<u32>() {
                             opts.quality = q.min(11);
+                            saw_quality = true;
                         }
                     } else if let Some(v) = p.strip_prefix('w') {
                         if let Ok(w) = v.parse::<u32>() {
@@ -1032,7 +1333,11 @@ fn compress_freearc_stage(
                         }
                     } else if let Ok(q) = p.parse::<u32>() {
                         opts.quality = q.min(11);
+                        saw_quality = true;
                     }
+                }
+                if !saw_quality {
+                    opts.quality = default_level.clamp(0, 11) as u32;
                 }
                 let mut codec = crate::codec::BrotliCodec::new(opts);
                 let mut out = Vec::new();
@@ -1105,6 +1410,7 @@ fn compress_freearc_stage(
         }
         "xz" => {
             let mut opts = XzOptions::default();
+            let mut saw_level = false;
             for p in &spec.params {
                 if let Some(v) = p.strip_prefix('d') {
                     if let Some(sz) = parse_freearc_mem(v) {
@@ -1112,7 +1418,11 @@ fn compress_freearc_stage(
                     }
                 } else if let Ok(lvl) = p.parse::<u8>() {
                     opts.level = Some(lvl.min(9));
+                    saw_level = true;
                 }
+            }
+            if !saw_level {
+                opts.level = Some(default_level.clamp(0, 9) as u8);
             }
             let mut codec = XzCodec::new(opts);
             let mut out = Vec::new();
@@ -1234,6 +1544,164 @@ fn compress_freearc_lzma2_stage(
         out,
         format!("lzma2:{}", format_freearc_size(opts.dict_size as u64)),
     ))
+}
+
+struct FreeArcCrcReader<R: Read> {
+    inner: R,
+    hasher: crc32fast::Hasher,
+    bytes_read: u64,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<R: Read> Read for FreeArcCrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(ref flag) = self.cancel {
+            if flag.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "operation cancelled",
+                ));
+            }
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+struct FreeArcTeeWriter<'a, W: Write> {
+    writer: &'a mut W,
+    spool: Option<&'a mut ProtectedSpool>,
+    bytes_written: u64,
+}
+
+impl<'a, W: Write> Write for FreeArcTeeWriter<'a, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer.write_all(buf)?;
+        if let Some(ref mut spool) = self.spool {
+            spool.write_all(buf)?;
+        }
+        self.bytes_written += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        if let Some(ref mut spool) = self.spool {
+            spool.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn stream_freearc_lzma<R: Read, W: Write>(
+    reader: &mut R,
+    sink: &mut W,
+    params: &[String],
+    default_level: i32,
+) -> Result<String> {
+    use lzma_rust2::{CountingWriter, LZMA2Options, LZMAWriter};
+
+    let has_explicit_dict = params.iter().any(|p| {
+        let low = p.trim_start_matches('*').to_ascii_lowercase();
+        parse_freearc_mem(&low).is_some()
+            || low.strip_prefix('d').and_then(parse_freearc_mem).is_some()
+    });
+    let (parsed_dict, lc, lp, pb) = parse_freearc_lzma_params(params);
+    let dict_size = if has_explicit_dict {
+        parsed_dict
+    } else {
+        32 * 1024 * 1024
+    };
+
+    let mut preset = default_level.clamp(1, 9) as u32;
+    let mut nice_len_override: Option<u32> = None;
+    for raw in params {
+        let p = raw.trim_start_matches('*').to_ascii_lowercase();
+        if p == "fast" {
+            preset = 1;
+        } else if p == "normal" {
+            preset = 5;
+        } else if p == "max" {
+            preset = 7;
+        } else if p == "ultra" {
+            preset = 9;
+        } else if let Some(v) = p.strip_prefix("fb").or_else(|| p.strip_prefix("nice")) {
+            if let Ok(n) = v.parse::<u32>() {
+                nice_len_override = Some(n);
+            }
+        } else if let Some(v) = p.strip_prefix('l') {
+            if !v.starts_with('c') && !v.starts_with('p') {
+                if let Ok(n) = v.parse::<u32>() {
+                    preset = n.clamp(1, 9);
+                }
+            }
+        }
+    }
+
+    let mut opts = LZMA2Options::with_preset(preset);
+    opts.dict_size = dict_size;
+    opts.lc = lc;
+    opts.lp = lp;
+    opts.pb = pb;
+    if let Some(fb) = nice_len_override {
+        opts.nice_len = fb.clamp(LZMA2Options::NICE_LEN_MIN, LZMA2Options::NICE_LEN_MAX);
+    }
+
+    let cw = CountingWriter::new(sink);
+    let mut writer = LZMAWriter::new_no_header(cw, &opts, true)
+        .map_err(|e| anyhow!("LZMA stream encoder init failed: {e}"))?;
+    io::copy(reader, &mut writer)?;
+    writer.finish()?;
+
+    let mut method = format!(
+        "lzma:{}:normal:bt4:{}",
+        format_freearc_size(opts.dict_size as u64),
+        opts.nice_len
+    );
+    if opts.lc != 3 {
+        method.push_str(&format!(":lc{}", opts.lc));
+    }
+    if opts.lp != 0 {
+        method.push_str(&format!(":lp{}", opts.lp));
+    }
+    if opts.pb != 2 {
+        method.push_str(&format!(":pb{}", opts.pb));
+    }
+    Ok(method)
+}
+
+fn stream_freearc_lzma2<R: Read, W: Write>(
+    reader: &mut R,
+    sink: &mut W,
+    params: &[String],
+    default_level: i32,
+) -> Result<String> {
+    use lzma_rust2::{CountingWriter, LZMA2Options, LZMA2Writer};
+
+    let has_explicit_dict = params.iter().any(|p| {
+        let low = p.trim_start_matches('*').to_ascii_lowercase();
+        parse_freearc_mem(&low).is_some()
+            || low.strip_prefix('d').and_then(parse_freearc_mem).is_some()
+    });
+    let dict_size = if has_explicit_dict {
+        parse_freearc_lzma2_params(params)
+    } else {
+        32 * 1024 * 1024
+    };
+    let preset = default_level.clamp(1, 9) as u32;
+    let mut opts = LZMA2Options::with_preset(preset);
+    opts.dict_size = dict_size;
+
+    let cw = CountingWriter::new(sink);
+    let mut writer = LZMA2Writer::new(cw, &opts);
+    io::copy(reader, &mut writer)?;
+    writer.finish()?;
+
+    Ok(format!("lzma2:{}", format_freearc_size(opts.dict_size as u64)))
 }
 
 fn compress_freearc_ppmd_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {

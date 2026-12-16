@@ -31,6 +31,15 @@ pub enum ArcError {
     #[error("wrong password or corrupted encrypted data")]
     CryptoVerificationFailed,
 
+    #[error("operation cancelled")]
+    Cancelled,
+
+    #[error("extraction limit exceeded: {0}")]
+    LimitExceeded(String),
+
+    #[error("entry not found: {0}")]
+    EntryNotFound(String),
+
     #[error("{0}")]
     Archive(String),
 }

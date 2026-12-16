@@ -1,0 +1,14 @@
+akr 0.1
+project arcmax
+
+record arcmax.observation.registry-packaging/1 : observation {
+    title "Optional GUI dependency prevents packaging the core crate"
+    state verified
+    statement """
+        During the crates.io readiness review, cargo package --allow-dirty --no-verify rejected the versionless liminalkit dependency even with sfx-gui disabled. The package list also selected local tooling artifacts in the dirty checkout. Verify the upload list from a clean checkout after separating or publishing the GUI dependency.
+        """
+    observed_at git:ef48d2276a8f9d9be520d61eb772fcb5c9d88230
+    method command
+    watches [ "Cargo.toml" ]
+    author "dk"
+}

@@ -2,13 +2,12 @@
 
 use anyhow::{bail, Context, Result};
 use arcmax::archive::{
-    build_sfx, repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, FreeArcOptions,
-    FreeArcWriter, SfxConfig, SfxOverwriteMode, VolumeWriter, WriteProgress,
+    build_sfx, repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, ExtractionLimits,
+    FreeArcOptions, FreeArcWriter, OverwritePolicy, Preset, SfxConfig, SfxOverwriteMode,
+    VolumeWriter, WriteProgress,
 };
-#[cfg(feature = "zstd")]
-use arcmax::codec::ZstdOptions;
 use arcmax::Method;
-use std::io::{self, IsTerminal, Seek, Write};
+use std::io::{self, IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -286,6 +285,10 @@ struct CreateOpts {
     encryption: Option<String>,
     password: Option<String>,
     block_threshold: usize,
+    memory_limit: Option<usize>,
+    threads: usize,
+    group_by_type: bool,
+    dry_run: bool,
     volume_size: Option<u64>,
     recovery_percent: u8,
     sfx: bool,
@@ -302,16 +305,33 @@ struct ExtractOpts {
     input: PathBuf,
     dest: PathBuf,
     password: Option<String>,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    overwrite: OverwritePolicy,
+    max_entries: Option<usize>,
+    max_total_bytes: Option<u64>,
 }
 
 struct ListOpts {
     input: PathBuf,
     password: Option<String>,
+    json: bool,
+}
+
+struct InfoOpts {
+    input: PathBuf,
+    password: Option<String>,
+    json: bool,
+}
+
+struct CodecsOpts {
+    json: bool,
 }
 
 struct VerifyOpts {
     input: PathBuf,
     password: Option<String>,
+    json: bool,
 }
 
 struct RepairOpts {
@@ -322,6 +342,8 @@ enum Command {
     Create(CreateOpts),
     Extract(ExtractOpts),
     List(ListOpts),
+    Info(InfoOpts),
+    Codecs(CodecsOpts),
     Verify(VerifyOpts),
     Repair(RepairOpts),
     Sfx(SfxOpts),
@@ -348,29 +370,63 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "create" | "c" => parse_create(rest),
         "extract" | "x" | "e" => parse_extract(rest),
         "list" | "l" | "t" => parse_list(rest),
+        "info" | "i" => parse_info(rest),
+        "codecs" => parse_codecs(rest),
         "verify" | "v" => parse_verify(rest),
         "repair" | "r" => parse_repair(rest),
         "sfx" => parse_sfx(rest),
         _ => bail!(
-            "Unknown subcommand '{}'. Use: create, extract, list, verify, repair, sfx, or run without args for interactive mode.",
+            "Unknown subcommand '{}'. Use: create, extract, list, info, codecs, verify, repair, sfx, or run without args for interactive mode.",
             sub
         ),
     }
 }
 
+fn read_password_from_stdin() -> Result<String> {
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .context("reading password from stdin")?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn resolve_password(explicit: Option<String>, from_stdin: bool) -> Result<Option<String>> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    if from_stdin {
+        return Ok(Some(read_password_from_stdin()?));
+    }
+    if let Ok(env_pw) = std::env::var("ARCMAX_PASSWORD") {
+        if !env_pw.is_empty() {
+            return Ok(Some(env_pw));
+        }
+    }
+    Ok(None)
+}
+
 fn parse_create(args: &[String]) -> Result<Command> {
-    if args.is_empty() {
-        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--format arcmax|freearc] [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-p <PASS>]");
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(Command::Help);
+        }
+        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--format arcmax|freearc] [--preset fast|balanced|max|ultra] [--method zstd] [--level N] [--block 256M] [--memory-limit 512M] [--threads N] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>|--password-stdin]");
     }
 
     let mut output: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut format = CreateFormat::ArcMax;
+    let mut preset: Option<Preset> = None;
     let mut method_str: Option<String> = None;
-    let mut level: Option<i32> = None;
+    let mut explicit_level: Option<i32> = None;
     let mut encryption: Option<String> = None;
     let mut password: Option<String> = None;
+    let mut password_stdin = false;
     let mut block_threshold: usize = 256 * 1024 * 1024;
+    let mut memory_limit: Option<usize> = None;
+    let mut threads: usize = 1;
+    let mut group_by_type = false;
+    let mut dry_run = false;
     let mut volume_size: Option<u64> = None;
     let mut recovery_percent: u8 = 0;
     let mut sfx = false;
@@ -390,6 +446,13 @@ fn parse_create(args: &[String]) -> Result<Command> {
                     other => bail!("Unknown --format '{other}'. Use 'arcmax' or 'freearc'."),
                 };
             }
+            "--preset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --preset"))?;
+                preset = Some(Preset::parse(v).map_err(|e| anyhow::anyhow!("{e}"))?);
+            }
             "--method" | "-m" => {
                 i += 1;
                 method_str = Some(
@@ -403,7 +466,7 @@ fn parse_create(args: &[String]) -> Result<Command> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --level"))?;
-                level = Some(
+                explicit_level = Some(
                     v.parse()
                         .with_context(|| format!("Invalid --level '{v}'"))?,
                 );
@@ -424,6 +487,9 @@ fn parse_create(args: &[String]) -> Result<Command> {
                         .clone(),
                 );
             }
+            "--password-stdin" => {
+                password_stdin = true;
+            }
             "--block" | "-b" => {
                 i += 1;
                 let v = args
@@ -431,6 +497,36 @@ fn parse_create(args: &[String]) -> Result<Command> {
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --block"))?;
                 block_threshold =
                     parse_size(v).with_context(|| format!("Invalid --block '{v}'"))?;
+                if block_threshold == 0 {
+                    bail!("--block must be greater than zero");
+                }
+            }
+            "--memory-limit" | "--mem" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --memory-limit"))?;
+                let limit = parse_size(v)
+                    .with_context(|| format!("Invalid --memory-limit '{v}'"))?;
+                if limit == 0 {
+                    bail!("--memory-limit must be greater than zero");
+                }
+                memory_limit = Some(limit);
+            }
+            "--threads" | "-j" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --threads"))?;
+                threads = v
+                    .parse::<usize>()
+                    .with_context(|| format!("Invalid --threads '{v}'"))?;
+            }
+            "--group-by-type" => {
+                group_by_type = true;
+            }
+            "--dry-run" => {
+                dry_run = true;
             }
             "--volume" | "-v" => {
                 i += 1;
@@ -484,47 +580,75 @@ fn parse_create(args: &[String]) -> Result<Command> {
     if inputs.is_empty() {
         bail!("create requires at least one input path");
     }
+    if preset.is_some() && method_str.is_some() {
+        bail!("--preset cannot be combined with --method");
+    }
+    if preset.is_some() && explicit_level.is_some() {
+        bail!("--preset cannot be combined with --level");
+    }
 
-    let default_method = match format {
-        CreateFormat::FreeArc => "lzma",
-        CreateFormat::ArcMax => {
-            #[cfg(feature = "zstd")]
-            {
-                "zstd"
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                "lzma"
-            }
-        }
-    };
-    let method_str = method_str.unwrap_or_else(|| default_method.to_string());
-    let level = level.unwrap_or(match format {
-        CreateFormat::FreeArc => 5,
-        CreateFormat::ArcMax => {
-            #[cfg(feature = "zstd")]
-            {
-                22
-            }
-            #[cfg(not(feature = "zstd"))]
-            {
-                5
-            }
-        }
-    });
-
-    if password.is_some() && encryption.is_none() && format == CreateFormat::FreeArc {
+    let password = resolve_password(password, password_stdin)?;
+    if password.is_some() && encryption.is_none() {
         encryption = Some("aes-256".to_string());
+    }
+    if encryption.is_some() && password.is_none() {
+        bail!("--encrypt requires a password via -p/--password, --password-stdin, or ARCMAX_PASSWORD");
     }
 
     if sfx && volume_size.is_some() {
         bail!("--sfx cannot be combined with --volume multi-volume splits");
     }
 
-    let method = match format {
-        CreateFormat::ArcMax => build_method(&method_str, level)?,
-        CreateFormat::FreeArc => Method::Store,
+    let (method, method_str, level) = match format {
+        CreateFormat::ArcMax => {
+            let mut m = if let Some(p) = preset {
+                p.arcmax_method()
+            } else {
+                let raw = method_str.unwrap_or_else(|| {
+                    #[cfg(feature = "zstd")]
+                    {
+                        "zstd".to_string()
+                    }
+                    #[cfg(not(feature = "zstd"))]
+                    {
+                        "lzma".to_string()
+                    }
+                });
+                build_method(&raw, explicit_level)?
+            };
+            if matches!(m, Method::Auto) {
+                group_by_type = true;
+            }
+            if let Some(ref cipher) = encryption {
+                let enc_method: Method = cipher
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("Invalid --encrypt cipher '{cipher}': {e}"))?;
+                m = match m {
+                    Method::Pipeline(mut stages) => {
+                        stages.push(enc_method);
+                        Method::Pipeline(stages)
+                    }
+                    other => Method::Pipeline(vec![other, enc_method]),
+                };
+            }
+            let display = m.to_string();
+            (m, display, explicit_level.unwrap_or(5))
+        }
+        CreateFormat::FreeArc => {
+            let (ms, lvl) = if let Some(p) = preset {
+                let (s, l) = p.freearc_spec();
+                (s.to_string(), l)
+            } else {
+                let ms = method_str.unwrap_or_else(|| "lzma".to_string());
+                if let Some(lvl) = explicit_level {
+                    validate_freearc_explicit_level(&ms, lvl)?;
+                }
+                (ms, explicit_level.unwrap_or(5))
+            };
+            (Method::Store, ms, lvl)
+        }
     };
+
     Ok(Command::Create(CreateOpts {
         output,
         inputs,
@@ -535,6 +659,10 @@ fn parse_create(args: &[String]) -> Result<Command> {
         encryption,
         password,
         block_threshold,
+        memory_limit,
+        threads,
+        group_by_type,
+        dry_run,
         volume_size,
         recovery_percent,
         sfx,
@@ -544,11 +672,17 @@ fn parse_create(args: &[String]) -> Result<Command> {
 
 fn parse_extract(args: &[String]) -> Result<Command> {
     if args.is_empty() {
-        bail!("extract requires an archive path.\nUsage: arcmax extract <input.arc> [dest-dir] [-o <dir>] [-p <password>]");
+        bail!("extract requires an archive path.\nUsage: arcmax extract <input.arc> [dest-dir] [-o <dir>] [-p <password>|--password-stdin] [--include <glob>] [--exclude <glob>] [--overwrite overwrite|skip|error]");
     }
     let mut input: Option<PathBuf> = None;
     let mut dest: Option<PathBuf> = None;
     let mut password: Option<String> = None;
+    let mut password_stdin = false;
+    let mut include: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    let mut overwrite = OverwritePolicy::Overwrite;
+    let mut max_entries: Option<usize> = None;
+    let mut max_total_bytes: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -567,6 +701,49 @@ fn parse_extract(args: &[String]) -> Result<Command> {
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --password"))?;
                 password = Some(v.clone());
             }
+            "--password-stdin" => {
+                password_stdin = true;
+            }
+            "--include" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing pattern after --include"))?;
+                include.push(v.clone());
+            }
+            "--exclude" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing pattern after --exclude"))?;
+                exclude.push(v.clone());
+            }
+            "--overwrite" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing mode after --overwrite"))?;
+                overwrite = OverwritePolicy::parse(v).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            "--max-files" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing number after --max-files"))?;
+                max_entries = Some(
+                    v.parse::<usize>()
+                        .with_context(|| format!("Invalid --max-files '{v}'"))?,
+                );
+            }
+            "--max-size" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing size after --max-size"))?;
+                max_total_bytes = Some(
+                    parse_size_u64(v).with_context(|| format!("Invalid --max-size '{v}'"))?,
+                );
+            }
             arg if !arg.starts_with('-') => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
@@ -583,19 +760,27 @@ fn parse_extract(args: &[String]) -> Result<Command> {
 
     let input = input.ok_or_else(|| anyhow::anyhow!("Missing archive path for extract"))?;
     let dest = dest.unwrap_or_else(|| PathBuf::from("."));
+    let password = resolve_password(password, password_stdin)?;
     Ok(Command::Extract(ExtractOpts {
         input,
         dest,
         password,
+        include,
+        exclude,
+        overwrite,
+        max_entries,
+        max_total_bytes,
     }))
 }
 
 fn parse_list(args: &[String]) -> Result<Command> {
     if args.is_empty() {
-        bail!("list requires an archive path.\nUsage: arcmax list <input.arc> [-p <password>]");
+        bail!("list requires an archive path.\nUsage: arcmax list <input.arc> [-p <password>|--password-stdin] [--json]");
     }
     let mut input: Option<PathBuf> = None;
     let mut password: Option<String> = None;
+    let mut password_stdin = false;
+    let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -606,6 +791,8 @@ fn parse_list(args: &[String]) -> Result<Command> {
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --password"))?;
                 password = Some(v.clone());
             }
+            "--password-stdin" => password_stdin = true,
+            "--json" => json = true,
             arg if !arg.starts_with('-') => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
@@ -618,15 +805,22 @@ fn parse_list(args: &[String]) -> Result<Command> {
         i += 1;
     }
     let input = input.ok_or_else(|| anyhow::anyhow!("Missing archive path for list"))?;
-    Ok(Command::List(ListOpts { input, password }))
+    let password = resolve_password(password, password_stdin)?;
+    Ok(Command::List(ListOpts {
+        input,
+        password,
+        json,
+    }))
 }
 
-fn parse_verify(args: &[String]) -> Result<Command> {
+fn parse_info(args: &[String]) -> Result<Command> {
     if args.is_empty() {
-        bail!("verify requires an archive path.\nUsage: arcmax verify <input.arc> [-p <password>]");
+        bail!("info requires an archive path.\nUsage: arcmax info <input.arc> [-p <password>|--password-stdin] [--json]");
     }
     let mut input: Option<PathBuf> = None;
     let mut password: Option<String> = None;
+    let mut password_stdin = false;
+    let mut json = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -637,6 +831,59 @@ fn parse_verify(args: &[String]) -> Result<Command> {
                     .ok_or_else(|| anyhow::anyhow!("Missing value after --password"))?;
                 password = Some(v.clone());
             }
+            "--password-stdin" => password_stdin = true,
+            "--json" => json = true,
+            arg if !arg.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(PathBuf::from(arg));
+                } else {
+                    bail!("Unexpected extra argument '{arg}' for info");
+                }
+            }
+            other => bail!("Unknown flag '{other}' for info"),
+        }
+        i += 1;
+    }
+    let input = input.ok_or_else(|| anyhow::anyhow!("Missing archive path for info"))?;
+    let password = resolve_password(password, password_stdin)?;
+    Ok(Command::Info(InfoOpts {
+        input,
+        password,
+        json,
+    }))
+}
+
+fn parse_codecs(args: &[String]) -> Result<Command> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => bail!("Unknown flag '{other}' for codecs"),
+        }
+    }
+    Ok(Command::Codecs(CodecsOpts { json }))
+}
+
+fn parse_verify(args: &[String]) -> Result<Command> {
+    if args.is_empty() {
+        bail!("verify requires an archive path.\nUsage: arcmax verify <input.arc> [-p <password>|--password-stdin] [--json]");
+    }
+    let mut input: Option<PathBuf> = None;
+    let mut password: Option<String> = None;
+    let mut password_stdin = false;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--password" | "-p" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --password"))?;
+                password = Some(v.clone());
+            }
+            "--password-stdin" => password_stdin = true,
+            "--json" => json = true,
             arg if !arg.starts_with('-') => {
                 if input.is_none() {
                     input = Some(PathBuf::from(arg));
@@ -649,7 +896,12 @@ fn parse_verify(args: &[String]) -> Result<Command> {
         i += 1;
     }
     let input = input.ok_or_else(|| anyhow::anyhow!("Missing archive path for verify"))?;
-    Ok(Command::Verify(VerifyOpts { input, password }))
+    let password = resolve_password(password, password_stdin)?;
+    Ok(Command::Verify(VerifyOpts {
+        input,
+        password,
+        json,
+    }))
 }
 
 fn parse_repair(args: &[String]) -> Result<Command> {
@@ -841,25 +1093,144 @@ fn parse_size(s: &str) -> Result<usize> {
     usize::try_from(sz).with_context(|| format!("Size overflows usize: '{s}'"))
 }
 
-fn build_method(name: &str, level: i32) -> Result<Method> {
-    // Handle the common cases with level injection, then fall through to
-    // the full method string parser so any codec (tornado, lzma, ppmd, …)
-    // works without having to enumerate them here.
-    match name.trim().to_ascii_lowercase().as_str() {
-        "store" => return Ok(Method::Store),
-        "auto" => return Ok(Method::Auto),
-        #[cfg(feature = "lz4")]
-        "lz4" => return Ok(Method::Lz4(arcmax::codec::Lz4Options::default())),
-        #[cfg(feature = "zstd")]
-        "zstd" => return Ok(Method::Zstd(ZstdOptions { level })),
-        _ => {
-            let _ = level;
+fn build_method(name: &str, explicit_level: Option<i32>) -> Result<Method> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Parse full method string first so inline parameters, filters, and pipelines work uniformly.
+    let mut method = trimmed
+        .parse::<Method>()
+        .map_err(|e| anyhow::anyhow!("Unknown method '{trimmed}': {e}"))?;
+
+    if let Some(lvl) = explicit_level {
+        // Reject conflicting inline level (e.g. `--method zstd:3 --level 9`) on single stages.
+        let stage_count = trimmed.split('+').filter(|s| !s.trim().is_empty()).count();
+        if stage_count == 1 && trimmed.contains(':') {
+            let mut parts = trimmed.split(':').skip(1);
+            if parts.any(|p| p.trim().parse::<i32>().is_ok() || p.trim().starts_with('q') || p.trim().starts_with('l')) {
+                bail!(
+                    "--level {lvl} conflicts with inline level parameter in --method '{trimmed}'; specify one or the other"
+                );
+            }
+        }
+        apply_level_to_method(&mut method, lvl, trimmed)?;
+    } else if lower == "zstd" || lower == "zst" {
+        // Preserve historical default CLI behavior when bare `--method zstd` is chosen without --level.
+        if let Method::Zstd(ref mut opts) = method {
+            opts.level = 22;
         }
     }
-    // Delegate to the full parser (supports tornado, lzma, ppmd, brotli,
-    // pipeline chains like "lz4+zstd:3", etc.)
-    name.parse::<Method>()
-        .map_err(|e| anyhow::anyhow!("Unknown method '{}': {}", name, e))
+
+    Ok(method)
+}
+
+fn apply_level_to_method(method: &mut Method, level: i32, display_name: &str) -> Result<()> {
+    match method {
+        Method::Zstd(opts) => {
+            if !(-131072..=22).contains(&level) {
+                bail!("zstd --level must be in -131072..=22, got {level}");
+            }
+            opts.level = level;
+            Ok(())
+        }
+        Method::Lzma(opts) => {
+            if !(0..=9).contains(&level) {
+                bail!("lzma/lzma2 --level must be in 0..=9, got {level}");
+            }
+            opts.level = Some(level as u8);
+            Ok(())
+        }
+        Method::Xz(opts) => {
+            if !(0..=9).contains(&level) {
+                bail!("xz --level must be in 0..=9, got {level}");
+            }
+            opts.level = Some(level as u8);
+            Ok(())
+        }
+        Method::Brotli(opts) => {
+            if !(0..=11).contains(&level) {
+                bail!("brotli --level must be in 0..=11, got {level}");
+            }
+            opts.quality = level as u32;
+            Ok(())
+        }
+        Method::Tornado(opts) => {
+            if !(0..=16).contains(&level) {
+                bail!("tornado --level must be in 0..=16, got {level}");
+            }
+            *opts = arcmax::codec::TornadoOptions::preset(level as u8)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        }
+        Method::Tta(opts) => {
+            if !(0..=3).contains(&level) {
+                bail!("tta --level must be in 0..=3, got {level}");
+            }
+            opts.level = level as u8;
+            Ok(())
+        }
+        Method::Pipeline(stages) => {
+            let levelable_indices: Vec<usize> = stages
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    if matches!(
+                        s,
+                        Method::Zstd(_)
+                            | Method::Lzma(_)
+                            | Method::Xz(_)
+                            | Method::Brotli(_)
+                            | Method::Tornado(_)
+                            | Method::Tta(_)
+                    ) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if levelable_indices.len() == 1 {
+                apply_level_to_method(&mut stages[levelable_indices[0]], level, display_name)
+            } else {
+                bail!(
+                    "--level {level} cannot be unambiguously applied to pipeline '{display_name}'; pass inline parameters instead (e.g. 'glb+zstd:{level}')"
+                )
+            }
+        }
+        Method::Blocked(b) => apply_level_to_method(&mut b.inner, level, display_name),
+        _ => bail!(
+            "--level is not supported for method '{display_name}' (use method-specific options like 'ppmd:o8:m16m' or omit --level)"
+        ),
+    }
+}
+
+fn validate_freearc_explicit_level(method_str: &str, level: i32) -> Result<()> {
+    let stages: Vec<&str> = method_str
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let supports_level = stages.iter().any(|stage| {
+        let name = stage
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "lzma" | "lzma2" | "tor" | "tornado" | "zstd" | "zst" | "brotli" | "br" | "deflate" | "zlib" | "xz" | "4x4"
+        )
+    });
+    if !supports_level {
+        bail!(
+            "--level {level} is not supported for FreeArc method '{method_str}'"
+        );
+    }
+    if !(0..=22).contains(&level) {
+        bail!("--level {level} is out of valid range for FreeArc method '{method_str}'");
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -960,7 +1331,12 @@ fn wizard_create() -> Result<()> {
         }
     };
 
-    let method = build_method(&method_str, level)?;
+    let explicit_level = if level_hint.is_empty() {
+        None
+    } else {
+        Some(level)
+    };
+    let method = build_method(&method_str, explicit_level)?;
     cmd_create(CreateOpts {
         output,
         inputs,
@@ -971,6 +1347,10 @@ fn wizard_create() -> Result<()> {
         encryption: None,
         password: None,
         block_threshold: 256 * 1024 * 1024,
+        memory_limit: None,
+        threads: 1,
+        group_by_type: false,
+        dry_run: false,
         volume_size: None,
         recovery_percent: 0,
         sfx: false,
@@ -998,6 +1378,11 @@ fn wizard_extract() -> Result<()> {
         } else {
             Some(password)
         },
+        include: Vec::new(),
+        exclude: Vec::new(),
+        overwrite: OverwritePolicy::Overwrite,
+        max_entries: None,
+        max_total_bytes: None,
     })
 }
 
@@ -1014,6 +1399,7 @@ fn wizard_list() -> Result<()> {
         } else {
             Some(password)
         },
+        json: false,
     })
 }
 
@@ -1030,6 +1416,7 @@ fn wizard_verify() -> Result<()> {
         } else {
             Some(password)
         },
+        json: false,
     })
 }
 
@@ -1038,19 +1425,56 @@ fn wizard_verify() -> Result<()> {
 // ============================================================================
 
 fn cmd_create(opts: CreateOpts) -> Result<()> {
-    // Pre-scan to get total uncompressed bytes for progress.
-    let mut total_bytes: u64 = 0;
-    let mut total_files: u64 = 0;
-    for input in &opts.inputs {
-        if !input.exists() {
-            bail!("Input not found: {}", input.display());
-        }
-        let (n, b) = scan_path(input)?;
-        total_files += n;
-        total_bytes += b;
+    if opts.block_threshold == 0 {
+        bail!("--block must be greater than zero");
     }
-    // Estimate block count (rough — solid blocks at threshold).
-    let est_blocks = ((total_bytes as usize).saturating_sub(1) / opts.block_threshold + 1) as u32;
+
+    // Single-pass filesystem walk: collects entry paths, sizes, and metadata once.
+    let collected = collect_inputs(&opts.inputs, opts.group_by_type)?;
+    let total_files = collected.total_files;
+    let total_bytes = collected.total_bytes;
+
+    // Estimate block count using u64 arithmetic (avoids 32-bit truncation and div-by-zero).
+    let effective_block_u64 = opts
+        .memory_limit
+        .map(|m| ((m / 2).max(64 * 1024).min(m)).min(opts.block_threshold))
+        .unwrap_or(opts.block_threshold)
+        .max(1) as u64;
+    let est_blocks = if total_bytes == 0 {
+        1u32
+    } else {
+        ((total_bytes.saturating_sub(1) / effective_block_u64) + 1).min(u32::MAX as u64) as u32
+    };
+
+    if opts.dry_run {
+        let mut sample_raw = 0u64;
+        let mut sample_est = 0f64;
+        for entry in collected.entries.iter().filter(|e| !e.is_dir).take(32) {
+            if let Ok(mut f) = std::fs::File::open(&entry.disk_path) {
+                let mut buf = vec![0u8; (entry.size as usize).min(64 * 1024)];
+                if f.read_exact(&mut buf).is_ok() && !buf.is_empty() {
+                    let est = arcmax::auto::estimate_compressibility(&buf);
+                    sample_raw += buf.len() as u64;
+                    sample_est += buf.len() as f64 * est.probe_ratio.clamp(0.05, 1.0);
+                }
+            }
+        }
+        let est_ratio = if sample_raw > 0 {
+            (sample_est / sample_raw as f64).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let est_archive = (total_bytes as f64 * est_ratio) as u64;
+        println!(
+            "[dry-run] Would pack {total_files} files ({}) into {} (~{} estimated, ~{:.1}% ratio, ~{est_blocks} blocks, method: {})",
+            format_bytes(total_bytes),
+            opts.output.display(),
+            format_bytes(est_archive),
+            est_ratio * 100.0,
+            opts.method_str,
+        );
+        return Ok(());
+    }
 
     if let Some(parent) = opts.output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1095,11 +1519,16 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
             if let Some(vol_size) = opts.volume_size {
                 let mut writer = FreeArcWriter::create_volumes(&archive_target, vol_size, fa_opts)
                     .context("initializing multi-volume FreeArc writer")?
+                    .try_with_block_threshold(opts.block_threshold)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
                     .with_recovery_percent(opts.recovery_percent);
+                if let Some(mem) = opts.memory_limit {
+                    writer = writer
+                        .try_with_memory_limit(mem)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
                 let write_res = (|| -> Result<Vec<PathBuf>> {
-                    for input in &opts.inputs {
-                        add_path_freearc(&mut writer, input)?;
-                    }
+                    add_collected_freearc(&mut writer, &collected.entries)?;
                     let vol = writer.finish().context("finalizing FreeArc archive")?;
                     vol.finish_volumes().context("flushing volumes")
                 })();
@@ -1122,11 +1551,16 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                     .with_context(|| format!("creating {}", archive_target.display()))?;
                 let mut writer = FreeArcWriter::new(file, fa_opts)
                     .context("initializing FreeArc writer")?
+                    .try_with_block_threshold(opts.block_threshold)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
                     .with_recovery_percent(opts.recovery_percent);
+                if let Some(mem) = opts.memory_limit {
+                    writer = writer
+                        .try_with_memory_limit(mem)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
                 let write_res = (|| -> Result<()> {
-                    for input in &opts.inputs {
-                        add_path_freearc(&mut writer, input)?;
-                    }
+                    add_collected_freearc(&mut writer, &collected.entries)?;
                     writer.finish().context("finalizing FreeArc archive")?;
                     Ok(())
                 })();
@@ -1146,7 +1580,9 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                 let mut writer = ArchiveWriter::create_volumes(&archive_target, vol_size)
                     .context("initializing multi-volume archive writer")?
                     .with_method(opts.method)
-                    .with_block_threshold(opts.block_threshold)
+                    .try_with_block_threshold(opts.block_threshold)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .with_threads(opts.threads)
                     .with_recovery_percent(opts.recovery_percent)
                     .with_progress(move |p: WriteProgress| {
                         let _ = tx2.try_send(ProgressEvent::Writing {
@@ -1158,11 +1594,17 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                             total_bytes,
                         });
                     });
+                if let Some(mem) = opts.memory_limit {
+                    writer = writer
+                        .try_with_memory_limit(mem)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                if let Some(pw) = opts.password {
+                    writer = writer.with_password(pw.into_bytes());
+                }
 
                 let write_res = (|| -> Result<Vec<PathBuf>> {
-                    for input in &opts.inputs {
-                        add_path(&mut writer, input)?;
-                    }
+                    add_collected_arcmax(&mut writer, &collected.entries)?;
                     let vol = writer.finish().context("finalizing archive")?;
                     vol.finish_volumes().context("flushing volumes")
                 })();
@@ -1186,7 +1628,9 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                 let mut writer = ArchiveWriter::new(file)
                     .context("initializing archive writer")?
                     .with_method(opts.method)
-                    .with_block_threshold(opts.block_threshold)
+                    .try_with_block_threshold(opts.block_threshold)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .with_threads(opts.threads)
                     .with_recovery_percent(opts.recovery_percent)
                     .with_progress(move |p: WriteProgress| {
                         let _ = tx2.try_send(ProgressEvent::Writing {
@@ -1198,11 +1642,17 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                             total_bytes,
                         });
                     });
+                if let Some(mem) = opts.memory_limit {
+                    writer = writer
+                        .try_with_memory_limit(mem)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                if let Some(pw) = opts.password {
+                    writer = writer.with_password(pw.into_bytes());
+                }
 
                 let write_res = (|| -> Result<()> {
-                    for input in &opts.inputs {
-                        add_path(&mut writer, input)?;
-                    }
+                    add_collected_arcmax(&mut writer, &collected.entries)?;
                     writer.finish().context("finalizing archive")?;
                     Ok(())
                 })();
@@ -1283,35 +1733,87 @@ fn cmd_extract(opts: ExtractOpts) -> Result<()> {
     let tx2 = tx.clone();
     let start = Instant::now();
 
-    let extract_res = reader
-        .extract_to_dir(&opts.dest, |progress: ExtractProgress| {
-            let _ = tx2.try_send(ProgressEvent::Extracting {
-                file_index: progress.file_index,
-                total_files: progress.total_files,
-                path: progress.path,
-                bytes_done: progress.total_bytes_done,
-                total_bytes: progress.total_bytes,
-                block_id: progress.block_id,
-                total_blocks: progress.total_blocks,
-            });
-        })
-        .with_context(|| format!("extracting {}", opts.input.display()));
+    let use_limits = !opts.include.is_empty()
+        || !opts.exclude.is_empty()
+        || opts.overwrite != OverwritePolicy::Overwrite
+        || opts.max_entries.is_some()
+        || opts.max_total_bytes.is_some();
 
-    if let Err(err) = extract_res {
-        drop(tx2);
-        drop(tx);
-        let _ = renderer.join();
-        return Err(err);
-    }
+    let extract_res = if use_limits {
+        let limits = ExtractionLimits {
+            max_entries: opts.max_entries,
+            max_entry_bytes: None,
+            max_total_bytes: opts.max_total_bytes,
+            overwrite: opts.overwrite,
+            include: opts.include,
+            exclude: opts.exclude,
+            cancel: None,
+        };
+        reader
+            .extract_to_dir_with_limits(&opts.dest, &limits, |progress: ExtractProgress| {
+                let _ = tx2.try_send(ProgressEvent::Extracting {
+                    file_index: progress.file_index,
+                    total_files: progress.total_files,
+                    path: progress.path,
+                    bytes_done: progress.total_bytes_done,
+                    total_bytes: progress.total_bytes,
+                    block_id: progress.block_id,
+                    total_blocks: progress.total_blocks,
+                });
+            })
+            .with_context(|| format!("extracting {}", opts.input.display()))
+    } else {
+        reader
+            .extract_to_dir(&opts.dest, |progress: ExtractProgress| {
+                let _ = tx2.try_send(ProgressEvent::Extracting {
+                    file_index: progress.file_index,
+                    total_files: progress.total_files,
+                    path: progress.path,
+                    bytes_done: progress.total_bytes_done,
+                    total_bytes: progress.total_bytes,
+                    block_id: progress.block_id,
+                    total_blocks: progress.total_blocks,
+                });
+            })
+            .with_context(|| format!("extracting {}", opts.input.display()))
+    };
+
+    let extracted_count = match extract_res {
+        Ok(n) => n,
+        Err(err) => {
+            drop(tx2);
+            drop(tx);
+            let _ = renderer.join();
+            return Err(err);
+        }
+    };
 
     let elapsed = start.elapsed();
-    let summary = format!("{total_files} files extracted to {}", opts.dest.display());
+    let summary = format!("{extracted_count} files extracted to {}", opts.dest.display());
     drop(tx2);
     let _ = tx.send(ProgressEvent::Done { elapsed, summary });
     drop(tx);
     let _ = renderer.join();
 
     Ok(())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn cmd_list(opts: ListOpts) -> Result<()> {
@@ -1325,6 +1827,31 @@ fn cmd_list(opts: ListOpts) -> Result<()> {
         .map(|e| e.original_size)
         .sum();
     let file_count = entries.iter().filter(|e| !e.is_dir).count();
+
+    if opts.json {
+        println!("{{");
+        println!(
+            "  \"format\": {},",
+            json_escape(reader.format().display_name())
+        );
+        println!("  \"blocks\": {},", reader.block_count());
+        println!("  \"file_count\": {file_count},");
+        println!("  \"total_bytes\": {total_bytes},");
+        println!("  \"entries\": [");
+        for (idx, e) in entries.iter().enumerate() {
+            let comma = if idx + 1 < entries.len() { "," } else { "" };
+            println!(
+                "    {{\"path\": {}, \"size\": {}, \"is_dir\": {}, \"method\": {}}}{comma}",
+                json_escape(&e.path),
+                e.original_size,
+                e.is_dir,
+                json_escape(&e.method),
+            );
+        }
+        println!("  ]");
+        println!("}}");
+        return Ok(());
+    }
 
     println!(
         "Format: {} ({} blocks)",
@@ -1347,6 +1874,106 @@ fn cmd_list(opts: ListOpts) -> Result<()> {
     Ok(())
 }
 
+fn cmd_info(opts: InfoOpts) -> Result<()> {
+    let reader = AnyArchiveReader::open_file(&opts.input, opts.password.as_deref())
+        .with_context(|| format!("reading {}", opts.input.display()))?;
+    let info = reader.info();
+    let archive_size = std::fs::metadata(&opts.input).map(|m| m.len()).unwrap_or(0);
+    let ratio = if info.total_uncompressed_bytes > 0 {
+        archive_size as f64 / info.total_uncompressed_bytes as f64
+    } else {
+        1.0
+    };
+
+    if opts.json {
+        let methods_json: Vec<String> = info.methods.iter().map(|m| json_escape(m)).collect();
+        println!("{{");
+        println!("  \"path\": {},", json_escape(&opts.input.display().to_string()));
+        println!("  \"format\": {},", json_escape(info.format.display_name()));
+        println!("  \"archive_bytes\": {archive_size},");
+        println!("  \"uncompressed_bytes\": {},", info.total_uncompressed_bytes);
+        println!("  \"ratio\": {:.4},", ratio);
+        println!("  \"entries\": {},", info.entry_count);
+        println!("  \"blocks\": {},", info.block_count);
+        println!("  \"encrypted\": {},", info.encrypted);
+        println!("  \"methods\": [{}]", methods_json.join(", "));
+        println!("}}");
+        return Ok(());
+    }
+
+    println!("Archive:      {}", opts.input.display());
+    println!("Format:       {}", info.format.display_name());
+    println!("Archive size: {}", format_bytes(archive_size));
+    println!("Uncompressed: {}", format_bytes(info.total_uncompressed_bytes));
+    println!("Ratio:        {:.1}%", ratio * 100.0);
+    println!("Entries:      {}", info.entry_count);
+    println!("Blocks:       {}", info.block_count);
+    println!("Encrypted:    {}", if info.encrypted { "yes" } else { "no" });
+    println!("Methods:      {}", info.methods.join(", "));
+    Ok(())
+}
+
+fn cmd_codecs(opts: CodecsOpts) -> Result<()> {
+    let mut codecs: Vec<&'static str> = vec![
+        "store", "lzma", "lzma2", "xz", "ppmd", "ppmdh", "ppmd7", "ppmd8", "ppmdj", "ppmdg",
+        "rar3ppmd", "tor/tornado", "grzip", "rep", "dict", "srep", "lzp", "mm", "tta", "4x4",
+    ];
+    #[cfg(feature = "zstd")]
+    codecs.push("zstd");
+    #[cfg(feature = "lz4")]
+    codecs.push("lz4");
+    #[cfg(feature = "brotli")]
+    codecs.push("brotli");
+    #[cfg(feature = "snappy")]
+    codecs.push("snappy");
+    #[cfg(feature = "deflate")]
+    codecs.extend(["deflate", "zlib"]);
+
+    let mut filters: Vec<&'static str> = vec![
+        "delta", "exe/bcj", "arm64", "dispack", "amxf", "rawbayer", "rowfilter", "floatxor",
+        "lpc", "tokendict", "sqltemplate",
+    ];
+    #[cfg(feature = "glb")]
+    filters.push("glb");
+    #[cfg(feature = "ooxml")]
+    filters.push("ooxml");
+
+    let ciphers = [
+        "aes-128", "aes-192", "aes-256", "blowfish-448", "twofish-128", "twofish-192",
+        "twofish-256", "serpent-128", "serpent-192", "serpent-256",
+    ];
+    let kdfs: Vec<&'static str> = {
+        let mut v = vec!["pbkdf2"];
+        #[cfg(feature = "argon2")]
+        v.push("argon2id");
+        v
+    };
+
+    if opts.json {
+        let fmt_arr = |items: &[&str]| {
+            items
+                .iter()
+                .map(|s| json_escape(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!("{{");
+        println!("  \"codecs\": [{}],", fmt_arr(&codecs));
+        println!("  \"filters\": [{}],", fmt_arr(&filters));
+        println!("  \"ciphers\": [{}],", fmt_arr(&ciphers));
+        println!("  \"kdfs\": [{}]", fmt_arr(&kdfs));
+        println!("}}");
+        return Ok(());
+    }
+
+    println!("Compiled codecs:  {}", codecs.join(", "));
+    println!("Compiled filters: {}", filters.join(", "));
+    println!("Ciphers (CTR/CFB):{}", ciphers.join(", "));
+    println!("KDFs:             {}", kdfs.join(", "));
+    println!("Presets:          store, fast, balanced, max, ultra");
+    Ok(())
+}
+
 fn cmd_verify(opts: VerifyOpts) -> Result<()> {
     let mut reader = AnyArchiveReader::open_file(&opts.input, opts.password.as_deref())
         .with_context(|| format!("reading {}", opts.input.display()))?;
@@ -1358,9 +1985,27 @@ fn cmd_verify(opts: VerifyOpts) -> Result<()> {
         .filter(|e| !e.is_dir)
         .map(|e| e.original_size)
         .sum();
+    let format_name = reader.format().display_name().to_string();
+
+    if opts.json {
+        let start = Instant::now();
+        let (verified, verified_bytes) = reader
+            .verify_with_progress(|_| {})
+            .with_context(|| format!("verifying {}", opts.input.display()))?;
+        let elapsed_ms = start.elapsed().as_millis();
+        println!("{{");
+        println!("  \"ok\": true,");
+        println!("  \"format\": {},", json_escape(&format_name));
+        println!("  \"files_verified\": {verified},");
+        println!("  \"total_files\": {total_files},");
+        println!("  \"bytes_verified\": {verified_bytes},");
+        println!("  \"elapsed_ms\": {elapsed_ms}");
+        println!("}}");
+        return Ok(());
+    }
+
     println!(
-        "Format: {} — verifying {total_files} files ({}) in {}",
-        reader.format().display_name(),
+        "Format: {format_name} — verifying {total_files} files ({}) in {}",
         format_bytes(total_bytes),
         opts.input.display()
     );
@@ -1448,7 +2093,7 @@ fn locate_sfx_stub(ui: SfxUiMode, explicit: Option<&Path>) -> Result<PathBuf> {
         ),
         SfxUiMode::Gui => (
             "arcmax-sfx-gui",
-            "--no-default-features --features sfx-gui --bin arcmax-sfx-gui",
+            "-p arcmax-sfx-gui --bin arcmax-sfx-gui",
         ),
     };
     let stub_name = if cfg!(windows) {
@@ -1486,106 +2131,140 @@ fn locate_sfx_stub(ui: SfxUiMode, explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 // ============================================================================
-// Filesystem helpers
+// Single-pass filesystem collection & streaming feed helpers
 // ============================================================================
 
-/// Recursively walk a path and add all files to the writer.
-/// Directories are stored with the directory name as the archive prefix.
-/// Plain files are stored under their filename only.
-fn add_path<W: Write + Seek>(writer: &mut ArchiveWriter<W>, path: &Path) -> Result<()> {
-    if path.is_file() {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .with_context(|| format!("non-UTF-8 filename: {}", path.display()))?;
-        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        writer
-            .add_file(name, &data)
-            .with_context(|| format!("adding {name}"))?;
-        return Ok(());
-    }
+struct CollectedEntry {
+    disk_path: PathBuf,
+    arc_path: String,
+    is_dir: bool,
+    size: u64,
+    type_group: u8,
+}
 
-    // Directory: use directory name as prefix.
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .with_context(|| format!("non-UTF-8 directory name: {}", path.display()))?;
+struct CollectedInputs {
+    entries: Vec<CollectedEntry>,
+    total_files: u64,
+    total_bytes: u64,
+}
 
-    for entry in WalkDir::new(path).sort_by_file_name() {
-        let entry = entry.with_context(|| format!("walking {}", path.display()))?;
-        if !entry.file_type().is_file() {
+/// Walk all input paths in a single filesystem pass, capturing metadata once
+/// (no redundant second directory walk). Optionally groups files by detected
+/// `FileTypeHint` so similar files share solid blocks.
+fn collect_inputs(inputs: &[PathBuf], group_by_type: bool) -> Result<CollectedInputs> {
+    let mut entries = Vec::new();
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+
+    for input in inputs {
+        if !input.exists() {
+            bail!("Input not found: {}", input.display());
+        }
+        let meta = std::fs::metadata(input)
+            .with_context(|| format!("reading metadata for {}", input.display()))?;
+        if meta.is_file() {
+            let name = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("non-UTF-8 filename: {}", input.display()))?
+                .to_string();
+            let sz = meta.len();
+            let hint = arcmax::filetype::detect(&name, &[]);
+            entries.push(CollectedEntry {
+                disk_path: input.clone(),
+                arc_path: name,
+                is_dir: false,
+                size: sz,
+                type_group: hint as u8,
+            });
+            total_files += 1;
+            total_bytes += sz;
             continue;
         }
-        let rel = entry
-            .path()
-            .strip_prefix(path)
-            .expect("walkdir always returns paths under root");
-        let rel_str = rel
-            .to_str()
-            .with_context(|| format!("non-UTF-8 path: {}", rel.display()))?;
-        let arc_path = format!("{base_name}/{}", rel_str.replace('\\', "/"));
-        let data = std::fs::read(entry.path())
-            .with_context(|| format!("reading {}", entry.path().display()))?;
-        writer
-            .add_file(&arc_path, &data)
-            .with_context(|| format!("adding {arc_path}"))?;
-    }
-    Ok(())
-}
 
-/// Recursively walk a path and add all files/directories to a `FreeArcWriter`.
-fn add_path_freearc<W: Write + Seek>(writer: &mut FreeArcWriter<W>, path: &Path) -> Result<()> {
-    if path.is_file() {
-        let name = path
+        let base_name = input
             .file_name()
             .and_then(|n| n.to_str())
-            .with_context(|| format!("non-UTF-8 filename: {}", path.display()))?;
-        writer
-            .add_path(path, name)
-            .with_context(|| format!("adding {name}"))?;
-        return Ok(());
+            .with_context(|| format!("non-UTF-8 directory name: {}", input.display()))?;
+
+        for entry in WalkDir::new(input).sort_by_file_name() {
+            let entry = entry.with_context(|| format!("walking {}", input.display()))?;
+            let rel = entry
+                .path()
+                .strip_prefix(input)
+                .expect("walkdir always returns paths under root");
+            let arc_path = if rel.as_os_str().is_empty() {
+                base_name.to_string()
+            } else {
+                let rel_str = rel
+                    .to_str()
+                    .with_context(|| format!("non-UTF-8 path: {}", rel.display()))?;
+                format!("{base_name}/{}", rel_str.replace('\\', "/"))
+            };
+            if entry.file_type().is_dir() {
+                entries.push(CollectedEntry {
+                    disk_path: entry.path().to_path_buf(),
+                    arc_path,
+                    is_dir: true,
+                    size: 0,
+                    type_group: 0,
+                });
+            } else if entry.file_type().is_file() {
+                let sz = entry.metadata()?.len();
+                let hint = arcmax::filetype::detect(&arc_path, &[]);
+                entries.push(CollectedEntry {
+                    disk_path: entry.path().to_path_buf(),
+                    arc_path,
+                    is_dir: false,
+                    size: sz,
+                    type_group: hint as u8,
+                });
+                total_files += 1;
+                total_bytes += sz;
+            }
+        }
     }
 
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .with_context(|| format!("non-UTF-8 directory name: {}", path.display()))?;
+    if group_by_type {
+        entries.sort_by(|a, b| {
+            let ka = (if a.is_dir { 0u8 } else { 1u8 }, a.type_group, a.arc_path.as_str());
+            let kb = (if b.is_dir { 0u8 } else { 1u8 }, b.type_group, b.arc_path.as_str());
+            ka.cmp(&kb)
+        });
+    }
 
-    for entry in WalkDir::new(path).sort_by_file_name() {
-        let entry = entry.with_context(|| format!("walking {}", path.display()))?;
-        let rel = entry
-            .path()
-            .strip_prefix(path)
-            .expect("walkdir always returns paths under root");
-        let arc_path = if rel.as_os_str().is_empty() {
-            base_name.to_string()
-        } else {
-            let rel_str = rel
-                .to_str()
-                .with_context(|| format!("non-UTF-8 path: {}", rel.display()))?;
-            format!("{base_name}/{}", rel_str.replace('\\', "/"))
-        };
-        if entry.file_type().is_dir() || entry.file_type().is_file() {
-            writer
-                .add_path(entry.path(), &arc_path)
-                .with_context(|| format!("adding {arc_path}"))?;
+    Ok(CollectedInputs {
+        entries,
+        total_files,
+        total_bytes,
+    })
+}
+
+fn add_collected_arcmax<W: Write + Seek>(
+    writer: &mut ArchiveWriter<W>,
+    entries: &[CollectedEntry],
+) -> Result<()> {
+    for entry in entries {
+        if entry.is_dir {
+            continue;
         }
+        writer
+            .add_path(&entry.disk_path, &entry.arc_path)
+            .with_context(|| format!("adding {}", entry.arc_path))?;
     }
     Ok(())
 }
 
-/// Return (file_count, total_bytes) for a file or directory tree.
-fn scan_path(path: &Path) -> Result<(u64, u64)> {
-    let mut count = 0u64;
-    let mut bytes = 0u64;
-    for entry in WalkDir::new(path).sort_by_file_name() {
-        let entry = entry.with_context(|| format!("scanning {}", path.display()))?;
-        if entry.file_type().is_file() {
-            bytes += entry.metadata()?.len();
-            count += 1;
-        }
+fn add_collected_freearc<W: Write + Seek>(
+    writer: &mut FreeArcWriter<W>,
+    entries: &[CollectedEntry],
+) -> Result<()> {
+    for entry in entries {
+        writer
+            .add_path(&entry.disk_path, &entry.arc_path)
+            .with_context(|| format!("adding {}", entry.arc_path))?;
     }
-    Ok((count, bytes))
+    Ok(())
 }
 
 // ============================================================================
@@ -1600,24 +2279,38 @@ fn print_help() {
     println!("Auto-detects FreeArc (.arc), Classic SEA ARC (.arc), and ArcMax (.arc).");
     println!();
     println!("USAGE:");
-    println!("  arcmax extract <input.arc> [dest-dir] [-o <dir>] [-p <password>]");
-    println!("  arcmax list    <input.arc> [-p <password>]");
-    println!("  arcmax verify  <input.arc> [-p <password>]");
+    println!("  arcmax extract <input.arc> [dest-dir] [-o <dir>] [-p <password>|--password-stdin] [--include <glob>] [--exclude <glob>] [--overwrite overwrite|skip|error]");
+    println!("  arcmax list    <input.arc> [-p <password>|--password-stdin] [--json]");
+    println!("  arcmax info    <input.arc> [-p <password>|--password-stdin] [--json]");
+    println!("  arcmax verify  <input.arc> [-p <password>|--password-stdin] [--json]");
+    println!("  arcmax codecs  [--json]");
     println!("  arcmax repair  <input.arc>");
     println!("  arcmax sfx     <input.arc> [output.exe] [--sfx-ui cli|gui] [--stub <path>] [SFX options...]");
-    println!("  arcmax create  <output.arc> <path...> [--format arcmax|freearc] [--method zstd|auto|amxf+zstd] [--sfx] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>]");
+    println!("  arcmax create  <output.arc> <path...> [--format arcmax|freearc] [--preset store|fast|balanced|max|ultra] [--method ...] [--level N] [--block 256M] [--memory-limit 512M] [--threads N] [--group-by-type] [--dry-run] [--sfx] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>|--password-stdin]");
     println!("  arcmax                                           — interactive wizard");
     println!();
     println!("OPTIONS:");
-    println!("  -f, --format   FMT         Archive format for create: arcmax (default) or freearc");
-    println!("  -o, --output   DIR         Destination directory for extract (default: .)");
-    println!("  -p, --password PASS        Password for encrypted FreeArc archives");
-    println!("  -e, --encrypt  CIPHER      Encryption cipher for --format freearc (e.g. aes-256, twofish-256/cfb)");
-    println!("  -m, --method   METHOD      Compression method or AMXF pipeline (e.g. zstd, auto, safetensors+zstd, gguf+lzma, coff+lzma, pdb+lzma, pagededup+zstd, bcn+lzma, sqlite+zstd)");
-    println!("  -l, --level    N           Compression level (default: 22 for zstd, 5 for freearc)");
-    println!("  -b, --block    N[K|M|G]    Solid block size for create (default: 256M)");
-    println!("  -v, --volume   N[K|M|G]    Split output into multi-volume files (.001, .002, ...)");
-    println!("  -r, --recovery PCT         Add Reed-Solomon recovery record (1-100%)");
+    println!("  -f, --format       FMT     Archive format for create: arcmax (default) or freearc");
+    println!("      --preset       NAME    Compression preset: store, fast, balanced, max, ultra");
+    println!("  -o, --output       DIR     Destination directory for extract (default: .)");
+    println!("  -p, --password     PASS    Password for encrypted archives (or use --password-stdin / ARCMAX_PASSWORD)");
+    println!("      --password-stdin       Read password from stdin instead of command-line arguments");
+    println!("  -e, --encrypt      CIPHER  Encryption cipher for ArcMax or FreeArc (e.g. aes-256, twofish-256/cfb)");
+    println!("  -m, --method       METHOD  Compression method or AMXF pipeline (e.g. zstd, auto, glb+zstd, safetensors+zstd)");
+    println!("  -l, --level        N       Compression level (applied to codecs supporting levels; errors otherwise)");
+    println!("  -b, --block        SIZE    Solid block size for create (default: 256M; must be > 0)");
+    println!("      --memory-limit SIZE    Soft peak memory budget bounding block size and parallel workers");
+    println!("  -j, --threads      N       Worker threads for parallel block compression (0 = auto, default: 1)");
+    println!("      --group-by-type        Group similar file types into solid blocks before packing");
+    println!("      --dry-run              Estimate archive size and block count without writing output");
+    println!("      --include      GLOB    Extract only entries matching glob pattern (repeatable)");
+    println!("      --exclude      GLOB    Skip entries matching glob pattern (repeatable)");
+    println!("      --overwrite    MODE    Extract overwrite policy: overwrite (default), skip, error");
+    println!("      --max-files    N       Refuse extracting more than N files (untrusted archive guard)");
+    println!("      --max-size     SIZE    Refuse extracting more than SIZE uncompressed bytes");
+    println!("      --json                 Machine-readable JSON output for list, info, verify, codecs");
+    println!("  -v, --volume       SIZE    Split output into multi-volume files (.001, .002, ...)");
+    println!("  -r, --recovery     PCT     Add Reed-Solomon recovery record (1-100%)");
     println!();
     println!("SFX OPTIONS (for `arcmax sfx` and `arcmax create --sfx`):");
     println!("      --sfx                  Wrap output into a self-extracting executable");
@@ -1653,6 +2346,8 @@ pub fn run() -> Result<()> {
         Command::Create(opts) => cmd_create(opts),
         Command::Extract(opts) => cmd_extract(opts),
         Command::List(opts) => cmd_list(opts),
+        Command::Info(opts) => cmd_info(opts),
+        Command::Codecs(opts) => cmd_codecs(opts),
         Command::Verify(opts) => cmd_verify(opts),
         Command::Repair(opts) => cmd_repair(opts),
         Command::Sfx(opts) => cmd_sfx(opts),
@@ -1722,17 +2417,24 @@ mod tests {
         cmd_list(ListOpts {
             input: vol1.clone(),
             password: None,
+            json: false,
         })
         .unwrap();
         cmd_verify(VerifyOpts {
             input: vol1.clone(),
             password: None,
+            json: false,
         })
         .unwrap();
         cmd_extract(ExtractOpts {
             input: vol1,
             dest: extract_dir.clone(),
             password: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            overwrite: OverwritePolicy::Overwrite,
+            max_entries: None,
+            max_total_bytes: None,
         })
         .unwrap();
 

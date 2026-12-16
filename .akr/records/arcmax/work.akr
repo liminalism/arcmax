@@ -1,0 +1,42 @@
+akr 0.1
+project arcmax
+
+record arcmax.work.release-readiness/1 : work {
+    title "Release readiness, streaming, parallelism, usability, and benchmarks"
+    state completed
+    intent """
+        Resolve all crates.io publish blockers (GUI workspace separation, Cargo include allowlist,
+        block-size validation, redacted password Debug, compression-level propagation/validation,
+        stronger default KDF with legacy compatibility, ArcMax format encryption, feature docs,
+        MSRV 1.89, CI) and implement single-pass walk, streaming/bounded-memory creation,
+        parallel block compression, compressibility-aware auto-selection, high-level API/CLI
+        usability improvements, and a reproducible benchmark suite.
+        """
+    trace [
+        "Separated liminalkit GUI stub into unpublished crates/arcmax-sfx-gui and added explicit Cargo include allowlist + MSRV 1.89 so cargo publish --dry-run packages 179 files cleanly.",
+        "Fixed --block 0 div-by-zero, redacted password Debug impls, enforced --level across codecs, upgraded default KDF to Argon2id/210k PBKDF2 with legacy compat, and wired ArcMax encryption.",
+        "Implemented single-pass CLI walk, streaming/bounded-memory writers, parallel ordered blocks, compressibility auto-selection, ArchiveBuilder/Preset/ExtractionLimits, CLI usability, benchmarks, and fixed O(N*block) clone in ArchiveReader::decompress_block."
+    ]
+    acceptance {
+        check minimal {
+            statement """
+                """
+            method command
+            passed_at git:ef48d2276a8f9d9be520d61eb772fcb5c9d88230
+        }
+        check package {
+            statement """
+                """
+            method command
+            passed_at git:ef48d2276a8f9d9be520d61eb772fcb5c9d88230
+        }
+        check tests {
+            statement """
+                """
+            method command
+            passed_at git:ef48d2276a8f9d9be520d61eb772fcb5c9d88230
+        }
+    }
+    supported_by [ @arcmax.observation.registry-packaging/1 ]
+    author "dk"
+}

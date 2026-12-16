@@ -130,13 +130,44 @@ pub struct EncryptionOptions {
     pub fixed_hex: bool,
 }
 
-impl Default for EncryptionOptions {
-    fn default() -> Self {
+/// Default Argon2id time cost (passes) with 64 MiB memory cost for new ArcMax encryption.
+pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
+
+/// Default PBKDF2-HMAC-SHA512 iteration count when Argon2id is unavailable or PBKDF2 is chosen
+/// for new ArcMax encryption (aligned with OWASP guidance).
+pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 210_000;
+
+/// Legacy FreeArc 0.67 PBKDF2-HMAC-SHA512 iteration count preserved for backwards compatibility.
+pub const LEGACY_FREEARC_PBKDF2_ITERATIONS: u32 = 1000;
+
+impl EncryptionOptions {
+    /// Legacy FreeArc-compatible defaults (`PBKDF2-HMAC-SHA512`, 1000 iterations).
+    pub fn legacy_freearc() -> Self {
         Self {
             cipher: CipherAlgorithm::Aes256,
             mode: CipherMode::Ctr,
             kdf: KdfAlgorithm::Pbkdf2,
-            iterations: 1000,
+            iterations: LEGACY_FREEARC_PBKDF2_ITERATIONS,
+            rounds: 0,
+            salt: Vec::new(),
+            iv: Vec::new(),
+            verification_code: Vec::new(),
+            fixed_hex: false,
+        }
+    }
+}
+
+impl Default for EncryptionOptions {
+    fn default() -> Self {
+        #[cfg(feature = "argon2")]
+        let (kdf, iterations) = (KdfAlgorithm::Argon2id, DEFAULT_ARGON2_ITERATIONS);
+        #[cfg(not(feature = "argon2"))]
+        let (kdf, iterations) = (KdfAlgorithm::Pbkdf2, DEFAULT_PBKDF2_ITERATIONS);
+        Self {
+            cipher: CipherAlgorithm::Aes256,
+            mode: CipherMode::Ctr,
+            kdf,
+            iterations,
             rounds: 0,
             salt: Vec::new(),
             iv: Vec::new(),

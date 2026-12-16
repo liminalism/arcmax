@@ -649,6 +649,7 @@ mod tests {
         let enc_opts = EncryptionOptions {
             cipher: CipherAlgorithm::Twofish256,
             mode: CipherMode::Ctr,
+            kdf: crate::crypto::KdfAlgorithm::Pbkdf2,
             iterations: 10,
             salt: vec![0x11; 32],
             iv: vec![0x22; 16],

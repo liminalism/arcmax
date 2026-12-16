@@ -221,5 +221,187 @@ pub fn fast_candidates() -> Vec<(String, Method)> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Fast compressibility estimation & smart block-level selection
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Result of a fast sample-based compressibility check.
+#[derive(Debug, Clone, Copy)]
+pub struct CompressibilityEstimate {
+    /// Shannon byte entropy in bits per byte (`0.0..=8.0`).
+    pub entropy_bits_per_byte: f64,
+    /// Estimated compressed/raw ratio from a fast probe (`<= 1.0` means compressible).
+    pub probe_ratio: f64,
+    /// `true` when the sample looks random or already compressed (storing is preferred).
+    pub likely_incompressible: bool,
+}
+
+/// Compute exact order-0 Shannon entropy in bits per byte (`0.0..=8.0`).
+pub fn estimate_shannon_entropy(sample: &[u8]) -> f64 {
+    if sample.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in sample {
+        counts[b as usize] += 1;
+    }
+    let len = sample.len() as f64;
+    let mut entropy = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Quickly estimate whether `data` is compressible using a bounded head/mid/tail sample.
+///
+/// Runs in microseconds (sampling at most 64 KiB) so archive writers can skip
+/// heavy compression on already-compressed media, ciphertext, or random data.
+pub fn estimate_compressibility(data: &[u8]) -> CompressibilityEstimate {
+    if data.len() < 4096 {
+        let entropy = estimate_shannon_entropy(data);
+        return CompressibilityEstimate {
+            entropy_bits_per_byte: entropy,
+            probe_ratio: (entropy / 8.0).clamp(0.0, 1.0),
+            likely_incompressible: false,
+        };
+    }
+
+    let sample = build_sample(data, 64 * 1024);
+    let entropy = estimate_shannon_entropy(&sample);
+
+    #[cfg(feature = "lz4")]
+    let probe_ratio = {
+        let compressed = lz4_flex::compress(&sample);
+        compressed.len() as f64 / sample.len().max(1) as f64
+    };
+    #[cfg(not(feature = "lz4"))]
+    let probe_ratio = (entropy / 8.0).clamp(0.0, 1.0);
+
+    let likely_incompressible = entropy >= 7.85 && probe_ratio >= 0.985;
+    CompressibilityEstimate {
+        entropy_bits_per_byte: entropy,
+        probe_ratio,
+        likely_incompressible,
+    }
+}
+
+/// Select an effective pipeline for a block, combining file-type routing,
+/// sample-based compressibility bypass, and early rejection of ineffective filters.
+pub fn select_for_block(
+    first_path: &str,
+    data: &[u8],
+    cfg: &crate::filetype::SuggestionConfig,
+) -> Method {
+    use crate::filetype::{detect, suggest_pipeline, FileTypeHint};
+
+    let header = &data[..data.len().min(64)];
+    let hint = detect(first_path, header);
+    let suggested = suggest_pipeline(hint, cfg);
+
+    if matches!(suggested, Method::Store) {
+        return Method::Store;
+    }
+
+    // Specialized structural filters (GLB, AMXF tensors/GPU, RAW Bayer, TTA audio,
+    // executables) can expose strong structure inside high-entropy floats or machine
+    // code, so only short-circuit on incompressible data for generic/unstructured hints.
+    let allow_incompressible_bypass = matches!(
+        hint,
+        FileTypeHint::Unknown
+            | FileTypeHint::CompressedImage
+            | FileTypeHint::CompressedMedia
+            | FileTypeHint::Archive
+            | FileTypeHint::ArcmaxArchive
+    );
+
+    if allow_incompressible_bypass && data.len() >= 16 * 1024 {
+        let est = estimate_compressibility(data);
+        if est.likely_incompressible {
+            return Method::Store;
+        }
+    }
+
+    // Early rejection of ineffective prefilters on generic multi-stage pipelines:
+    // test a 64 KiB sample through the filter; if the filtered output has higher
+    // probe size than raw data, drop the ineffective leading filter stage.
+    if data.len() >= 128 * 1024 {
+        if let Method::Pipeline(ref stages) = suggested {
+            if stages.len() == 2 && is_lightweight_prefilter(&stages[0]) {
+                let sample = build_sample(data, 64 * 1024);
+                let mut planned = crate::method::planner::plan(&stages[0]);
+                if planned.len() == 1 {
+                    if let Ok(filtered) = planned[0].compress(&sample) {
+                        let raw_est = estimate_compressibility(&sample);
+                        let flt_est = estimate_compressibility(&filtered);
+                        if flt_est.probe_ratio > raw_est.probe_ratio + 0.03
+                            && filtered.len() >= sample.len()
+                        {
+                            return stages[1].clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suggested
+}
+
+fn is_lightweight_prefilter(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Delta(_)
+            | Method::BcjX86(_)
+            | Method::BcjArm64(_)
+            | Method::FloatXor(_)
+            | Method::RowFilter(_)
+    )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressibility_distinguishes_text_from_pseudorandom() {
+        let repetitive = b"The quick brown fox jumps over the lazy dog.\n".repeat(1000);
+        let est_text = estimate_compressibility(&repetitive);
+        assert!(!est_text.likely_incompressible);
+        assert!(est_text.entropy_bits_per_byte < 5.5);
+
+        // Deterministic xorshift64 pseudo-random buffer (incompressible)
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut random_bytes = vec![0u8; 64 * 1024];
+        for b in &mut random_bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 56) as u8;
+        }
+        let est_rand = estimate_compressibility(&random_bytes);
+        assert!(est_rand.entropy_bits_per_byte > 7.9);
+        assert!(est_rand.likely_incompressible);
+    }
+
+    #[test]
+    fn select_for_block_stores_incompressible_unknown_data() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut random_bytes = vec![0u8; 64 * 1024];
+        for b in &mut random_bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 56) as u8;
+        }
+        let cfg = crate::filetype::SuggestionConfig::default();
+        let method = select_for_block("blob.bin", &random_bytes, &cfg);
+        assert_eq!(method, Method::Store);
+    }
+}

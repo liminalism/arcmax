@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test default features (all targets)
+        run: cargo test --all-targets
+
+      - name: Test minimal build (--no-default-features)
+        run: cargo test --lib --no-default-features
+
+      - name: Check decode-only SFX stub
+        run: cargo check --no-default-features --features sfx-stub --bin arcmax-sfx
+
+      - name: Check rustdoc build
+        run: cargo doc --no-deps
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check default features on MSRV 1.89.0
+        run: cargo check --all-targets
+
+      - name: Check minimal features on MSRV 1.89.0
+        run: cargo check --lib --no-default-features
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Audit cargo package file list
+        run: |
+          cargo package --list > pkg_list.txt
+          cat pkg_list.txt
+          if grep -E '(\.zip$|\.bailiwick/|\.akr/|docs/generated/|^crates/)' pkg_list.txt; then
+            echo "Unexpected files found in cargo package list!"
+            exit 1
+          fi
+
+      - name: Verify crates.io dry-run package
+        run: cargo publish --dry-run

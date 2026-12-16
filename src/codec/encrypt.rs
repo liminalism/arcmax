@@ -7,6 +7,7 @@
 //! random values and stores them in `self.options` so the caller can retrieve
 //! them afterwards to embed in the archive header.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 use aes::{Aes128, Aes192, Aes256};
@@ -32,6 +33,15 @@ const STREAM_BUF_SIZE: usize = 64 * 1024;
 pub struct EncryptionCodec {
     options: EncryptionOptions,
     password: Vec<u8>,
+}
+
+impl fmt::Debug for EncryptionCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptionCodec")
+            .field("options", &self.options)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl EncryptionCodec {
@@ -510,6 +520,7 @@ mod tests {
                 let opts = EncryptionOptions {
                     cipher,
                     mode,
+                    kdf: crate::crypto::KdfAlgorithm::Pbkdf2,
                     iterations: 10, // fast for unit tests
                     ..EncryptionOptions::default()
                 };

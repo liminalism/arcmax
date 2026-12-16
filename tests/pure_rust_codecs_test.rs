@@ -307,7 +307,7 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
                 cipher,
                 mode,
                 iterations: 10,
-                ..EncryptionOptions::default()
+                ..EncryptionOptions::legacy_freearc()
             };
             let mut enc = EncryptionCodec::new(opts, b"pw-direct".to_vec());
             let mut ct = Vec::new();
@@ -334,7 +334,7 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
             cipher,
             mode,
             iterations: 10,
-            ..EncryptionOptions::default()
+            ..EncryptionOptions::legacy_freearc()
         };
         let frame = compress_with(
             &payload,
@@ -380,7 +380,7 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
         cipher: CipherAlgorithm::Serpent256,
         mode: CipherMode::Cfb,
         iterations: 10,
-        ..EncryptionOptions::default()
+        ..EncryptionOptions::legacy_freearc()
     };
     let blocked_enc = Method::Blocked(BlockedOptions {
         inner: Box::new(Method::Encryption(enc_opts.clone())),

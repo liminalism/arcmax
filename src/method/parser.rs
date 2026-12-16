@@ -343,6 +343,7 @@ fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
         mode,
         ..EncryptionOptions::default()
     };
+    let mut saw_kdf = false;
     let mut saw_iterations = false;
 
     for param in params {
@@ -357,10 +358,13 @@ fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
                     )))
                 }
             };
+            saw_kdf = true;
         } else if lower == "pbkdf2" {
             options.kdf = KdfAlgorithm::Pbkdf2;
+            saw_kdf = true;
         } else if lower == "argon2id" || lower == "argon2" {
             options.kdf = KdfAlgorithm::Argon2id;
+            saw_kdf = true;
         } else if let Some(v) = lower.strip_prefix('n') {
             options.iterations = v.parse::<u32>().map_err(|_| {
                 ArcError::InvalidMethod(format!("invalid encryption iterations: {param}"))
@@ -397,8 +401,23 @@ fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
         }
     }
 
-    if options.kdf == KdfAlgorithm::Argon2id && !saw_iterations {
-        options.iterations = 3;
+    let has_legacy_wire_params = !options.salt.is_empty()
+        || !options.iv.is_empty()
+        || !options.verification_code.is_empty()
+        || options.fixed_hex;
+
+    if !saw_kdf && has_legacy_wire_params {
+        options.kdf = KdfAlgorithm::Pbkdf2;
+    }
+
+    if !saw_iterations {
+        options.iterations = match options.kdf {
+            KdfAlgorithm::Argon2id => crate::crypto::DEFAULT_ARGON2_ITERATIONS,
+            KdfAlgorithm::Pbkdf2 if has_legacy_wire_params => {
+                crate::crypto::LEGACY_FREEARC_PBKDF2_ITERATIONS
+            }
+            KdfAlgorithm::Pbkdf2 => crate::crypto::DEFAULT_PBKDF2_ITERATIONS,
+        };
     }
 
     Ok(Method::Encryption(options))
@@ -682,6 +701,11 @@ fn parse_blocked(params: &[&str]) -> Result<Method, ArcError> {
         let lower = param.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix('b') {
             if let Ok(sz) = parse_size(value) {
+                if sz == 0 {
+                    return Err(ArcError::InvalidMethod(
+                        "4x4 block size must be greater than zero".to_string(),
+                    ));
+                }
                 block_size = sz;
                 continue;
             }
@@ -943,10 +967,39 @@ mod tests {
             other => panic!("expected encryption method, got {other:?}"),
         }
 
-        match Method::from_str("aes-256/ctr").expect("parse pbkdf2 default") {
+        match Method::from_str("aes-256/ctr").expect("parse strong default") {
+            Method::Encryption(opts) => {
+                #[cfg(feature = "argon2")]
+                {
+                    assert_eq!(opts.kdf, KdfAlgorithm::Argon2id);
+                    assert_eq!(opts.iterations, crate::crypto::DEFAULT_ARGON2_ITERATIONS);
+                }
+                #[cfg(not(feature = "argon2"))]
+                {
+                    assert_eq!(opts.kdf, KdfAlgorithm::Pbkdf2);
+                    assert_eq!(opts.iterations, crate::crypto::DEFAULT_PBKDF2_ITERATIONS);
+                }
+            }
+            other => panic!("expected encryption method, got {other:?}"),
+        }
+
+        match Method::from_str("aes-256/ctr:kdf=pbkdf2").expect("parse pbkdf2 strong default") {
             Method::Encryption(opts) => {
                 assert_eq!(opts.kdf, KdfAlgorithm::Pbkdf2);
-                assert_eq!(opts.iterations, 1000);
+                assert_eq!(opts.iterations, crate::crypto::DEFAULT_PBKDF2_ITERATIONS);
+            }
+            other => panic!("expected encryption method, got {other:?}"),
+        }
+
+        match Method::from_str("aes-256/ctr:s01020304:i05060708")
+            .expect("parse legacy serialized method")
+        {
+            Method::Encryption(opts) => {
+                assert_eq!(opts.kdf, KdfAlgorithm::Pbkdf2);
+                assert_eq!(
+                    opts.iterations,
+                    crate::crypto::LEGACY_FREEARC_PBKDF2_ITERATIONS
+                );
             }
             other => panic!("expected encryption method, got {other:?}"),
         }
