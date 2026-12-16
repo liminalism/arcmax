@@ -1,8 +1,8 @@
 use std::io::Cursor;
 
 use crate::codec::filters::{
-    BcjX86Filter, BcjX86Options, DeltaFilter, DispackFilter, Filter, FloatXorFilter, LpcFilter,
-    RawBayerFilter, RowFilter,
+    AmxfCodec, BcjArm64Filter, BcjX86Filter, BcjX86Options, DeltaFilter, DispackFilter, Filter,
+    FloatXorFilter, LpcFilter, RawBayerFilter, RowFilter,
 };
 use crate::codec::{
     BlockedCodec, BrotliCodec, Codec, DictCodec, EncryptionCodec, GrzipCodec, Lz4Codec, LzmaCodec,
@@ -112,6 +112,10 @@ pub fn plan_with_context(method: &Method, ctx: &PipelineContext) -> Vec<Stage> {
         },
 
         Method::BcjX86(_) => vec![Stage::Filter(Box::new(BcjX86Filter::new(BcjX86Options)))],
+
+        Method::BcjArm64(opts) => vec![Stage::Filter(Box::new(BcjArm64Filter::new(*opts)))],
+
+        Method::Amxf(opts) => vec![Stage::Codec(Box::new(AmxfCodec::new(*opts)))],
 
         Method::Dispack(opts) => vec![Stage::Filter(Box::new(DispackFilter::new(opts.clone())))],
 

@@ -38,7 +38,8 @@ pub use dict::DictCodec;
 pub use dict::DictOptions;
 pub use encrypt::EncryptionCodec;
 pub use filters::{
-    BcjX86Filter, BcjX86Options, DeltaFilter, DeltaOptions, DispackFilter, DispackOptions, Filter,
+    AmxfCodec, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter, BcjArm64Options, BcjX86Filter,
+    BcjX86Options, DeltaFilter, DeltaOptions, DispackFilter, DispackOptions, Filter,
     FloatPrecision, FloatXorFilter, FloatXorOptions, LpcFilter, LpcOptions, RawBayerFilter,
     RawBayerOptions, RowFilter, RowFilterOptions,
 };

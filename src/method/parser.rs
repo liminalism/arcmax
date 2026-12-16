@@ -3,8 +3,8 @@ use std::str::FromStr;
 use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
-    BcjX86Options, DeltaOptions, DispackOptions, FloatPrecision, FloatXorOptions, LpcOptions,
-    RowFilterOptions,
+    AmxfMode, AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions,
+    FloatPrecision, FloatXorOptions, LpcOptions, RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -95,6 +95,24 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "tta" => parse_tta(&params),
         "delta" => parse_delta(&params),
         "exe" | "bcj" | "bcj_x86" | "bcj-x86" | "x86" => Ok(Method::BcjX86(BcjX86Options)),
+        "arm64" | "aarch64" | "bcj_arm64" | "bcj-arm64" => parse_bcj_arm64(&params),
+        "amxf" => parse_amxf(AmxfMode::Auto, &params),
+        "safetensors" | "st" => parse_amxf(AmxfMode::Safetensors, &params),
+        "gguf" => parse_amxf(AmxfMode::Gguf, &params),
+        "tensor" | "bf16" => parse_amxf(AmxfMode::TensorBf16, &params),
+        "fp16" | "f16" => parse_amxf(AmxfMode::TensorFp16, &params),
+        "fp32" | "f32" => parse_amxf(AmxfMode::TensorFp32, &params),
+        "coff" | "ar" | "rlib" => parse_amxf(AmxfMode::Coff, &params),
+        "pdb" | "msf" => parse_amxf(AmxfMode::Pdb, &params),
+        "pagededup" | "pages" => parse_amxf(AmxfMode::PageDedup, &params),
+        "gpu" | "bcn" | "dds" | "ress" => parse_amxf(AmxfMode::Gpu, &params),
+        "bc1" | "dxt1" => parse_amxf(AmxfMode::Bc1, &params),
+        "bc3" | "dxt5" => parse_amxf(AmxfMode::Bc3, &params),
+        "bc5" | "ati2" => parse_amxf(AmxfMode::Bc5, &params),
+        "bc7" => parse_amxf(AmxfMode::Bc7, &params),
+        "sqlite" => parse_amxf(AmxfMode::Sqlite, &params),
+        "records" | "columnar" | "ofb" => parse_amxf(AmxfMode::Records, &params),
+        "container" | "wad" | "ucas" | "pak" => parse_amxf(AmxfMode::Container, &params),
         "dispack" => Ok(Method::Dispack(DispackOptions::default())),
         "rawbayer" | "raw-bayer" | "raw_bayer" => {
             Ok(Method::RawBayer(crate::codec::filters::RawBayerOptions))
@@ -585,6 +603,52 @@ fn parse_delta(params: &[&str]) -> Result<Method, ArcError> {
         ));
     }
     Ok(Method::Delta(DeltaOptions { stride }))
+}
+
+fn parse_bcj_arm64(params: &[&str]) -> Result<Method, ArcError> {
+    let mut opts = BcjArm64Options::default();
+    for param in params {
+        let lower = param.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix('o') {
+            opts.start_offset = parse_size_u32(v)?;
+        } else {
+            return Err(ArcError::InvalidMethod(format!(
+                "unknown arm64 parameter: {param}"
+            )));
+        }
+    }
+    Ok(Method::BcjArm64(opts))
+}
+
+fn parse_amxf(default_mode: AmxfMode, params: &[&str]) -> Result<Method, ArcError> {
+    let mut opts = AmxfOptions::with_mode(default_mode);
+    for param in params {
+        let lower = param.to_ascii_lowercase();
+        if lower == "canonical" || lower == "canon" || lower == "reorder" || lower == "vacuum" {
+            opts.canonical = true;
+        } else if let Some(mode) = AmxfMode::parse(&lower) {
+            opts.mode = mode;
+        } else if let Some(v) = lower.strip_prefix("mem") {
+            opts.max_mem_bytes = parse_size(v)?;
+        } else if let Some(v) = lower.strip_prefix('c').filter(|v| v.starts_with(|c: char| c.is_ascii_digit())) {
+            opts.chunk_bytes = parse_size(v)?;
+        } else if let Some(v) = lower.strip_prefix('p').filter(|v| v.starts_with(|c: char| c.is_ascii_digit())) {
+            opts.page_size = parse_size_u32(v)?;
+        } else if let Some(v) = lower.strip_prefix('s').filter(|v| v.starts_with(|c: char| c.is_ascii_digit())) {
+            let st = parse_usize(v, param)?;
+            if st == 0 || st > u16::MAX as usize {
+                return Err(ArcError::InvalidMethod(format!(
+                    "AMXF record stride out of range: {param}"
+                )));
+            }
+            opts.record_stride = Some(st as u16);
+        } else {
+            return Err(ArcError::InvalidMethod(format!(
+                "unknown AMXF parameter: {param}"
+            )));
+        }
+    }
+    Ok(Method::Amxf(opts))
 }
 
 fn parse_blocked(params: &[&str]) -> Result<Method, ArcError> {

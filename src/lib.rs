@@ -23,8 +23,9 @@ pub use api::{
     CompressionOptions, DecompressionOptions,
 };
 pub use archive::{
-    repair_archive, AnyArchiveReader, ArcMaxReader, ArcMaxWriter, ArchiveFormat, FreeArcOptions,
-    FreeArcReader, FreeArcWriter, RecoveryReport, UnifiedEntry,
+    build_sfx, read_sfx_config_file, repair_archive, AnyArchiveReader, ArcMaxReader, ArcMaxWriter,
+    ArchiveFormat, FreeArcOptions, FreeArcReader, FreeArcWriter, RecoveryReport, SfxConfig,
+    SfxOverwriteMode, SfxReport, UnifiedEntry,
 };
 pub use error::{ArcError, Result};
 pub use method::{CodecPipeline, Method};

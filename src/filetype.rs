@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use crate::codec::filters::{DeltaOptions, DispackOptions, RawBayerOptions};
+use crate::codec::filters::{AmxfMode, AmxfOptions, DeltaOptions, DispackOptions, RawBayerOptions};
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
 use crate::codec::ppmd::PpmdOptions;
@@ -102,6 +102,24 @@ pub enum FileTypeHint {
     /// repetition (identical embedded files, repeated headers, license blobs).
     /// SREP + LZMA at GB scale.
     TarBundle,
+
+    /// Machine-learning model weights (`.safetensors`, `.gguf`).
+    MlWeights,
+
+    /// Static libraries and object archives (`.lib`, `.rlib`, `.a`) containing COFF/ELF code sections.
+    CodeArchive,
+
+    /// Debug symbol databases (`.pdb` / Microsoft MSF 7.00).
+    DebugSymbols,
+
+    /// Uncompressed GPU textures and streaming game asset blobs (`.dds`, `.ktx`, `.ktx2`, `.resS`, `.assets`).
+    GpuAsset,
+
+    /// Structured binary event/telemetry logs (`.ofb` / `OFL2`, `.bdb`, `.dmp`).
+    BinaryLog,
+
+    /// Mixed game/distribution containers with selectively compressed entries (`.wad`, `.client`, `.ucas`, `.pak`, `.whl`).
+    MixedContainer,
 
     /// General binary without a known beneficial filter
     Binary,
@@ -217,6 +235,22 @@ pub fn detect_by_extension(filename: &str) -> FileTypeHint {
         // ── Columnar / analytical data ────────────────────────────────────────
         "parquet" | "arrow" | "feather" | "orc" | "avro" => FileTypeHint::ColumnarData,
 
+        // ── Machine-learning model weights ────────────────────────────────────
+        "safetensors" | "gguf" => FileTypeHint::MlWeights,
+
+        // ── Static libraries & debug databases ────────────────────────────────
+        "lib" | "rlib" | "a" => FileTypeHint::CodeArchive,
+        "pdb" => FileTypeHint::DebugSymbols,
+
+        // ── GPU textures & Unity asset blobs ──────────────────────────────────
+        "dds" | "ktx" | "ktx2" | "ress" | "assets" => FileTypeHint::GpuAsset,
+
+        // ── Structured binary event logs / crash dumps ────────────────────────
+        "ofb" | "bdb" | "dmp" => FileTypeHint::BinaryLog,
+
+        // ── Mixed containers (partially compressed game/wheel packages) ───────
+        "wad" | "client" | "ucas" | "pak" | "whl" => FileTypeHint::MixedContainer,
+
         // ── Uncompressed bundle archives ──────────────────────────────────────
         // .deb and .rpm are technically ar/cpio containers with possibly-compressed
         // payloads, but the outer container is uncompressed — SREP can still find
@@ -266,6 +300,25 @@ pub fn detect_by_magic(header: &[u8]) -> FileTypeHint {
         if &header[..8] == b"vhdxfile" {
             return FileTypeHint::VmImage;
         }
+        // ar static archive — "!<arch>\n"
+        if &header[..8] == b"!<arch>\n" {
+            return FileTypeHint::CodeArchive;
+        }
+        // Windows kernel crash dump
+        if &header[..8] == b"PAGEDUMP" || &header[..8] == b"PAGEDU64" {
+            return FileTypeHint::BinaryLog;
+        }
+        // Microsoft MSF 7.00 PDB
+        if header.len() >= 32 && &header[..32] == b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0" {
+            return FileTypeHint::DebugSymbols;
+        }
+        // Safetensors: [u64 LE header_len in 2..64MiB] followed by '{'
+        if header.len() >= 9 {
+            let hlen = u64::from_le_bytes(header[..8].try_into().unwrap());
+            if (2..=64 * 1024 * 1024).contains(&hlen) && header[8] == b'{' {
+                return FileTypeHint::MlWeights;
+            }
+        }
         // Apache Arrow IPC / Feather v2 — "ARROW1" + 2 NUL bytes
         if &header[..6] == b"ARROW1" {
             return FileTypeHint::ColumnarData;
@@ -291,6 +344,22 @@ pub fn detect_by_magic(header: &[u8]) -> FileTypeHint {
         // Parquet — "PAR1" magic at start (and end) of file
         if &header[..4] == b"PAR1" {
             return FileTypeHint::ColumnarData;
+        }
+        // GGUF ML weights
+        if &header[..4] == b"GGUF" {
+            return FileTypeHint::MlWeights;
+        }
+        // DDS GPU texture
+        if &header[..4] == b"DDS " {
+            return FileTypeHint::GpuAsset;
+        }
+        // OrderFlower OFL2 binary event log or Windows minidump
+        if &header[..4] == b"OFL2" || &header[..4] == b"MDMP" {
+            return FileTypeHint::BinaryLog;
+        }
+        // Riot WAD v3 container
+        if &header[..2] == b"RW" && header[2] == 3 {
+            return FileTypeHint::MixedContainer;
         }
     }
 
@@ -657,6 +726,42 @@ pub fn suggest_pipeline(hint: FileTypeHint, cfg: &SuggestionConfig) -> Method {
                 with_srep(vec![cfg.default_codec.clone()])
             }
         }
+
+        // ML model weights (.safetensors, .gguf) -> AMXF tensor bit-plane / K-quant splitter
+        FileTypeHint::MlWeights => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Auto)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // Static libraries & object archives (.lib, .rlib, .a) -> AMXF section-aware COFF/ar x86+ARM64 BCJ
+        FileTypeHint::CodeArchive => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Coff)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // MSF/PDB debug databases -> AMXF stream linearizer + zero-page dedup
+        FileTypeHint::DebugSymbols => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Pdb)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // GPU textures & Unity .resS/.assets -> AMXF BC1-BC7 block splitter + zero-page dedup
+        FileTypeHint::GpuAsset => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Gpu)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // Structured binary event logs (.ofb) & dumps (.dmp) -> AMXF auto (PageMap / ColumnarDelta)
+        FileTypeHint::BinaryLog => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Auto)),
+            cfg.default_codec.clone(),
+        ]),
+
+        // Mixed containers (.wad, .ucas, .pak, .whl) -> AMXF pass-through container framer
+        FileTypeHint::MixedContainer => Method::Pipeline(vec![
+            Method::Amxf(AmxfOptions::with_mode(AmxfMode::Container)),
+            cfg.default_codec.clone(),
+        ]),
 
         // Unknown binary at large scale — SREP is a safe bet (can't hurt much,
         // can help a lot).  Below threshold it adds nothing and is skipped.

@@ -60,9 +60,19 @@ arcmax list archive.arc
 # Verify integrity without writing files to disk
 arcmax verify archive.arc
 
-# Create an ArcMax archive (optional multi-volume split + Reed-Solomon recovery)
+# Create an ArcMax archive (optional multi-volume split, AMXF filters, or Reed-Solomon recovery)
 arcmax create out.arc ./folder --method zstd --level 22
+arcmax create weights.arc ./model.safetensors --method safetensors+zstd:3
+arcmax create bundle.arc ./mixed_dir --method auto
 arcmax create out.arc ./folder --volume 10M --recovery 10
+
+# Create a standalone Self-Extracting Archive (CLI or WinZip-style liminalkit GUI stub)
+arcmax sfx out.arc installer.exe --sfx-ui gui --sfx-title "MyApp Setup" --sfx-banner "Extract MyApp files" --sfx-dir "{cwd}/MyApp" --sfx-overwrite always
+arcmax create installer.exe ./folder --method amxf+zstd:3 --sfx --sfx-ui cli --sfx-run setup.bat --sfx-run-wait
+
+# Build the SFX stubs (GUI feature is off by default)
+cargo build --profile sfx --no-default-features --features sfx-stub --bin arcmax-sfx
+cargo build --profile sfx --no-default-features --features sfx-gui  --bin arcmax-sfx-gui
 
 # Create an official FreeArc 0.67-compatible archive (with optional encryption & recovery)
 arcmax create out.arc ./folder --format freearc --method rep:16m+exe+delta+lzma:16m
@@ -77,10 +87,11 @@ arcmax
 
 | Command | Aliases | Description |
 |---|---|---|
-| `extract <input.arc> [dest] [-o dir] [-p pass]` | `x`, `e` | Extract archive contents |
+| `extract <input.arc> [dest] [-o dir] [-p pass]` | `x`, `e` | Extract archive contents (also supports SFX `.exe`) |
 | `list <input.arc> [-p pass]` | `l`, `t` | List archive entries and format |
 | `verify <input.arc> [-p pass]` | `v` | Verify checksums without extracting |
-| `create <out.arc> <paths...> [opts]` | `c` | Create an ArcMax or FreeArc (`--format freearc`) archive |
+| `create <out.arc> <paths...> [opts]` | `c` | Create an ArcMax, FreeArc (`--format freearc`), or SFX (`--sfx`) archive |
+| `sfx <in.arc> [out.exe] [sfx-opts]` | — | Wrap an ArcMax/FreeArc archive into a configurable self-extractor |
 | `repair <input.arc>` | `r` | Repair a damaged archive via Reed-Solomon recovery |
 
 ---

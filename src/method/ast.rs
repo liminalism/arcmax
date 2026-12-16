@@ -3,8 +3,8 @@ use std::fmt;
 use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
-    BcjX86Options, DeltaOptions, DispackOptions, FloatXorOptions, LpcOptions, RawBayerOptions,
-    RowFilterOptions,
+    AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions, FloatXorOptions,
+    LpcOptions, RawBayerOptions, RowFilterOptions,
 };
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
@@ -41,6 +41,8 @@ pub enum Method {
     Tta(TtaOptions),
     Delta(DeltaOptions),
     BcjX86(BcjX86Options),
+    BcjArm64(BcjArm64Options),
+    Amxf(AmxfOptions),
     Dispack(DispackOptions),
     RawBayer(RawBayerOptions),
     RowFilter(RowFilterOptions),
@@ -194,6 +196,26 @@ impl fmt::Display for Method {
             }
             Method::Delta(options) => write!(f, "delta:{}", options.stride),
             Method::BcjX86(_) => f.write_str("exe"),
+            Method::BcjArm64(opts) => {
+                if opts.start_offset == 0 {
+                    f.write_str("arm64")
+                } else {
+                    write!(f, "arm64:o{}", opts.start_offset)
+                }
+            }
+            Method::Amxf(opts) => {
+                write!(f, "amxf:{}", opts.mode)?;
+                if opts.canonical {
+                    f.write_str(":canonical")?;
+                }
+                if opts.page_size != 4096 {
+                    write!(f, ":p{}", opts.page_size)?;
+                }
+                if let Some(stride) = opts.record_stride {
+                    write!(f, ":s{stride}")?;
+                }
+                Ok(())
+            }
             Method::Dispack(_) => f.write_str("dispack"),
             Method::RawBayer(_) => f.write_str("rawbayer"),
             Method::RowFilter(options) => {
@@ -416,7 +438,7 @@ impl Method {
                 ratio = 18,
                 min = 4096,
                 mem = 64,
-                par = false
+                par = true
             ),
             Method::Tornado(_) => cap!(
                 comp = 150,
@@ -576,7 +598,23 @@ impl Method {
                 })
                 .unwrap_or_default(),
 
-            // ── Blocked / Auto ───────────────────────────────────────────────
+            // ── Blocked / Auto / AMXF / ARM64 ────────────────────────────────
+            Method::BcjArm64(_) => cap!(
+                comp = 1_200,
+                decomp = 1_200,
+                ratio = 95,
+                min = 256,
+                mem = 1,
+                par = false
+            ),
+            Method::Amxf(opts) => CodecCapabilities {
+                compress_speed_mb_per_sec: 250,
+                decompress_speed_mb_per_sec: 500,
+                typical_ratio_pct: 75,
+                min_useful_bytes: 512,
+                peak_memory_mib: (opts.chunk_bytes / (1024 * 1024)).max(1) as u32,
+                parallelizable: false,
+            },
             Method::Blocked(opts) => opts.inner.capabilities(),
             Method::Auto => CodecCapabilities::default(),
         }

@@ -2,8 +2,8 @@
 
 use anyhow::{bail, Context, Result};
 use arcmax::archive::{
-    repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, FreeArcOptions,
-    FreeArcWriter, VolumeWriter, WriteProgress,
+    build_sfx, repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, FreeArcOptions,
+    FreeArcWriter, SfxConfig, SfxOverwriteMode, VolumeWriter, WriteProgress,
 };
 #[cfg(feature = "zstd")]
 use arcmax::codec::ZstdOptions;
@@ -253,6 +253,29 @@ enum CreateFormat {
     FreeArc,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SfxUiMode {
+    #[default]
+    Cli,
+    Gui,
+}
+
+struct SfxBuildOpts {
+    ui: SfxUiMode,
+    stub: Option<PathBuf>,
+    config: SfxConfig,
+}
+
+impl Default for SfxBuildOpts {
+    fn default() -> Self {
+        Self {
+            ui: SfxUiMode::Cli,
+            stub: None,
+            config: SfxConfig::default(),
+        }
+    }
+}
+
 struct CreateOpts {
     output: PathBuf,
     inputs: Vec<PathBuf>,
@@ -265,6 +288,14 @@ struct CreateOpts {
     block_threshold: usize,
     volume_size: Option<u64>,
     recovery_percent: u8,
+    sfx: bool,
+    sfx_opts: SfxBuildOpts,
+}
+
+struct SfxOpts {
+    input: PathBuf,
+    output: PathBuf,
+    sfx_opts: SfxBuildOpts,
 }
 
 struct ExtractOpts {
@@ -293,6 +324,7 @@ enum Command {
     List(ListOpts),
     Verify(VerifyOpts),
     Repair(RepairOpts),
+    Sfx(SfxOpts),
     Interactive,
     Help,
     Version,
@@ -318,8 +350,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "list" | "l" | "t" => parse_list(rest),
         "verify" | "v" => parse_verify(rest),
         "repair" | "r" => parse_repair(rest),
+        "sfx" => parse_sfx(rest),
         _ => bail!(
-            "Unknown subcommand '{}'. Use: create, extract, list, verify, repair, or run without args for interactive mode.",
+            "Unknown subcommand '{}'. Use: create, extract, list, verify, repair, sfx, or run without args for interactive mode.",
             sub
         ),
     }
@@ -340,6 +373,8 @@ fn parse_create(args: &[String]) -> Result<Command> {
     let mut block_threshold: usize = 256 * 1024 * 1024;
     let mut volume_size: Option<u64> = None;
     let mut recovery_percent: u8 = 0;
+    let mut sfx = false;
+    let mut sfx_opts = SfxBuildOpts::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -426,6 +461,13 @@ fn parse_create(args: &[String]) -> Result<Command> {
                 }
                 recovery_percent = pct;
             }
+            "--sfx" => {
+                sfx = true;
+            }
+            flag if flag.starts_with("--sfx-") || flag == "--stub" => {
+                sfx = true;
+                parse_sfx_flag(args, &mut i, &mut sfx_opts)?;
+            }
             arg if !arg.starts_with('-') => {
                 if output.is_none() {
                     output = Some(PathBuf::from(arg));
@@ -475,6 +517,10 @@ fn parse_create(args: &[String]) -> Result<Command> {
         encryption = Some("aes-256".to_string());
     }
 
+    if sfx && volume_size.is_some() {
+        bail!("--sfx cannot be combined with --volume multi-volume splits");
+    }
+
     let method = match format {
         CreateFormat::ArcMax => build_method(&method_str, level)?,
         CreateFormat::FreeArc => Method::Store,
@@ -491,6 +537,8 @@ fn parse_create(args: &[String]) -> Result<Command> {
         block_threshold,
         volume_size,
         recovery_percent,
+        sfx,
+        sfx_opts,
     }))
 }
 
@@ -616,6 +664,157 @@ fn parse_repair(args: &[String]) -> Result<Command> {
     }))
 }
 
+fn parse_sfx_flag(args: &[String], i: &mut usize, opts: &mut SfxBuildOpts) -> Result<()> {
+    let flag = args[*i].as_str();
+    match flag {
+        "--stub" | "-s" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing path after {flag}"))?;
+            opts.stub = Some(PathBuf::from(v));
+        }
+        "--sfx-ui" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing value after --sfx-ui"))?;
+            opts.ui = match v.trim().to_ascii_lowercase().as_str() {
+                "cli" | "console" => SfxUiMode::Cli,
+                "gui" | "winzip" | "liminalkit" => SfxUiMode::Gui,
+                other => bail!("Unknown --sfx-ui '{other}' (expected 'cli' or 'gui')"),
+            };
+        }
+        "--sfx-dir" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing path after --sfx-dir"))?;
+            opts.config.default_dir = Some(v.clone());
+        }
+        "--sfx-overwrite" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing mode after --sfx-overwrite"))?;
+            opts.config.overwrite =
+                SfxOverwriteMode::parse(v).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        "--sfx-silent" => {
+            opts.config.silent = true;
+        }
+        "--sfx-auto-close" => {
+            opts.config.auto_close = true;
+        }
+        "--sfx-title" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing value after --sfx-title"))?;
+            opts.config.title = Some(v.clone());
+        }
+        "--sfx-banner" | "--sfx-message" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing value after {flag}"))?;
+            opts.config.banner = Some(v.clone());
+        }
+        "--sfx-license" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing path after --sfx-license"))?;
+            let text = std::fs::read_to_string(v)
+                .with_context(|| format!("reading --sfx-license file '{v}'"))?;
+            opts.config.license = Some(text);
+        }
+        "--sfx-icon" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing path after --sfx-icon"))?;
+            let bytes = std::fs::read(v)
+                .with_context(|| format!("reading --sfx-icon file '{v}'"))?;
+            opts.config.icon_bytes = bytes;
+        }
+        "--sfx-run" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing command after --sfx-run"))?;
+            opts.config.run_cmd = Some(v.clone());
+        }
+        "--sfx-run-args" => {
+            *i += 1;
+            let v = args
+                .get(*i)
+                .ok_or_else(|| anyhow::anyhow!("Missing value after --sfx-run-args"))?;
+            opts.config
+                .run_args
+                .extend(v.split_whitespace().map(str::to_string));
+        }
+        "--sfx-run-wait" => {
+            opts.config.run_wait = true;
+        }
+        "--sfx-delete-temp" => {
+            opts.config.delete_temp = true;
+            opts.config.run_wait = true;
+        }
+        other => bail!("Unknown SFX flag '{other}'"),
+    }
+    Ok(())
+}
+
+fn parse_sfx(args: &[String]) -> Result<Command> {
+    if args.is_empty() {
+        bail!("sfx requires an input archive.\nUsage: arcmax sfx <input.arc> [output.exe] [--sfx-ui cli|gui] [--stub <path>] [SFX options...]");
+    }
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut sfx_opts = SfxBuildOpts::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing path after --output"))?;
+                output = Some(PathBuf::from(v));
+            }
+            flag if flag.starts_with("--sfx-") || flag == "--stub" || flag == "-s" => {
+                parse_sfx_flag(args, &mut i, &mut sfx_opts)?;
+            }
+            arg if !arg.starts_with('-') => {
+                if input.is_none() {
+                    input = Some(PathBuf::from(arg));
+                } else if output.is_none() {
+                    output = Some(PathBuf::from(arg));
+                } else {
+                    bail!("Unexpected extra argument '{arg}' for sfx");
+                }
+            }
+            other => bail!("Unknown flag '{other}' for sfx"),
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| anyhow::anyhow!("Missing input archive for sfx"))?;
+    let output = output.unwrap_or_else(|| default_sfx_output(&input));
+    Ok(Command::Sfx(SfxOpts {
+        input,
+        output,
+        sfx_opts,
+    }))
+}
+
+fn default_sfx_output(input: &Path) -> PathBuf {
+    let ext = if cfg!(windows) { "exe" } else { "sfx" };
+    input.with_extension(ext)
+}
+
 /// Parse a size string: accepts plain integers or suffixes K/M/G (case-insensitive).
 fn parse_size_u64(s: &str) -> Result<u64> {
     let s = s.trim();
@@ -648,6 +847,7 @@ fn build_method(name: &str, level: i32) -> Result<Method> {
     // works without having to enumerate them here.
     match name.trim().to_ascii_lowercase().as_str() {
         "store" => return Ok(Method::Store),
+        "auto" => return Ok(Method::Auto),
         #[cfg(feature = "lz4")]
         "lz4" => return Ok(Method::Lz4(arcmax::codec::Lz4Options::default())),
         #[cfg(feature = "zstd")]
@@ -773,6 +973,8 @@ fn wizard_create() -> Result<()> {
         block_threshold: 256 * 1024 * 1024,
         volume_size: None,
         recovery_percent: 0,
+        sfx: false,
+        sfx_opts: SfxBuildOpts::default(),
     })
 }
 
@@ -868,6 +1070,20 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
     let tx2 = tx.clone();
     let start = Instant::now();
 
+    let archive_target = if opts.sfx {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "arcmax_sfx_stage_{}_{}.arc",
+            std::process::id(),
+            stamp
+        ))
+    } else {
+        opts.output.clone()
+    };
+
     let (arc_size, vol_count) = match opts.format {
         CreateFormat::FreeArc => {
             let fa_opts = FreeArcOptions {
@@ -877,7 +1093,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                 password: opts.password,
             };
             if let Some(vol_size) = opts.volume_size {
-                let mut writer = FreeArcWriter::create_volumes(&opts.output, vol_size, fa_opts)
+                let mut writer = FreeArcWriter::create_volumes(&archive_target, vol_size, fa_opts)
                     .context("initializing multi-volume FreeArc writer")?
                     .with_recovery_percent(opts.recovery_percent);
                 let write_res = (|| -> Result<Vec<PathBuf>> {
@@ -902,8 +1118,8 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                     }
                 }
             } else {
-                let file = std::fs::File::create(&opts.output)
-                    .with_context(|| format!("creating {}", opts.output.display()))?;
+                let file = std::fs::File::create(&archive_target)
+                    .with_context(|| format!("creating {}", archive_target.display()))?;
                 let mut writer = FreeArcWriter::new(file, fa_opts)
                     .context("initializing FreeArc writer")?
                     .with_recovery_percent(opts.recovery_percent);
@@ -919,7 +1135,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                     let _ = renderer.join();
                     return Err(err);
                 }
-                let size = std::fs::metadata(&opts.output)
+                let size = std::fs::metadata(&archive_target)
                     .map(|m| m.len())
                     .unwrap_or(0);
                 (size, None)
@@ -927,7 +1143,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
         }
         CreateFormat::ArcMax => {
             if let Some(vol_size) = opts.volume_size {
-                let mut writer = ArchiveWriter::create_volumes(&opts.output, vol_size)
+                let mut writer = ArchiveWriter::create_volumes(&archive_target, vol_size)
                     .context("initializing multi-volume archive writer")?
                     .with_method(opts.method)
                     .with_block_threshold(opts.block_threshold)
@@ -965,8 +1181,8 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                     }
                 }
             } else {
-                let file = std::fs::File::create(&opts.output)
-                    .with_context(|| format!("creating {}", opts.output.display()))?;
+                let file = std::fs::File::create(&archive_target)
+                    .with_context(|| format!("creating {}", archive_target.display()))?;
                 let mut writer = ArchiveWriter::new(file)
                     .context("initializing archive writer")?
                     .with_method(opts.method)
@@ -996,7 +1212,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
                     return Err(err);
                 }
 
-                let size = std::fs::metadata(&opts.output)
+                let size = std::fs::metadata(&archive_target)
                     .map(|m| m.len())
                     .unwrap_or(0);
                 (size, None)
@@ -1004,19 +1220,39 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
         }
     };
 
+    let final_size = if opts.sfx {
+        let stub_path = locate_sfx_stub(opts.sfx_opts.ui, opts.sfx_opts.stub.as_deref());
+        let sfx_res = stub_path.and_then(|stub| {
+            build_sfx(&stub, &archive_target, &opts.output, &opts.sfx_opts.config)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        });
+        let _ = std::fs::remove_file(&archive_target);
+        match sfx_res {
+            Ok(rep) => rep.total_bytes,
+            Err(err) => {
+                drop(tx);
+                let _ = renderer.join();
+                return Err(err);
+            }
+        }
+    } else {
+        arc_size
+    };
+
     let elapsed = start.elapsed();
-    let ratio_pct = arc_size as f64 / total_bytes.max(1) as f64 * 100.0;
+    let ratio_pct = final_size as f64 / total_bytes.max(1) as f64 * 100.0;
 
     let summary = match vol_count {
         Some(n) => format!(
             "{total_files} files | {} → {} ({ratio_pct:.1}%, {n} volumes)",
             format_bytes(total_bytes),
-            format_bytes(arc_size),
+            format_bytes(final_size),
         ),
         None => format!(
-            "{total_files} files | {} → {} ({ratio_pct:.1}%)",
+            "{total_files} files | {} → {} ({ratio_pct:.1}%){}",
             format_bytes(total_bytes),
-            format_bytes(arc_size),
+            format_bytes(final_size),
+            if opts.sfx { " [SFX]" } else { "" },
         ),
     };
     let _ = tx.send(ProgressEvent::Done { elapsed, summary });
@@ -1181,6 +1417,74 @@ fn cmd_repair(opts: RepairOpts) -> Result<()> {
     Ok(())
 }
 
+fn cmd_sfx(opts: SfxOpts) -> Result<()> {
+    let stub = locate_sfx_stub(opts.sfx_opts.ui, opts.sfx_opts.stub.as_deref())?;
+    let report = build_sfx(&stub, &opts.input, &opts.output, &opts.sfx_opts.config)
+        .with_context(|| format!("creating SFX '{}'", opts.output.display()))?;
+    println!(
+        "Created {} self-extractor: {} (stub {} + archive {} + config {} + trailer {} = {})",
+        report.format.display_name(),
+        opts.output.display(),
+        format_bytes(report.stub_bytes),
+        format_bytes(report.archive_bytes),
+        format_bytes(report.config_bytes),
+        format_bytes(report.trailer_bytes),
+        format_bytes(report.total_bytes),
+    );
+    Ok(())
+}
+
+fn locate_sfx_stub(ui: SfxUiMode, explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            bail!("SFX stub not found at '{}'", p.display());
+        }
+        return Ok(p.to_path_buf());
+    }
+    let (base, feature_hint) = match ui {
+        SfxUiMode::Cli => (
+            "arcmax-sfx",
+            "--no-default-features --features sfx-stub --bin arcmax-sfx",
+        ),
+        SfxUiMode::Gui => (
+            "arcmax-sfx-gui",
+            "--no-default-features --features sfx-gui --bin arcmax-sfx-gui",
+        ),
+    };
+    let stub_name = if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    };
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&stub_name));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("sfx").join(&stub_name));
+                candidates.push(parent.join("release").join(&stub_name));
+                candidates.push(parent.join("debug").join(&stub_name));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("target").join("sfx").join(&stub_name));
+    candidates.push(PathBuf::from("target").join("release").join(&stub_name));
+    candidates.push(PathBuf::from("target").join("debug").join(&stub_name));
+
+    for c in &candidates {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+
+    bail!(
+        "Could not locate SFX stub '{stub_name}'. Build it with:\n  \
+         cargo build --profile sfx {feature_hint}\n\
+         or pass --stub <path>"
+    );
+}
+
 // ============================================================================
 // Filesystem helpers
 // ============================================================================
@@ -1300,7 +1604,8 @@ fn print_help() {
     println!("  arcmax list    <input.arc> [-p <password>]");
     println!("  arcmax verify  <input.arc> [-p <password>]");
     println!("  arcmax repair  <input.arc>");
-    println!("  arcmax create  <output.arc> <path...> [--format arcmax|freearc] [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>]");
+    println!("  arcmax sfx     <input.arc> [output.exe] [--sfx-ui cli|gui] [--stub <path>] [SFX options...]");
+    println!("  arcmax create  <output.arc> <path...> [--format arcmax|freearc] [--method zstd|auto|amxf+zstd] [--sfx] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>] [-e <CIPHER>] [-p <PASS>]");
     println!("  arcmax                                           — interactive wizard");
     println!();
     println!("OPTIONS:");
@@ -1308,11 +1613,28 @@ fn print_help() {
     println!("  -o, --output   DIR         Destination directory for extract (default: .)");
     println!("  -p, --password PASS        Password for encrypted FreeArc archives");
     println!("  -e, --encrypt  CIPHER      Encryption cipher for --format freearc (e.g. aes-256, twofish-256/cfb)");
-    println!("  -m, --method   METHOD      Compression method for create (default: zstd for arcmax, lzma for freearc)");
+    println!("  -m, --method   METHOD      Compression method or AMXF pipeline (e.g. zstd, auto, safetensors+zstd, gguf+lzma, coff+lzma, pdb+lzma, pagededup+zstd, bcn+lzma, sqlite+zstd)");
     println!("  -l, --level    N           Compression level (default: 22 for zstd, 5 for freearc)");
     println!("  -b, --block    N[K|M|G]    Solid block size for create (default: 256M)");
     println!("  -v, --volume   N[K|M|G]    Split output into multi-volume files (.001, .002, ...)");
     println!("  -r, --recovery PCT         Add Reed-Solomon recovery record (1-100%)");
+    println!();
+    println!("SFX OPTIONS (for `arcmax sfx` and `arcmax create --sfx`):");
+    println!("      --sfx                  Wrap output into a self-extracting executable");
+    println!("      --sfx-ui   cli|gui     SFX stub UI: cli (default) or gui (WinZip-style liminalkit)");
+    println!("      --stub     PATH        Explicit SFX stub binary (cross-platform supported)");
+    println!("      --sfx-dir  PATH        Default extract dir (tokens: {{cwd}}, {{exe_dir}}, {{temp}}, {{desktop}})");
+    println!("      --sfx-overwrite MODE   Overwrite policy: prompt (default), always, skip, newer");
+    println!("      --sfx-silent           Unattended extraction without interactive prompts");
+    println!("      --sfx-auto-close       Close GUI automatically after extraction completes");
+    println!("      --sfx-title TEXT       Window / banner title");
+    println!("      --sfx-banner TEXT      Introductory banner message (alias: --sfx-message)");
+    println!("      --sfx-license FILE     License file requiring acceptance before extraction");
+    println!("      --sfx-icon FILE        Embedded .ico / .png window icon");
+    println!("      --sfx-run CMD          Program/script to launch after verified extraction");
+    println!("      --sfx-run-args ARGS    Arguments passed to --sfx-run");
+    println!("      --sfx-run-wait         Wait for --sfx-run to finish");
+    println!("      --sfx-delete-temp      Extract to temp, run --sfx-run, and delete temp on exit");
     println!();
     println!("ALIASES: extract=x/e, list=l/t, verify=v, create=c, repair=r");
 }
@@ -1333,6 +1655,7 @@ pub fn run() -> Result<()> {
         Command::List(opts) => cmd_list(opts),
         Command::Verify(opts) => cmd_verify(opts),
         Command::Repair(opts) => cmd_repair(opts),
+        Command::Sfx(opts) => cmd_sfx(opts),
         Command::Interactive => interactive_wizard(),
         Command::Help => {
             print_help();

@@ -10,7 +10,11 @@ pub use crate::formats::arcmax::{
 pub use crate::formats::freearc::reader::FreeArcReader;
 pub use crate::formats::freearc::writer::{ArchiveOptions as FreeArcOptions, FreeArcWriter};
 pub use crate::formats::sea_arc::{crc16_arc, SeaArcEntry, SeaArcReader};
-pub use crate::formats::{RecoveryReport, VolumeReader, VolumeWriter};
+pub use crate::formats::{
+    build_sfx, extract_sfx_entries, probe_sfx, read_sfx_config, read_sfx_config_file,
+    resolve_sfx_dir, run_post_extract, OverwriteDecision, RecoveryReport, SfxConfig, SfxLayout,
+    SfxOverwriteMode, SfxReport, SfxSliceReader, VolumeReader, VolumeWriter,
+};
 
 /// Verify and repair an ArcMax (`AMXR`) or FreeArc (`BlockType::Recovery`)
 /// archive file in place using its Reed-Solomon recovery record.
@@ -76,6 +80,7 @@ pub struct UnifiedEntry {
 pub enum ArchiveSource {
     File(std::fs::File),
     Volumes(VolumeReader),
+    SfxSlice(SfxSliceReader<std::fs::File>),
 }
 
 impl Read for ArchiveSource {
@@ -83,6 +88,7 @@ impl Read for ArchiveSource {
         match self {
             Self::File(f) => f.read(buf),
             Self::Volumes(v) => v.read(buf),
+            Self::SfxSlice(s) => s.read(buf),
         }
     }
 }
@@ -92,6 +98,7 @@ impl Seek for ArchiveSource {
         match self {
             Self::File(f) => f.seek(pos),
             Self::Volumes(v) => v.seek(pos),
+            Self::SfxSlice(s) => s.seek(pos),
         }
     }
 }
@@ -118,7 +125,16 @@ impl AnyArchiveReader<ArchiveSource> {
         let source = if let Some(first_vol) = VolumeReader::resolve_first_volume(path) {
             ArchiveSource::Volumes(VolumeReader::open(&first_vol)?)
         } else {
-            ArchiveSource::File(std::fs::File::open(path)?)
+            let mut file = std::fs::File::open(path)?;
+            if let Some(layout) = crate::formats::sfx::probe_sfx(&mut file) {
+                ArchiveSource::SfxSlice(SfxSliceReader::new(
+                    file,
+                    layout.archive_offset,
+                    layout.archive_len,
+                )?)
+            } else {
+                ArchiveSource::File(file)
+            }
         };
         Self::open(source, password.map(str::to_string))
     }

@@ -537,21 +537,23 @@ fn read_method_header<R: Read>(input: &mut R) -> Result<Method> {
 /// Returns `None` when the method contains no SREP.
 fn split_srep(method: &Method) -> Option<(Method, Method)> {
     match method {
-        Method::Srep(_) => {
-            // SREP alone: whole-file. Downstream is identity (Store).
+        Method::Srep(_) | Method::Amxf(_) => {
+            // Whole-stream preprocessor alone. Downstream is identity (Store).
             Some((method.clone(), Method::Store))
         }
         Method::Pipeline(stages) => {
-            let srep_pos = stages.iter().position(|s| matches!(s, Method::Srep(_)))?;
+            let split_pos = stages
+                .iter()
+                .rposition(|s| matches!(s, Method::Srep(_) | Method::Amxf(_)))?;
 
-            let whole: Vec<Method> = stages[..=srep_pos].to_vec();
+            let whole: Vec<Method> = stages[..=split_pos].to_vec();
             let whole_method = if whole.len() == 1 {
                 whole.into_iter().next().unwrap()
             } else {
                 Method::Pipeline(whole)
             };
 
-            let rest: Vec<Method> = stages[srep_pos + 1..].to_vec();
+            let rest: Vec<Method> = stages[split_pos + 1..].to_vec();
             let chunk_method = if rest.is_empty() {
                 Method::Store
             } else if rest.len() == 1 {
