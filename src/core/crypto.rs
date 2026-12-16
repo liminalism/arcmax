@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use thiserror::Error;
 
 /// Encryption errors
+#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error("Unknown encryption method: {0}")]
@@ -33,6 +34,7 @@ pub enum CipherAlgorithm {
 }
 
 /// Encryption metadata from block header
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct EncryptionInfo {
     /// Algorithm name(s), e.g. "blowfish-448/ctr"
@@ -297,11 +299,13 @@ fn apply_buggy_hex_roundtrip(bytes: &[u8]) -> Vec<u8> {
 ///
 /// FreeARC uses PKCS#5 v2 (PBKDF2-HMAC-SHA512) for key derivation.
 /// See: unarc/Compression/_Encryption/C_Encryption.cpp:154-160
+#[allow(dead_code)]
 pub struct PasswordDeriver {
     /// Number of PBKDF2 iterations (default: 1000 in FreeARC)
     pub iterations: u32,
 }
 
+#[allow(dead_code)]
 impl PasswordDeriver {
     /// Create a new password deriver with default iterations
     pub fn new() -> Self {
@@ -367,6 +371,7 @@ pub struct BlowfishCipher {
 }
 
 impl BlowfishCipher {
+    #[allow(dead_code)]
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
         Self::new_with_mode(key, iv, "ctr")
     }
@@ -435,6 +440,7 @@ pub struct AesCipher {
 }
 
 impl AesCipher {
+    #[allow(dead_code)]
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
         Self::new_with_mode(key, iv, "ctr")
     }
@@ -586,16 +592,28 @@ impl AesCipher {
     }
 }
 
-/// Twofish cipher wrapper (for completeness; less common)
+/// Twofish cipher wrapper supporting CTR and CFB modes
 pub struct TwofishCipher {
     key: Vec<u8>,
     iv: Vec<u8>,
+    cfb: bool,
 }
 
 impl TwofishCipher {
+    #[allow(dead_code)]
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
-        if key.len() > 32 {
-            return Err(anyhow!("Twofish key too long: {} bytes", key.len()));
+        Self::new_with_mode(key, iv, "ctr")
+    }
+
+    pub fn new_with_mode(key: &[u8], iv: &[u8], mode: &str) -> Result<Self> {
+        match key.len() {
+            16 | 24 | 32 => {}
+            len => {
+                return Err(anyhow!(
+                    "Invalid Twofish key length: {} bytes (expected 16, 24, or 32)",
+                    len
+                ))
+            }
         }
         if iv.len() != 16 {
             return Err(anyhow!("Twofish IV must be 16 bytes, got {}", iv.len()));
@@ -603,32 +621,81 @@ impl TwofishCipher {
         Ok(TwofishCipher {
             key: key.to_vec(),
             iv: iv.to_vec(),
+            cfb: mode.eq_ignore_ascii_case("cfb"),
         })
     }
 
+    /// Decrypt using Twofish-CTR (Ctr128LE) or Twofish-CFB
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        // For now, we'll use a placeholder implementation
-        // In a real implementation, we'd use the twofish crate
-        Err(anyhow!("Twofish decryption not fully implemented"))
+        use crypto_common::generic_array::GenericArray;
+        use ctr::Ctr128LE;
+        use twofish::cipher::{AsyncStreamCipher, InnerIvInit, KeyInit, StreamCipher};
+        use twofish::Twofish;
+
+        let block_cipher = Twofish::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("Invalid Twofish key: {:?}", e))?;
+        let iv = GenericArray::from_slice(&self.iv);
+        let mut buffer = ciphertext.to_vec();
+
+        if self.cfb {
+            let cipher = cfb_mode::Decryptor::<Twofish>::inner_iv_init(block_cipher, iv);
+            cipher.decrypt(&mut buffer);
+        } else {
+            let mut cipher =
+                Ctr128LE::<Twofish>::from_core(ctr::CtrCore::inner_iv_init(block_cipher, iv));
+            cipher.apply_keystream(&mut buffer);
+        }
+
+        Ok(buffer)
     }
 
+    /// Encrypt using Twofish-CTR (Ctr128LE) or Twofish-CFB
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        // For now, we'll use a placeholder implementation
-        // In a real implementation, we'd use the twofish crate
-        Err(anyhow!("Twofish encryption not fully implemented"))
+        use crypto_common::generic_array::GenericArray;
+        use ctr::Ctr128LE;
+        use twofish::cipher::{AsyncStreamCipher, InnerIvInit, KeyInit, StreamCipher};
+        use twofish::Twofish;
+
+        let block_cipher = Twofish::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("Invalid Twofish key: {:?}", e))?;
+        let iv = GenericArray::from_slice(&self.iv);
+        let mut buffer = plaintext.to_vec();
+
+        if self.cfb {
+            let cipher = cfb_mode::Encryptor::<Twofish>::inner_iv_init(block_cipher, iv);
+            cipher.encrypt(&mut buffer);
+        } else {
+            let mut cipher =
+                Ctr128LE::<Twofish>::from_core(ctr::CtrCore::inner_iv_init(block_cipher, iv));
+            cipher.apply_keystream(&mut buffer);
+        }
+
+        Ok(buffer)
     }
 }
 
-/// Serpent cipher wrapper
+/// Serpent cipher wrapper supporting CTR and CFB modes
 pub struct SerpentCipher {
     key: Vec<u8>,
     iv: Vec<u8>,
+    cfb: bool,
 }
 
 impl SerpentCipher {
+    #[allow(dead_code)]
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self> {
-        if key.len() > 32 {
-            return Err(anyhow!("Serpent key too long: {} bytes", key.len()));
+        Self::new_with_mode(key, iv, "ctr")
+    }
+
+    pub fn new_with_mode(key: &[u8], iv: &[u8], mode: &str) -> Result<Self> {
+        match key.len() {
+            16 | 24 | 32 => {}
+            len => {
+                return Err(anyhow!(
+                    "Invalid Serpent key length: {} bytes (expected 16, 24, or 32)",
+                    len
+                ))
+            }
         }
         if iv.len() != 16 {
             return Err(anyhow!("Serpent IV must be 16 bytes, got {}", iv.len()));
@@ -636,19 +703,56 @@ impl SerpentCipher {
         Ok(SerpentCipher {
             key: key.to_vec(),
             iv: iv.to_vec(),
+            cfb: mode.eq_ignore_ascii_case("cfb"),
         })
     }
 
+    /// Decrypt using Serpent-CTR (Ctr128LE) or Serpent-CFB
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        // For now, we'll use a placeholder implementation
-        // In a real implementation, we'd use the serpent crate
-        Err(anyhow!("Serpent decryption not fully implemented"))
+        use crypto_common::generic_array::GenericArray;
+        use ctr::Ctr128LE;
+        use serpent::cipher::{AsyncStreamCipher, InnerIvInit, KeyInit, StreamCipher};
+        use serpent::Serpent;
+
+        let block_cipher = Serpent::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("Invalid Serpent key: {:?}", e))?;
+        let iv = GenericArray::from_slice(&self.iv);
+        let mut buffer = ciphertext.to_vec();
+
+        if self.cfb {
+            let cipher = cfb_mode::Decryptor::<Serpent>::inner_iv_init(block_cipher, iv);
+            cipher.decrypt(&mut buffer);
+        } else {
+            let mut cipher =
+                Ctr128LE::<Serpent>::from_core(ctr::CtrCore::inner_iv_init(block_cipher, iv));
+            cipher.apply_keystream(&mut buffer);
+        }
+
+        Ok(buffer)
     }
 
+    /// Encrypt using Serpent-CTR (Ctr128LE) or Serpent-CFB
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        // For now, we'll use a placeholder implementation
-        // In a real implementation, we'd use the serpent crate
-        Err(anyhow!("Serpent encryption not fully implemented"))
+        use crypto_common::generic_array::GenericArray;
+        use ctr::Ctr128LE;
+        use serpent::cipher::{AsyncStreamCipher, InnerIvInit, KeyInit, StreamCipher};
+        use serpent::Serpent;
+
+        let block_cipher = Serpent::new_from_slice(&self.key)
+            .map_err(|e| anyhow!("Invalid Serpent key: {:?}", e))?;
+        let iv = GenericArray::from_slice(&self.iv);
+        let mut buffer = plaintext.to_vec();
+
+        if self.cfb {
+            let cipher = cfb_mode::Encryptor::<Serpent>::inner_iv_init(block_cipher, iv);
+            cipher.encrypt(&mut buffer);
+        } else {
+            let mut cipher =
+                Ctr128LE::<Serpent>::from_core(ctr::CtrCore::inner_iv_init(block_cipher, iv));
+            cipher.apply_keystream(&mut buffer);
+        }
+
+        Ok(buffer)
     }
 }
 
@@ -765,7 +869,7 @@ impl CascadedDecryptor {
                             iv.len()
                         ));
                     }
-                    Box::new(TwofishCipher::new(&key, iv)?)
+                    Box::new(TwofishCipher::new_with_mode(&key, iv, &enc_info.mode)?)
                 }
                 CipherAlgorithm::Serpent => {
                     if iv.len() != 16 {
@@ -774,7 +878,7 @@ impl CascadedDecryptor {
                             iv.len()
                         ));
                     }
-                    Box::new(SerpentCipher::new(&key, iv)?)
+                    Box::new(SerpentCipher::new_with_mode(&key, iv, &enc_info.mode)?)
                 }
             };
             ciphers.push(cipher);
@@ -810,6 +914,7 @@ impl CascadedDecryptor {
     }
 
     /// Check if any encryption is configured
+    #[allow(dead_code)]
     pub fn is_encrypted(&self) -> bool {
         !self.ciphers.is_empty()
     }
@@ -861,6 +966,7 @@ impl CipherOp for SerpentCipher {
 ///
 /// This is the main entry point for integrating decryption into the pipeline.
 /// Call this when you detect encryption in the compression method.
+#[allow(dead_code)]
 pub fn create_decryptor(
     method_string: &str,
     password: &str,
@@ -932,6 +1038,7 @@ pub fn derive_cipher_params(method: &str, password: &str) -> Result<DerivedCiphe
 ///     data = decryptor.decrypt(&data)?;
 /// }
 /// ```
+#[allow(dead_code)]
 pub fn decrypt_data(
     compression_method: &str,
     encrypted_data: &[u8],
@@ -957,36 +1064,117 @@ pub struct EncryptionGenerator {
     pub algorithm: CipherAlgorithm,
     /// Key size in bits (e.g., 448 for Blowfish, 256 for AES-256)
     pub key_bits: usize,
+    /// Encryption mode ("ctr" or "cfb")
+    pub mode: String,
     /// Number of PBKDF2 iterations
     pub iterations: u32,
 }
 
 impl EncryptionGenerator {
-    /// Create a Blowfish-448 encryption generator
+    /// Create a Blowfish-448 encryption generator (CTR mode by default)
     pub fn blowfish_448() -> Self {
         EncryptionGenerator {
             algorithm: CipherAlgorithm::Blowfish,
             key_bits: 448,
+            mode: "ctr".to_string(),
             iterations: 1000,
         }
     }
 
-    /// Create an AES-256 encryption generator
+    /// Create an AES-256 encryption generator (CTR mode by default)
     pub fn aes_256() -> Self {
         EncryptionGenerator {
             algorithm: CipherAlgorithm::AES,
             key_bits: 256,
+            mode: "ctr".to_string(),
             iterations: 1000,
         }
     }
 
-    /// Create an AES-128 encryption generator
+    /// Create an AES-192 encryption generator (CTR mode by default)
+    pub fn aes_192() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::AES,
+            key_bits: 192,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create an AES-128 encryption generator (CTR mode by default)
     pub fn aes_128() -> Self {
         EncryptionGenerator {
             algorithm: CipherAlgorithm::AES,
             key_bits: 128,
+            mode: "ctr".to_string(),
             iterations: 1000,
         }
+    }
+
+    /// Create a Twofish-256 encryption generator (CTR mode by default)
+    pub fn twofish_256() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Twofish,
+            key_bits: 256,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create a Twofish-192 encryption generator (CTR mode by default)
+    pub fn twofish_192() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Twofish,
+            key_bits: 192,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create a Twofish-128 encryption generator (CTR mode by default)
+    pub fn twofish_128() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Twofish,
+            key_bits: 128,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create a Serpent-256 encryption generator (CTR mode by default)
+    pub fn serpent_256() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Serpent,
+            key_bits: 256,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create a Serpent-192 encryption generator (CTR mode by default)
+    pub fn serpent_192() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Serpent,
+            key_bits: 192,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Create a Serpent-128 encryption generator (CTR mode by default)
+    pub fn serpent_128() -> Self {
+        EncryptionGenerator {
+            algorithm: CipherAlgorithm::Serpent,
+            key_bits: 128,
+            mode: "ctr".to_string(),
+            iterations: 1000,
+        }
+    }
+
+    /// Set the block cipher mode (`"ctr"` or `"cfb"`).
+    pub fn with_mode(mut self, mode: &str) -> Result<Self> {
+        self.mode = normalize_cipher_mode(mode)?;
+        Ok(self)
     }
 
     /// Get the IV size for the algorithm
@@ -1010,17 +1198,18 @@ impl EncryptionGenerator {
 
     /// Generate encryption setup for archive creation
     ///
-    /// Returns: (archive_method_string, CascadedDecryptor_for_encryption)
+    /// Returns: `(archive_method_string, CascadedDecryptor)`
     ///
     /// The returned method string can be stored in the archive block descriptor.
-    /// The CascadedDecryptor can be used for both encryption and decryption
-    /// (they're the same operation in CTR mode).
+    /// Call `.encrypt(...)` on the returned `CascadedDecryptor` to encrypt data
+    /// (always use `.encrypt(...)`, not `.decrypt(...)`, so CFB mode works properly).
     pub fn generate(&self, password: &str) -> Result<(String, CascadedDecryptor)> {
         use pbkdf2::pbkdf2_hmac;
         use rand::RngCore;
         use sha2::Sha512;
 
-        let mut rng = rand::thread_rng();
+        let mode = normalize_cipher_mode(&self.mode)?;
+        let mut rng = rand::rng();
 
         // Generate random IV and salt
         let mut iv = vec![0u8; self.iv_size()];
@@ -1039,19 +1228,19 @@ impl EncryptionGenerator {
         let check_code = &derived[key_size..];
 
         // Format the method string for archive storage
-        // Format: algorithm-bits/ctr:nITER:s<salt>:c<code>:i<iv>:f
+        // Format: algorithm-bits/mode:nITER:s<salt>:c<code>:i<iv>:f
         // The :f flag indicates UTF-8 password encoding
         let method_string = format!(
-            "{}-{}/ctr:n{}:s{}:c{}:i{}:f",
+            "{}-{}/{}:n{}:s{}:c{}:i{}:f",
             self.algorithm_name(),
             self.key_bits,
+            mode,
             self.iterations,
             hex_encode(&salt),
             hex_encode(check_code),
             hex_encode(&iv)
         );
 
-        // Create the encryptor (CascadedDecryptor works for both encrypt/decrypt in CTR mode)
         let enc_info = EncryptionInfo::from_method_string(&method_string, None)?;
         let encryptor = CascadedDecryptor::new(&enc_info, password)?;
 
@@ -1059,10 +1248,24 @@ impl EncryptionGenerator {
     }
 }
 
+fn normalize_cipher_mode(mode: &str) -> Result<String> {
+    if mode.is_empty() || mode.eq_ignore_ascii_case("ctr") {
+        Ok("ctr".to_string())
+    } else if mode.eq_ignore_ascii_case("cfb") {
+        Ok("cfb".to_string())
+    } else {
+        Err(anyhow!(
+            "Unsupported encryption mode: {}. Supported: ctr, cfb",
+            mode
+        ))
+    }
+}
+
 /// Create an encryptor for archive creation from a simple specification
 ///
 /// # Arguments
-/// * `encryption_spec` - Simple encryption name like "blowfish", "aes-256", "aes-128"
+/// * `encryption_spec` - Encryption name with optional mode, e.g. `"blowfish"`, `"aes-256"`,
+///   `"aes-128"`, `"twofish"`, `"twofish-256/cfb"`, `"serpent"`, `"serpent-128/ctr"`
 /// * `password` - The password to use for encryption
 ///
 /// # Returns
@@ -1071,17 +1274,35 @@ pub fn create_encryptor(
     encryption_spec: &str,
     password: &str,
 ) -> Result<(String, CascadedDecryptor)> {
-    let generator = match encryption_spec.to_lowercase().as_str() {
+    let trimmed = encryption_spec.trim();
+    let (cipher_part, mode_part) = match trimmed.split_once('/') {
+        Some((cipher, mode)) => (cipher.trim(), Some(mode.trim())),
+        None => (trimmed, None),
+    };
+
+    let mut generator = match cipher_part.to_lowercase().as_str() {
         "blowfish" | "blowfish-448" => EncryptionGenerator::blowfish_448(),
         "aes" | "aes-256" => EncryptionGenerator::aes_256(),
+        "aes-192" => EncryptionGenerator::aes_192(),
         "aes-128" => EncryptionGenerator::aes_128(),
+        "twofish" | "twofish-256" => EncryptionGenerator::twofish_256(),
+        "twofish-192" => EncryptionGenerator::twofish_192(),
+        "twofish-128" => EncryptionGenerator::twofish_128(),
+        "serpent" | "serpent-256" => EncryptionGenerator::serpent_256(),
+        "serpent-192" => EncryptionGenerator::serpent_192(),
+        "serpent-128" => EncryptionGenerator::serpent_128(),
         _ => {
             return Err(anyhow!(
-                "Unknown encryption method: {}. Supported: blowfish, aes-256, aes-128",
+                "Unknown encryption method: {}. Supported: blowfish, aes-128/192/256, twofish-128/192/256, serpent-128/192/256 (with optional /ctr or /cfb)",
                 encryption_spec
             ))
         }
     };
+
+    if let Some(mode) = mode_part {
+        generator = generator.with_mode(mode)?;
+    }
+
     generator.generate(password)
 }
 
@@ -1094,6 +1315,7 @@ pub fn create_encryptor(
 ///
 /// # Returns
 /// * `(method_string, encrypted_data)` - The method string and encrypted data
+#[allow(dead_code)]
 pub fn encrypt_data(
     encryption_spec: &str,
     plaintext: &[u8],
@@ -1102,4 +1324,119 @@ pub fn encrypt_data(
     let (method_string, encryptor) = create_encryptor(encryption_spec, password)?;
     let encrypted = encryptor.encrypt(plaintext)?;
     Ok((method_string, encrypted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twofish_ctr_and_cfb_roundtrip_all_key_sizes() {
+        let iv = [0x11u8; 16];
+        let pt = b"Twofish CTR and CFB round-trip payload across multiple 16-byte blocks!";
+        for key_len in [16usize, 24, 32] {
+            let key: Vec<u8> = (0..key_len).map(|i| (i as u8).wrapping_mul(7)).collect();
+            for mode in ["ctr", "cfb"] {
+                let cipher = TwofishCipher::new_with_mode(&key, &iv, mode).unwrap();
+                let ct = cipher.encrypt(pt).unwrap();
+                assert_ne!(ct, pt);
+                let dec = cipher.decrypt(&ct).unwrap();
+                assert_eq!(dec, pt, "twofish-{key_len} {mode} failed");
+            }
+        }
+    }
+
+    #[test]
+    fn serpent_ctr_and_cfb_roundtrip_all_key_sizes() {
+        let iv = [0x22u8; 16];
+        let pt = b"Serpent CTR and CFB round-trip payload across multiple 16-byte blocks!";
+        for key_len in [16usize, 24, 32] {
+            let key: Vec<u8> = (0..key_len).map(|i| (i as u8).wrapping_mul(11)).collect();
+            for mode in ["ctr", "cfb"] {
+                let cipher = SerpentCipher::new_with_mode(&key, &iv, mode).unwrap();
+                let ct = cipher.encrypt(pt).unwrap();
+                assert_ne!(ct, pt);
+                let dec = cipher.decrypt(&ct).unwrap();
+                assert_eq!(dec, pt, "serpent-{key_len} {mode} failed");
+            }
+        }
+    }
+
+    #[test]
+    fn cfb_differs_between_encrypt_and_decrypt() {
+        let key = [0x42u8; 32];
+        let iv = [0x24u8; 16];
+        let pt = b"CFB feedback requires distinct encrypt and decrypt directions on multi-block data";
+
+        let tw = TwofishCipher::new_with_mode(&key, &iv, "cfb").unwrap();
+        let tw_ct = tw.encrypt(pt).unwrap();
+        assert_ne!(tw.decrypt(&pt[..]).unwrap(), tw_ct);
+        assert_eq!(tw.decrypt(&tw_ct).unwrap(), pt);
+
+        let sp = SerpentCipher::new_with_mode(&key, &iv, "cfb").unwrap();
+        let sp_ct = sp.encrypt(pt).unwrap();
+        assert_ne!(sp.decrypt(&pt[..]).unwrap(), sp_ct);
+        assert_eq!(sp.decrypt(&sp_ct).unwrap(), pt);
+    }
+
+    #[test]
+    fn create_encryptor_and_generator_modes() {
+        let pt = b"EncryptionGenerator test data across 42 bytes!";
+        for spec in [
+            "blowfish",
+            "blowfish/cfb",
+            "aes",
+            "aes-128",
+            "aes-256/cfb",
+            "twofish",
+            "twofish-128",
+            "twofish-256/cfb",
+            "serpent",
+            "serpent-128",
+            "serpent-256/cfb",
+        ] {
+            let (method, encryptor) = create_encryptor(spec, "hunter2").unwrap();
+            let expected_mode = if spec.ends_with("/cfb") { "cfb" } else { "ctr" };
+            assert!(
+                method.contains(&format!("/{expected_mode}:")),
+                "spec {spec} produced {method}"
+            );
+            let ct = encryptor.encrypt(pt).unwrap();
+            assert_ne!(ct, pt);
+            let decryptor = create_decryptor(&method, "hunter2", None).unwrap();
+            let dec = decryptor.decrypt(&ct).unwrap();
+            assert_eq!(dec, pt, "roundtrip failed for {spec}");
+            assert!(create_decryptor(&method, "wrong", None).is_err());
+        }
+    }
+
+    #[test]
+    fn freearc_067_twofish_and_serpent_ctr_cfb_interop() {
+        let expected = b"Hello FreeArc Crypto Test! Hello FreeArc Crypto Test! Hello Free";
+
+        let cases = [
+            (
+                "twofish-256/ctr:n1000:r0:i9127c1d1fb457425395854bc4574be6a:s38364c097bede2e562500c0ee6c24a81fbd25962d580c9be5c795b262bcff8ef:ce47c",
+                "807bc0a63cf51fcca39355f88d0f5fbbd1592ff82bebc63288526ba6705d756352432a820cc92c9f9b27e742ae88a19a56ff1f4704ca5aafc14941a656e4a162",
+            ),
+            (
+                "serpent-256/ctr:n1000:r0:ibaa32948f4ba3345b8e27297f5c35a2d:s857e9ecbc39f21e668cafa394340912e0c8ff97ec15857dcbdf04c12792d6664:cd4df",
+                "d7a787ab399bc8d9105d84f1909e06c6a0cfea2e622f3584a85c6072043532b7e6e56d4852a521bbe3cf85c5d98faeb095683fcf18f9e2b78d5a8263d5533136",
+            ),
+            (
+                "twofish-256/cfb:n1000:r0:ida9f4d9f1786ccf164d5c82df411052c:s4c5a4c561c98982ed9f81e893b911ffbf4f38592fdf437dffb14eec40cd96393:c36a3",
+                "e43898d426e096e18d25bd8e9bbeb0daf05f8bb34d9811ad140ae2fc6b885a0e074c322debd23f027c226fc2de6469345c4c32d3bd2e93f357987103f2c6b1a3",
+            ),
+            (
+                "serpent-256/cfb:n1000:r0:i6e914e80cd42610e7517104f9ce91c41:se0de001da19c152c79df147d4079d422a0644b0a30fcfc822c3ef920cef014ff:cb8c8",
+                "d90dbc8baf8f4f367244c9b915638c25dd9049281a1a94d0821e1921b611552c92e5681ebd7d88d418d30e12a19989810860924bc69bf3b9e4cfd257207d324c",
+            ),
+        ];
+
+        for (method, ct_hex) in cases {
+            let ct = hex_decode(ct_hex).unwrap();
+            let dec = decrypt_data(method, &ct, "secret", None).unwrap();
+            assert_eq!(dec.as_slice(), expected, "Arc.exe interop failed for {method}");
+        }
+    }
 }

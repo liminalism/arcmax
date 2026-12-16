@@ -1,0 +1,6 @@
+
+# AKR: semantic record merge driver, rebuildable outputs, and immutable sources.
+.akr/records/**/*.akr merge=akr
+.akr/akr.lock merge=akr-rebuild
+docs/generated/*.md merge=akr-rebuild
+sources/** -text

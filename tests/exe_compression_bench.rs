@@ -254,6 +254,7 @@ fn candidates(sizing: &AdaptiveSizing) -> Vec<Candidate> {
         order: 16,
         memory_size: sizing.ppmd_mem_mib * MIB,
         variant: PpmdVariant::H,
+        ..PpmdOptions::default()
     });
     let mut tornado_opts = TornadoOptions::preset(16).expect("tornado:16 preset is valid");
     tornado_opts.buffer_size = sizing.tornado_window_mib * MIB;

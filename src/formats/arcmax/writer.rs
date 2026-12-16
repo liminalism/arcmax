@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Seek, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::Result;
 use crate::filetype::{detect, suggest_pipeline, SuggestionConfig};
 use crate::formats::arcmax::index::CentralDirectory;
 use crate::formats::arcmax::wire::{
-    BlockHeader, FileEntry, Footer, Locator, FOOTER_SIZE, STREAM_MAGIC,
+    BlockHeader, FileEntry, Footer, Locator, FLAG_RECOVERY, FOOTER_SIZE, STREAM_MAGIC,
 };
+use crate::formats::recovery::write_arcmax_recovery;
+use crate::formats::volume::VolumeWriter;
 use crate::method::{CodecPipeline, Method};
 
 /// Default solid-block size threshold: 64 MiB.
@@ -55,6 +60,10 @@ pub struct ArchiveWriter<W: Write + Seek> {
     total_uncompressed: u64,
     /// Optional callback invoked after each block is compressed and written.
     progress_fn: Option<Box<dyn FnMut(WriteProgress) + Send + 'static>>,
+    /// Reed-Solomon recovery parity percentage (0 = disabled, 1..=100 = enabled).
+    recovery_percent: u8,
+    /// Bounded spool of the RS-protected span `[0 .. footer_offset + FOOTER_SIZE]`.
+    recovery_spool: Option<ProtectedSpool>,
 }
 
 struct PendingEntry {
@@ -83,7 +92,23 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             block_hashes: HashMap::new(),
             total_uncompressed: 0,
             progress_fn: None,
+            recovery_percent: 0,
+            recovery_spool: None,
         })
+    }
+
+    /// Enable Reed-Solomon recovery records with `pct`% parity overhead (e.g. `5..=20`).
+    ///
+    /// Must be called before adding files. Passing `0` disables recovery records.
+    pub fn with_recovery_percent(mut self, pct: u8) -> Self {
+        let clamped = pct.min(100);
+        self.recovery_percent = clamped;
+        if clamped > 0 && self.recovery_spool.is_none() && self.block_id == 0 {
+            let mut spool = ProtectedSpool::new();
+            let _ = spool.write_all(STREAM_MAGIC);
+            self.recovery_spool = Some(spool);
+        }
+        self
     }
 
     /// Register a callback invoked after each solid block is compressed and written.
@@ -248,6 +273,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let block_start = self.output.stream_position()?;
         block_header.serialize(&mut self.output)?;
         self.output.write_all(&compressed)?;
+        if let Some(ref mut spool) = self.recovery_spool {
+            block_header.serialize(spool)?;
+            spool.write_all(&compressed)?;
+        }
 
         let _ = block_start; // block_start not stored in FileEntry per design
 
@@ -319,17 +348,26 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
         let cd_offset = self.output.stream_position()?;
         self.output.write_all(&cd_bytes)?;
+        if let Some(ref mut spool) = self.recovery_spool {
+            spool.write_all(&cd_bytes)?;
+        }
 
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
+        let flags = if self.recovery_percent > 0 && self.recovery_spool.is_some() {
+            FLAG_RECOVERY
+        } else {
+            0
+        };
+
         // Footer.
         let footer_offset = self.output.stream_position()?;
         let footer = Footer {
             version: 1,
-            flags: 0,
+            flags,
             num_blocks,
             num_entries,
             cd_offset,
@@ -338,7 +376,25 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             cd_checksum,
             created_at,
         };
-        footer.serialize(&mut self.output)?;
+        let footer_bytes = footer.to_bytes();
+        self.output.write_all(&footer_bytes)?;
+        if let Some(ref mut spool) = self.recovery_spool {
+            spool.write_all(&footer_bytes)?;
+        }
+
+        if self.recovery_percent > 0 {
+            if let Some(spool) = self.recovery_spool.take() {
+                let protected_len = self.output.stream_position()?;
+                let mut reader = spool.into_reader()?;
+                write_arcmax_recovery(
+                    &mut reader,
+                    protected_len,
+                    footer_offset,
+                    self.recovery_percent,
+                    &mut self.output,
+                )?;
+            }
+        }
 
         // Locator.
         let locator = Locator {
@@ -348,6 +404,133 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         locator.serialize(&mut self.output)?;
 
         Ok(self.output)
+    }
+}
+
+impl ArchiveWriter<VolumeWriter> {
+    /// Create a multi-volume ArcMax archive writer splitting output into
+    /// numbered volumes (`.001`, `.002`, ...) of at most `volume_size` bytes each.
+    pub fn create_volumes(base_path: &Path, volume_size: u64) -> Result<Self> {
+        let writer = VolumeWriter::new(base_path, volume_size)?;
+        Self::new(writer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded spool for RS-protected span (RAM up to 16 MiB, then temp file)
+// ---------------------------------------------------------------------------
+
+const SPOOL_MEM_LIMIT: usize = 16 * 1024 * 1024;
+static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+enum SpoolBackend {
+    Memory(Vec<u8>),
+    File { file: File, path: PathBuf },
+}
+
+struct ProtectedSpool {
+    backend: SpoolBackend,
+}
+
+impl ProtectedSpool {
+    fn new() -> Self {
+        Self {
+            backend: SpoolBackend::Memory(Vec::new()),
+        }
+    }
+
+    fn spill_to_file(mem: &[u8]) -> io::Result<(File, PathBuf)> {
+        let id = SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "arcmax_rec_spool_{}_{}.tmp",
+            std::process::id(),
+            id
+        ));
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        file.write_all(mem)?;
+        Ok((file, path))
+    }
+
+    fn into_reader(mut self) -> io::Result<SpoolReader> {
+        let backend = std::mem::replace(&mut self.backend, SpoolBackend::Memory(Vec::new()));
+        match backend {
+            SpoolBackend::Memory(buf) => Ok(SpoolReader::Memory(Cursor::new(buf))),
+            SpoolBackend::File { mut file, path } => {
+                file.flush()?;
+                file.seek(SeekFrom::Start(0))?;
+                Ok(SpoolReader::File { file, path })
+            }
+        }
+    }
+}
+
+impl Write for ProtectedSpool {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.backend {
+            SpoolBackend::Memory(vec) => {
+                if vec.len() + buf.len() <= SPOOL_MEM_LIMIT {
+                    vec.extend_from_slice(buf);
+                    Ok(buf.len())
+                } else {
+                    let (mut file, path) = Self::spill_to_file(vec)?;
+                    file.write_all(buf)?;
+                    self.backend = SpoolBackend::File { file, path };
+                    Ok(buf.len())
+                }
+            }
+            SpoolBackend::File { file, .. } => file.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.backend {
+            SpoolBackend::Memory(_) => Ok(()),
+            SpoolBackend::File { file, .. } => file.flush(),
+        }
+    }
+}
+
+impl Drop for ProtectedSpool {
+    fn drop(&mut self) {
+        if let SpoolBackend::File { path, .. } = &self.backend {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum SpoolReader {
+    Memory(Cursor<Vec<u8>>),
+    File { file: File, path: PathBuf },
+}
+
+impl Read for SpoolReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            SpoolReader::Memory(c) => c.read(buf),
+            SpoolReader::File { file, .. } => file.read(buf),
+        }
+    }
+}
+
+impl Seek for SpoolReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            SpoolReader::Memory(c) => c.seek(pos),
+            SpoolReader::File { file, .. } => file.seek(pos),
+        }
+    }
+}
+
+impl Drop for SpoolReader {
+    fn drop(&mut self) {
+        if let SpoolReader::File { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

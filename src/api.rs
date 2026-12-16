@@ -17,9 +17,9 @@ pub struct CompressionOptions {
     pub method: Method,
     /// Password for encrypted methods.
     ///
-    /// Encrypted self-describing frames need the generated salt and IV embedded
-    /// in the method header. That metadata propagation is not complete yet, so
-    /// encrypted methods currently return a clear error from this high-level API.
+    /// Required whenever `method` contains [`Method::Encryption`]. Salt, IV,
+    /// and a key-verification digest are automatically generated and embedded
+    /// in the self-describing frame header.
     pub password: Option<Vec<u8>>,
     /// Maximum uncompressed block size. Defaults to 8 MiB.
     pub block_size: usize,
@@ -96,11 +96,8 @@ pub fn compress_stream<R: Read, W: Write>(
     output: W,
     options: CompressionOptions,
 ) -> Result<()> {
-    if method_contains_encryption(&options.method) {
-        return Err(ArcError::InvalidMethod(
-            "self-describing encrypted frames are not available until encryption salt/IV metadata is serialized"
-                .to_string(),
-        ));
+    if method_contains_encryption(&options.method) && options.password.is_none() {
+        return Err(ArcError::PasswordRequired);
     }
 
     let mut pipeline = match options.password {
@@ -130,5 +127,159 @@ fn method_contains_encryption(method: &Method) -> bool {
         Method::Pipeline(stages) => stages.iter().any(method_contains_encryption),
         Method::Blocked(options) => method_contains_encryption(&options.inner),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::lzma::LzmaOptions;
+    use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions};
+    use crate::method::ast::BlockedOptions;
+
+    #[test]
+    fn encrypted_roundtrip_multi_chunk_distinct_ivs() {
+        // Two identical 4 KiB blocks with block_size = 4096 -> multi-chunk (> block_size)
+        let block = vec![0x42u8; 4096];
+        let mut payload = Vec::with_capacity(10_000);
+        payload.extend_from_slice(&block);
+        payload.extend_from_slice(&block);
+        payload.extend_from_slice(&[0x99u8; 1808]);
+
+        for (cipher, mode) in [
+            (CipherAlgorithm::Aes256, CipherMode::Ctr),
+            (CipherAlgorithm::Aes128, CipherMode::Cfb),
+            (CipherAlgorithm::Blowfish448, CipherMode::Ctr),
+            (CipherAlgorithm::Twofish256, CipherMode::Cfb),
+            (CipherAlgorithm::Serpent256, CipherMode::Ctr),
+        ] {
+            let enc = EncryptionOptions {
+                cipher,
+                mode,
+                iterations: 10,
+                ..EncryptionOptions::default()
+            };
+            let opts = CompressionOptions::default()
+                .with_method(Method::Encryption(enc))
+                .with_password(b"hunter2".to_vec())
+                .with_block_size(4096);
+
+            let frame = compress_with(&payload, opts).unwrap();
+
+            // Verify adjacent identical chunks did NOT produce identical ciphertext blocks.
+            // Frame header: 4B magic + 1B ver + 4B block_size + 2B method_len + method_bytes
+            let method_len = u16::from_le_bytes(frame[9..11].try_into().unwrap()) as usize;
+            let pos0 = 11 + method_len;
+            let len0 = u32::from_le_bytes(frame[pos0..pos0 + 4].try_into().unwrap()) as usize;
+            let c0 = &frame[pos0 + 4..pos0 + 4 + len0];
+            let pos1 = pos0 + 4 + len0;
+            let len1 = u32::from_le_bytes(frame[pos1..pos1 + 4].try_into().unwrap()) as usize;
+            let c1 = &frame[pos1 + 4..pos1 + 4 + len1];
+            assert_eq!(len0, 4096);
+            assert_eq!(len1, 4096);
+            assert_ne!(
+                c0, c1,
+                "multi-chunk encryption must derive distinct IVs for {cipher:?}/{mode:?}"
+            );
+
+            let recovered = decompress_with(
+                &frame,
+                DecompressionOptions::default().with_password(b"hunter2".to_vec()),
+            )
+            .unwrap();
+            assert_eq!(recovered, payload, "mismatch for {cipher:?}/{mode:?}");
+        }
+    }
+
+    #[test]
+    fn encrypted_pipeline_and_blocked_roundtrip() {
+        let payload = b"Repeatable structured text for LZMA + Encryption! ".repeat(400);
+        let enc = EncryptionOptions {
+            cipher: CipherAlgorithm::Twofish256,
+            mode: CipherMode::Ctr,
+            iterations: 10,
+            ..EncryptionOptions::default()
+        };
+
+        let pipeline_method = Method::Pipeline(vec![
+            Method::Lzma(LzmaOptions::default()),
+            Method::Encryption(enc.clone()),
+        ]);
+        let frame = compress_with(
+            &payload,
+            CompressionOptions::default()
+                .with_method(pipeline_method)
+                .with_password(b"pw123".to_vec())
+                .with_block_size(4096),
+        )
+        .unwrap();
+        let plain = decompress_with(
+            &frame,
+            DecompressionOptions::default().with_password(b"pw123".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(plain, payload);
+
+        let blocked_method = Method::Blocked(BlockedOptions {
+            inner: Box::new(Method::Encryption(enc)),
+            block_size: 2048,
+            threads: 2,
+            min_compress_ratio: None,
+        });
+        let frame2 = compress_with(
+            &payload,
+            CompressionOptions::default()
+                .with_method(blocked_method)
+                .with_password(b"pw123".to_vec())
+                .with_block_size(4096),
+        )
+        .unwrap();
+        let plain2 = decompress_with(
+            &frame2,
+            DecompressionOptions::default().with_password(b"pw123".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(plain2, payload);
+    }
+
+    #[test]
+    fn encrypted_api_missing_and_wrong_password_errors() {
+        let enc = EncryptionOptions {
+            cipher: CipherAlgorithm::Aes256,
+            mode: CipherMode::Ctr,
+            iterations: 10,
+            ..EncryptionOptions::default()
+        };
+
+        // Missing password on compress
+        let err = compress_with(
+            b"secret",
+            CompressionOptions::default().with_method(Method::Encryption(enc.clone())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ArcError::PasswordRequired), "got {err:?}");
+
+        let frame = compress_with(
+            b"secret payload",
+            CompressionOptions::default()
+                .with_method(Method::Encryption(enc))
+                .with_password(b"correct".to_vec()),
+        )
+        .unwrap();
+
+        // Missing password on decompress
+        let err = decompress_with(&frame, DecompressionOptions::default()).unwrap_err();
+        assert!(matches!(err, ArcError::PasswordRequired), "got {err:?}");
+
+        // Wrong password on decompress
+        let err = decompress_with(
+            &frame,
+            DecompressionOptions::default().with_password(b"wrong".to_vec()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArcError::CryptoVerificationFailed),
+            "got {err:?}"
+        );
     }
 }

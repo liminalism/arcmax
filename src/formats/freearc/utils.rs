@@ -143,33 +143,6 @@ pub struct CodecSpec {
     pub params: Vec<String>,
 }
 
-pub fn find_param_value(params: &[String], prefix: char) -> Option<String> {
-    params
-        .iter()
-        .find_map(|param| param.strip_prefix(prefix).map(|value| value.to_string()))
-}
-
-pub fn format_codec_chain(chain: &[CodecSpec]) -> String {
-    chain
-        .iter()
-        .map(format_codec_spec)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
-pub fn format_codec_spec(spec: &CodecSpec) -> String {
-    if spec.name.is_empty() {
-        return String::new();
-    }
-
-    if spec.params.is_empty() {
-        spec.name.clone()
-    } else {
-        format!("{}:{}", spec.name, spec.params.join(":"))
-    }
-}
-
 pub fn parse_codec_chain(method: &str) -> Vec<CodecSpec> {
     if method.is_empty() {
         return Vec::new();
@@ -185,30 +158,4 @@ pub fn parse_codec_chain(method: &str) -> Vec<CodecSpec> {
             CodecSpec { name, params }
         })
         .collect()
-}
-
-pub fn parse_size(input: &str) -> Result<usize> {
-    let s = input.to_lowercase();
-    if let Some(num) = s.strip_suffix("gb") {
-        Ok(num.parse::<usize>()? * 1024 * 1024 * 1024)
-    } else if let Some(num) = s.strip_suffix("mb") {
-        Ok(num.parse::<usize>()? * 1024 * 1024)
-    } else if let Some(num) = s.strip_suffix("kb") {
-        Ok(num.parse::<usize>()? * 1024)
-    } else if let Some(num) = s.strip_suffix('b') {
-        Ok(num.parse::<usize>()?)
-    } else {
-        Ok(s.parse::<usize>()?)
-    }
-}
-
-pub fn split_compressor_encryption(method: &str) -> (String, String) {
-    if method.contains('+') {
-        let parts: Vec<&str> = method.split('+').collect();
-        let compression = parts[0].to_string();
-        let encryption = parts[1..].join("+");
-        (compression, encryption)
-    } else {
-        (method.to_string(), String::new())
-    }
 }

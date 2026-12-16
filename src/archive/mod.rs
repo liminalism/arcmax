@@ -1,4 +1,5 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use anyhow::{anyhow, Result};
 
@@ -8,6 +9,37 @@ pub use crate::formats::arcmax::{
 pub use crate::formats::freearc::reader::FreeArcReader;
 pub use crate::formats::freearc::writer::{ArchiveOptions as FreeArcOptions, FreeArcWriter};
 pub use crate::formats::sea_arc::{crc16_arc, SeaArcEntry, SeaArcReader};
+pub use crate::formats::{RecoveryReport, VolumeReader, VolumeWriter};
+
+/// Verify and repair an ArcMax (`AMXR`) or FreeArc (`BlockType::Recovery`)
+/// archive file in place using its Reed-Solomon recovery record.
+pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    let n = file.read(&mut magic)?;
+    if n == 8 && &magic == crate::formats::arcmax::wire::STREAM_MAGIC {
+        return crate::formats::recovery::repair_arcmax_archive(path).map_err(Into::into);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    if (n >= 4 && &magic[..4] == crate::formats::freearc::constants::ARC_SIGNATURE)
+        || FreeArcReader::probe(&mut file)
+    {
+        return FreeArcReader::repair_file(path);
+    }
+    drop(file);
+
+    // If both header and EOF footer probes fail (e.g. both offset 0 and EOF
+    // were damaged), try locating an AMXR or FreeArc recovery record via
+    // backward scan.
+    match crate::formats::recovery::repair_arcmax_archive(path) {
+        Ok(report) => Ok(report),
+        Err(arcmax_err) => FreeArcReader::repair_file(path).map_err(|freearc_err| {
+            anyhow!(
+                "Failed to repair archive as ArcMax ({arcmax_err}) or FreeArc ({freearc_err})"
+            )
+        }),
+    }
+}
 
 /// Detected `.arc` container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +71,56 @@ pub struct UnifiedEntry {
     pub method: String,
 }
 
+/// Underlying seekable reader opened by [`AnyArchiveReader::open_file`].
+pub enum ArchiveSource {
+    File(std::fs::File),
+    Volumes(VolumeReader),
+}
+
+impl Read for ArchiveSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(f) => f.read(buf),
+            Self::Volumes(v) => v.read(buf),
+        }
+    }
+}
+
+impl Seek for ArchiveSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(f) => f.seek(pos),
+            Self::Volumes(v) => v.seek(pos),
+        }
+    }
+}
+
 /// Unified reader that auto-detects ArcMax, FreeArc, and Classic SEA ARC archives.
 pub enum AnyArchiveReader<R: Read + Seek> {
     ArcMax(ArchiveReader<R>),
     FreeArc(FreeArcReader<R>),
     SeaArc(SeaArcReader<R>),
+}
+
+impl AnyArchiveReader<VolumeReader> {
+    /// Open a multi-volume archive starting at `first_volume` (e.g. `archive.arc.001`).
+    pub fn open_volumes(first_volume: &Path, password: Option<&str>) -> Result<Self> {
+        let reader = VolumeReader::open(first_volume)?;
+        Self::open(reader, password.map(str::to_string))
+    }
+}
+
+impl AnyArchiveReader<ArchiveSource> {
+    /// Open an archive path, automatically detecting `.001` / `.part001.<ext>`
+    /// multi-volume splits in addition to single-file archives.
+    pub fn open_file(path: &Path, password: Option<&str>) -> Result<Self> {
+        let source = if let Some(first_vol) = VolumeReader::resolve_first_volume(path) {
+            ArchiveSource::Volumes(VolumeReader::open(&first_vol)?)
+        } else {
+            ArchiveSource::File(std::fs::File::open(path)?)
+        };
+        Self::open(source, password.map(str::to_string))
+    }
 }
 
 impl<R: Read + Seek> AnyArchiveReader<R> {
@@ -230,4 +307,58 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
 /// Sanitize a relative archive entry path to prevent directory traversal.
 pub fn sanitize_entry_path(raw: &str) -> Result<std::path::PathBuf> {
     crate::formats::freearc::reader::sanitize_relative_path(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Method;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arcmax_archive_mod_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn any_archive_reader_opens_multi_volume_and_auto_detects_dot_001() {
+        let root = temp_dir("open_vols");
+        let base = root.join("bundle.arc");
+        let file1 = b"First volume file payload! ".repeat(250);
+        let file2 = b"Second volume file payload! ".repeat(250);
+
+        let paths = {
+            let mut w = ArchiveWriter::create_volumes(&base, 4096)
+                .unwrap()
+                .with_method(Method::Store)
+                .with_recovery_percent(10);
+            w.add_file("one.txt", &file1).unwrap();
+            w.add_file("two.txt", &file2).unwrap();
+            w.finish().unwrap().finish_volumes().unwrap()
+        };
+        assert!(paths.len() >= 3);
+
+        // Open explicitly via open_volumes
+        let mut r1 = AnyArchiveReader::open_volumes(&paths[0], None).unwrap();
+        assert_eq!(r1.format(), ArchiveFormat::ArcMax);
+        assert_eq!(r1.entries().len(), 2);
+        assert_eq!(r1.verify_all().unwrap().0, 2);
+
+        // Open via open_file with .001 path
+        let mut r2 = AnyArchiveReader::open_file(&paths[0], None).unwrap();
+        let out_dir = root.join("extracted");
+        assert_eq!(r2.extract_to_dir(&out_dir, |_| {}).unwrap(), 2);
+        assert_eq!(std::fs::read(out_dir.join("one.txt")).unwrap(), file1);
+        assert_eq!(std::fs::read(out_dir.join("two.txt")).unwrap(), file2);
+
+        // Open via open_file with base path (`bundle.arc` auto-resolves `bundle.arc.001`)
+        let mut r3 = AnyArchiveReader::open_file(&base, None).unwrap();
+        assert_eq!(r3.verify_all().unwrap().0, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

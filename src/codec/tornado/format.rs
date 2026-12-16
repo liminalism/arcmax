@@ -90,17 +90,3 @@ impl TornadoHeader {
         Ok(())
     }
 }
-
-// ---- table kinds (used in LZ stream commands) ----
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableKind {
-    Diff2,
-    Diff4,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TornadoFrameKind {
-    Raw,
-    Lz,
-}

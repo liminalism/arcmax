@@ -37,7 +37,30 @@ pub fn compress(
 ) -> Result<u64> {
     let mut source = Vec::new();
     input.read_to_end(&mut source)?;
+    compress_owned(source, output, opts)
+}
 
+/// Zero-copy slice entry point used by `FreeArcWriter` when input is already in memory.
+pub(crate) fn compress_slice(
+    source: &[u8],
+    output: &mut dyn Write,
+    opts: &TornadoOptions,
+) -> Result<u64> {
+    let needs_table_scan = opts.find_tables
+        && opts.parser != ParserKind::Optimal
+        && matches!(opts.entropy, EntropyKind::Huffman | EntropyKind::Arithmetic);
+    if needs_table_scan {
+        compress_owned(source.to_vec(), output, opts)
+    } else {
+        compress_prepared(source, output, opts, &[])
+    }
+}
+
+fn compress_owned(
+    mut source: Vec<u8>,
+    output: &mut dyn Write,
+    opts: &TornadoOptions,
+) -> Result<u64> {
     // Detect numeric tables, apply delta transform in-place, record regions.
     // Optimal parser is incompatible with table preprocessing (matches FreeArc
     // OptimalParser::support_tables = FALSE).
@@ -49,8 +72,16 @@ pub fn compress(
     } else {
         Vec::new()
     };
+    compress_prepared(&source, output, opts, &tables)
+}
 
-    let mf = build_match_finder(opts);
+fn compress_prepared(
+    source: &[u8],
+    output: &mut dyn Write,
+    opts: &TornadoOptions,
+    tables: &[TableRegion],
+) -> Result<u64> {
+    let mf = build_match_finder(opts, source.len());
     let min_match = mf.min_match();
 
     let encoding = match opts.entropy {
@@ -70,7 +101,7 @@ pub fn compress(
     };
 
     output.write_all(&header.to_bytes())?;
-    let encoded = encode_lz_stream(&source, buffer_size, mf, opts, &tables)?;
+    let encoded = encode_lz_stream(source, buffer_size, mf, opts, tables)?;
     output.write_all(&encoded)?;
 
     Ok((TornadoHeader::SIZE + encoded.len()) as u64)
@@ -231,24 +262,27 @@ trait MatchFinder {
     fn find_best(&mut self, buf: &[u8], pos: usize, window: usize) -> Option<Match>;
     fn update(&mut self, buf: &[u8], pos: usize);
 
-    /// Return all valid matches at `pos`, sorted by increasing length.
+    /// Append all valid matches at `pos` into `out`, sorted by increasing length.
     /// `max_match` caps how far match_len extends — callers should pass the
     /// maximum length they will actually use to avoid O(n²) on repetitive data.
     /// The default delegates to `find_best`; override to expose all hash slots.
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
-        match self.find_best(buf, pos, window) {
-            Some(m) => {
-                let capped_len = m.len.min(max_match);
-                if capped_len >= self.min_match() {
-                    vec![Match {
-                        len: capped_len,
-                        dist: m.dist,
-                    }]
-                } else {
-                    vec![]
-                }
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        out: &mut Vec<Match>,
+    ) {
+        out.clear();
+        if let Some(m) = self.find_best(buf, pos, window) {
+            let capped_len = m.len.min(max_match);
+            if capped_len >= self.min_match() {
+                out.push(Match {
+                    len: capped_len,
+                    dist: m.dist,
+                });
             }
-            None => vec![],
         }
     }
 
@@ -353,8 +387,9 @@ struct SimpleHashMatcher {
 }
 
 impl SimpleHashMatcher {
-    fn new(hash_size: usize) -> Self {
-        let size = hash_size.next_power_of_two().max(16);
+    fn new(hash_size_bytes: usize) -> Self {
+        // hash_size_bytes is in bytes; each table entry is 4 bytes (u32).
+        let size = (hash_size_bytes / 4).next_power_of_two().max(16);
         let bits = size.trailing_zeros();
         Self {
             table: vec![u32::MAX; size],
@@ -478,14 +513,21 @@ impl MatchFinder for CachingMatchFinder {
         best
     }
 
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        matches: &mut Vec<Match>,
+    ) {
+        matches.clear();
         if pos + self.min_len > buf.len() {
-            return vec![];
+            return;
         }
         let h = self.hash(buf, pos);
         let row_start = h * self.row_width;
         let max_len = (buf.len() - pos).min(max_match);
-        let mut matches = Vec::with_capacity(self.row_width);
         for i in 0..self.row_width {
             let raw = self.table[row_start + i];
             if raw == u32::MAX {
@@ -505,7 +547,6 @@ impl MatchFinder for CachingMatchFinder {
             }
         }
         matches.sort_unstable_by_key(|m| m.len);
-        matches
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
@@ -595,14 +636,21 @@ impl MatchFinder for CycledCachingMatchFinder {
         best
     }
 
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        matches: &mut Vec<Match>,
+    ) {
+        matches.clear();
         if pos + self.min_len > buf.len() {
-            return vec![];
+            return;
         }
         let h = self.hash(buf, pos);
         let row_start = h * self.row_width;
         let max_len = (buf.len() - pos).min(max_match);
-        let mut matches = Vec::with_capacity(self.row_width);
         for i in 0..self.row_width {
             let raw = self.table[row_start + i];
             if raw == u32::MAX {
@@ -622,7 +670,6 @@ impl MatchFinder for CycledCachingMatchFinder {
             }
         }
         matches.sort_unstable_by_key(|m| m.len);
-        matches
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
@@ -654,16 +701,17 @@ struct BinaryTreeMatchFinder {
 }
 
 impl BinaryTreeMatchFinder {
-    fn new(hash_size: usize, dict_size: usize, max_depth: usize, min_len: usize) -> Self {
+    fn new(hash_size_bytes: usize, dict_size: usize, max_depth: usize, min_len: usize) -> Self {
         let dict_size = dict_size.next_power_of_two().max(16);
-        let hash_size = hash_size.next_power_of_two().max(16);
-        let bits = hash_size.trailing_zeros();
+        // hash_size_bytes is in bytes; each table entry is 4 bytes (u32).
+        let hash_entries = (hash_size_bytes / 4).next_power_of_two().max(16);
+        let bits = hash_entries.trailing_zeros();
         Self {
-            htable: vec![u32::MAX; hash_size],
+            htable: vec![u32::MAX; hash_entries],
             tree: vec![u32::MAX; 2 * dict_size],
             dict_mask: dict_size - 1,
             hash_shift: 32u32.saturating_sub(bits),
-            hash_mask: hash_size - 1,
+            hash_mask: hash_entries - 1,
             max_depth: max_depth.max(1),
             min_len,
         }
@@ -725,10 +773,7 @@ impl BinaryTreeMatchFinder {
 
             // Extend from the known common prefix (binary-tree invariant).
             let common = len0.min(len1);
-            let mut len = common;
-            while len < len_limit && buf[cand + len] == buf[pos + len] {
-                len += 1;
-            }
+            let len = common + match_len(buf, cand + common, pos + common, len_limit - common);
 
             if len >= min_len {
                 if best.map_or(true, |b: Match| len > b.len) && accept_len_dist(len, dist) {
@@ -758,17 +803,19 @@ impl BinaryTreeMatchFinder {
     }
 
     /// Like `find_and_insert` but collects every new-longest match found during
-    /// the walk.  Used by `find_all` for the optimal parser.
-    fn find_all_and_insert(
+    /// the walk into `matches`. Used by `find_all_into` for the optimal parser.
+    fn find_all_and_insert_into(
         &mut self,
         buf: &[u8],
         pos: usize,
         window: usize,
         max_match: usize,
-    ) -> Vec<Match> {
+        matches: &mut Vec<Match>,
+    ) {
+        matches.clear();
         let min_len = self.min_len;
         if pos + min_len > buf.len() {
-            return vec![];
+            return;
         }
         let len_limit = (buf.len() - pos).min(max_match);
 
@@ -783,7 +830,6 @@ impl BinaryTreeMatchFinder {
         let mut len0 = 0usize;
         let mut len1 = 0usize;
         let mut max_seen = min_len.saturating_sub(1);
-        let mut matches: Vec<Match> = Vec::new();
         let mut depth = self.max_depth;
 
         loop {
@@ -807,10 +853,7 @@ impl BinaryTreeMatchFinder {
             let pair_right = self.tree[cand_idx + 1];
 
             let common = len0.min(len1);
-            let mut len = common;
-            while len < len_limit && buf[cand + len] == buf[pos + len] {
-                len += 1;
-            }
+            let len = common + match_len(buf, cand + common, pos + common, len_limit - common);
 
             if len > max_seen && accept_len_dist(len, dist) {
                 matches.push(Match { len, dist });
@@ -834,8 +877,6 @@ impl BinaryTreeMatchFinder {
                 len0 = len;
             }
         }
-
-        matches
     }
 }
 
@@ -848,8 +889,15 @@ impl MatchFinder for BinaryTreeMatchFinder {
         self.find_and_insert(buf, pos, window)
     }
 
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
-        self.find_all_and_insert(buf, pos, window, max_match)
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        out: &mut Vec<Match>,
+    ) {
+        self.find_all_and_insert_into(buf, pos, window, max_match, out);
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
@@ -875,17 +923,18 @@ struct Hash3Mf {
 impl Hash3Mf {
     fn new(
         inner: Box<dyn MatchFinder>,
-        table_size: usize,
+        table_size_bytes: usize,
         row_width: usize,
         short_min: usize,
     ) -> Self {
         let rw = row_width.max(1);
-        let size = table_size.next_power_of_two().max(256);
-        let bits = size.trailing_zeros();
+        // table_size_bytes is in bytes; each entry is 4 bytes (u32).
+        let num_buckets = (table_size_bytes / 4 / rw).next_power_of_two().max(64);
+        let bits = num_buckets.trailing_zeros();
         Self {
             inner,
-            short_table: vec![u32::MAX; size * rw],
-            short_mask: size - 1,
+            short_table: vec![u32::MAX; num_buckets * rw],
+            short_mask: num_buckets - 1,
             short_shift: 32u32.saturating_sub(bits),
             short_min,
             row_width: rw,
@@ -927,20 +976,20 @@ impl Hash3Mf {
         best
     }
 
-    fn find_short_all(
+    fn append_short_all(
         &self,
         buf: &[u8],
         pos: usize,
         window: usize,
         max_match: usize,
-    ) -> Vec<Match> {
+        out: &mut Vec<Match>,
+    ) {
         if pos + 3 > buf.len() {
-            return vec![];
+            return;
         }
         let h = self.hash_short(buf, pos);
         let row_start = h * self.row_width;
         let max_len = (buf.len() - pos).min(max_match);
-        let mut out = Vec::with_capacity(self.row_width);
         for i in 0..self.row_width {
             let raw = self.short_table[row_start + i];
             if raw == u32::MAX {
@@ -959,7 +1008,6 @@ impl Hash3Mf {
                 out.push(Match { len, dist });
             }
         }
-        out
     }
 
     fn update_short(&mut self, buf: &[u8], pos: usize) {
@@ -991,11 +1039,17 @@ impl MatchFinder for Hash3Mf {
         }
     }
 
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
-        let mut matches = self.inner.find_all(buf, pos, window, max_match);
-        matches.extend(self.find_short_all(buf, pos, window, max_match));
-        matches.sort_unstable_by_key(|m| m.len);
-        matches
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        out: &mut Vec<Match>,
+    ) {
+        self.inner.find_all_into(buf, pos, window, max_match, out);
+        self.append_short_all(buf, pos, window, max_match, out);
+        out.sort_unstable_by_key(|m| m.len);
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
@@ -1032,8 +1086,15 @@ impl MatchFinder for SteppedMf {
         self.inner.find_best(buf, pos, window)
     }
 
-    fn find_all(&mut self, buf: &[u8], pos: usize, window: usize, max_match: usize) -> Vec<Match> {
-        self.inner.find_all(buf, pos, window, max_match)
+    fn find_all_into(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        window: usize,
+        max_match: usize,
+        out: &mut Vec<Match>,
+    ) {
+        self.inner.find_all_into(buf, pos, window, max_match, out);
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
@@ -1054,8 +1115,14 @@ impl MatchFinder for SteppedMf {
 
 // ── Match finder construction ─────────────────────────────────────────────────
 
-fn build_match_finder(opts: &TornadoOptions) -> Box<dyn MatchFinder> {
-    let hash_size = opts.hash_size.next_power_of_two().max(16);
+fn build_match_finder(opts: &TornadoOptions, input_len: usize) -> Box<dyn MatchFinder> {
+    // Clamp hash and binary-tree sizes to the actual input length so small/medium
+    // blocks don't allocate hundreds of MiB of empty hash/tree slots.
+    let hash_cap_bytes = input_len
+        .saturating_mul(4)
+        .next_power_of_two()
+        .max(4096);
+    let hash_size = opts.hash_size.min(hash_cap_bytes).next_power_of_two().max(64);
     let row_width = opts.hash_row_width.max(1);
 
     let base: Box<dyn MatchFinder> = match opts.match_finder {
@@ -1069,17 +1136,29 @@ fn build_match_finder(opts: &TornadoOptions) -> Box<dyn MatchFinder> {
             cycled: true,
         } => Box::new(CycledCachingMatchFinder::new(hash_size, row_width, min_len)),
         MatchFinderKind::BinaryTree { min_len } => {
-            let dict_size = opts.buffer_size.next_power_of_two().max(16);
+            let effective_dict = opts
+                .buffer_size
+                .min(input_len.max(16))
+                .next_power_of_two()
+                .max(16);
             Box::new(BinaryTreeMatchFinder::new(
                 hash_size,
-                dict_size,
+                effective_dict,
                 opts.fast_bytes,
                 min_len,
             ))
         }
     };
 
-    let aux_size = opts.aux_hash_size.next_power_of_two().max(256);
+    let aux_cap_bytes = input_len
+        .saturating_mul(8)
+        .next_power_of_two()
+        .max(4096);
+    let aux_size = opts
+        .aux_hash_size
+        .min(aux_cap_bytes)
+        .next_power_of_two()
+        .max(1024);
     let aux_rw = opts.aux_hash_row_width.max(1);
     let mf: Box<dyn MatchFinder> = match opts.hash3_mode {
         Hash3Mode::Disabled => base,
@@ -1098,9 +1177,14 @@ fn build_match_finder(opts: &TornadoOptions) -> Box<dyn MatchFinder> {
 
 // ── Shared utilities ──────────────────────────────────────────────────────────
 
-#[inline]
+#[inline(always)]
 fn read_u32_le(buf: &[u8], pos: usize) -> u32 {
     u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+fn read_u64_le(buf: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap())
 }
 
 #[inline]
@@ -1117,8 +1201,12 @@ fn accept_len_dist(len: usize, dist: usize) -> bool {
 #[inline]
 fn match_len(buf: &[u8], a: usize, b: usize, max_len: usize) -> usize {
     let mut len = 0usize;
-    while len + 4 <= max_len && read_u32_le(buf, a + len) == read_u32_le(buf, b + len) {
-        len += 4;
+    while len + 8 <= max_len {
+        let diff = read_u64_le(buf, a + len) ^ read_u64_le(buf, b + len);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() as usize >> 3);
+        }
+        len += 8;
     }
     while len < max_len && buf[a + len] == buf[b + len] {
         len += 1;
@@ -1140,17 +1228,21 @@ fn find_vle_code(value: u32, base: &[u32], extra: &[u32]) -> Option<(usize, u32)
     None
 }
 
-/// Static price estimate for a match, in bits, using the Huffman VLE tables.
-/// Used by the optimal parser DP; does not need to be exact, only monotone.
-fn match_price_static(raw_len: u32, dist: usize) -> u32 {
+#[inline(always)]
+fn dc_extra_bits(dist: usize) -> u32 {
     let dist0 = dist.saturating_sub(1) as u32;
-    let lcode = find_vle_code(raw_len, &LC2_BASE, &LC2_EXTRA)
-        .map(|(c, _)| c)
-        .unwrap_or(LC2_BASE.len() - 1);
     let dcode = find_vle_code(dist0, &DC_BASE, &DC_EXTRA)
         .map(|(c, _)| c)
         .unwrap_or(DC_BASE.len() - 1);
-    9 + LC2_EXTRA[lcode] + DC_EXTRA[dcode]
+    DC_EXTRA[dcode]
+}
+
+#[inline(always)]
+fn lc2_extra_bits(raw_len: u32) -> u32 {
+    let lcode = find_vle_code(raw_len, &LC2_BASE, &LC2_EXTRA)
+        .map(|(c, _)| c)
+        .unwrap_or(LC2_BASE.len() - 1);
+    LC2_EXTRA[lcode]
 }
 
 /// Forward DP optimal parser: processes input in OPTIMAL_WINDOW blocks,
@@ -1167,6 +1259,19 @@ fn run_encode_optimal<C: LzTokenCoder>(
 ) -> Result<Vec<u8>> {
     const MAX_P: u32 = u32::MAX / 2;
 
+    // Precompute LC2 extra-bit cost LUT for dense DP lengths (0..=fast_bytes).
+    let mut lc2_lut = vec![0u32; fast_bytes + 1];
+    for (raw, slot) in lc2_lut.iter_mut().enumerate() {
+        *slot = lc2_extra_bits(raw as u32);
+    }
+
+    // Reuse DP scratch buffers across all 32 KiB windows (zero per-block reallocations).
+    let init_cap = input.len().min(OPTIMAL_WINDOW) + 1;
+    let mut prices = vec![MAX_P; init_cap];
+    let mut arrivals: Vec<(u32, u32)> = vec![(1, 0); init_cap];
+    let mut candidates: Vec<Match> = Vec::with_capacity(64);
+    let mut path: Vec<(u32, u32)> = Vec::with_capacity(init_cap / 2);
+
     let mut global_pos = 0usize;
     let mut table_idx = 0usize;
 
@@ -1175,26 +1280,16 @@ fn run_encode_optimal<C: LzTokenCoder>(
         let block_end = (block_start + OPTIMAL_WINDOW).min(input.len());
         let block_len = block_end - block_start;
 
-        // prices[i] = minimum bit cost to encode the first (block_start + i) bytes.
-        let mut prices = vec![MAX_P; block_len + 1];
-        // arrivals[i] = (len, dist) of the token that achieves prices[i].
-        // dist==0 means literal.
-        let mut arrivals: Vec<(usize, usize)> = vec![(1, 0); block_len + 1];
+        prices[..=block_len].fill(MAX_P);
+        arrivals[..=block_len].fill((1, 0));
         prices[0] = 0;
 
-        // ── Forward DP pass ───────────────────────────────────────────────────
-        // `silence` mirrors the C++ FreeArc OptimalParser silence optimization:
-        // after finding a match of length > fast_bytes, skip evaluating interior
-        // positions (they're covered by the long match's endpoint price).  This
-        // keeps the forward pass O(n * fast_bytes) rather than O(n²) on data
-        // with very long matches.
         let mut silence = block_start;
 
         for p in block_start..block_end {
             let src = p - block_start;
 
             if p < silence {
-                // Inside the silent range — only advance the match finder.
                 mf.update(input, p);
                 continue;
             }
@@ -1212,39 +1307,34 @@ fn run_encode_optimal<C: LzTokenCoder>(
                 arrivals[src + 1] = (1, 0);
             }
 
-            // Find all match candidates; cap at block boundary to avoid cross-block
-            // issues.  The silence check above ensures this is called O(n / fast_bytes)
-            // times on highly repetitive input, keeping match_len compute O(n) total.
             let max_match = block_end - p;
-            let candidates = mf.find_all(input, p, window_size, max_match);
+            mf.find_all_into(input, p, window_size, max_match, &mut candidates);
 
             let mut max_found = 0usize;
             for m in &candidates {
                 let max_l = m.len;
-                // Dense evaluation for short/medium lengths (O(fast_bytes) per match).
+                let base_price = cur_price + 9 + dc_extra_bits(m.dist);
+                let dist_u32 = m.dist as u32;
                 let dense_end = max_l.min(fast_bytes);
                 for l in min_match..=dense_end {
-                    let mp = cur_price + match_price_static((l - min_match) as u32, m.dist);
+                    let mp = base_price + lc2_lut[l - min_match];
                     let dst = src + l;
                     if dst <= block_len && mp < prices[dst] {
                         prices[dst] = mp;
-                        arrivals[dst] = (l, m.dist);
+                        arrivals[dst] = (l as u32, dist_u32);
                     }
                 }
-                // Also price the full match endpoint so long matches remain reachable.
                 if max_l > fast_bytes {
-                    let mp = cur_price + match_price_static((max_l - min_match) as u32, m.dist);
+                    let mp = base_price + lc2_extra_bits((max_l - min_match) as u32);
                     let dst = src + max_l;
                     if dst <= block_len && mp < prices[dst] {
                         prices[dst] = mp;
-                        arrivals[dst] = (max_l, m.dist);
+                        arrivals[dst] = (max_l as u32, dist_u32);
                     }
                     max_found = max_found.max(max_l);
                 }
             }
 
-            // Silence the range [p+1, p+max_found-1]: their prices were set by the
-            // long match evaluation above; no need to re-evaluate them individually.
             if max_found > fast_bytes {
                 silence = p + max_found;
             }
@@ -1253,18 +1343,20 @@ fn run_encode_optimal<C: LzTokenCoder>(
         }
 
         // ── Path reconstruction: trace back from block_end to block_start ─────
-        let mut path: Vec<(usize, usize)> = Vec::new();
+        path.clear();
         let mut i = block_len;
         while i > 0 {
             let (len, dist) = arrivals[i];
             path.push((len, dist));
-            i -= len;
+            i -= len as usize;
         }
         path.reverse();
 
         // ── Emit tokens in forward order ──────────────────────────────────────
         let mut emit_pos = block_start;
-        for (len, dist) in path {
+        for &(len, dist) in &path {
+            let len = len as usize;
+            let dist = dist as usize;
             while table_idx < tables.len() && tables[table_idx].start == emit_pos {
                 let t = &tables[table_idx];
                 coder.encode_table(t.n, t.items)?;

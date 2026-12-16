@@ -3,15 +3,15 @@
 //! Answers: "Where (if anywhere) do ARC's specialized codecs beat LZMA2-Ultra
 //! in compression ratio, encode speed, or decode speed?"
 //!
-//! Run in release mode (with `--features bsc` to include libbsc BWT+QLFC):
+//! Run in release mode:
 //! ```powershell
-//! cargo test --release --features bsc --test arc_vs_lzma2_bench -- --ignored --nocapture
+//! cargo test --release --test arc_vs_lzma2_bench -- --ignored --nocapture
 //! ```
 //!
 //! Optional: benchmark any custom file or folder directly:
 //! ```powershell
 //! $env:ARCMAX_BENCH_PATH="C:\path\to\file_or_folder"
-//! cargo test --release --features bsc --test arc_vs_lzma2_bench custom_path -- --ignored --nocapture
+//! cargo test --release --test arc_vs_lzma2_bench custom_path -- --ignored --nocapture
 //! ```
 
 use std::fs;
@@ -33,10 +33,6 @@ use arcmax::codec::zstd::ZstdOptions;
 use arcmax::method::pipeline::CodecPipeline;
 use arcmax::method::Method;
 use arcmax::srep::{HashKind, OutputMode, SrepConfig};
-use walkdir::WalkDir;
-
-#[cfg(feature = "bsc")]
-use arcmax::codec::BscOptions;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -74,6 +70,7 @@ fn ppmd_h(order: u8, mem_mib: usize) -> Method {
         order,
         memory_size: mem_mib * 1024 * 1024,
         variant: PpmdVariant::H,
+        ..PpmdOptions::default()
     })
 }
 
@@ -103,11 +100,6 @@ fn rep_big(block_mib: usize) -> Method {
         min_match_len: 512,
         ..RepOptions::default()
     })
-}
-
-#[cfg(feature = "bsc")]
-fn bsc_default() -> Method {
-    Method::Bsc(BscOptions::default())
 }
 
 fn run_method(label: &str, method: Method, data: &[u8]) -> BenchRow {
@@ -272,20 +264,18 @@ fn print_table(title: &str, data: &[u8], rows: &[BenchRow]) {
     }
 }
 
-fn collect_files(roots: &[&str], exts: &[&str], max_bytes: usize) -> Vec<u8> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        let p = Path::new(root);
-        if !p.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(p).sort_by_file_name().into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+fn walk_dir_sorted(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            walk_dir_sorted(&path, exts, out);
+        } else if path.is_file() {
             if !exts.is_empty() {
-                let ok_ext = entry
-                    .path()
+                let ok_ext = path
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -294,7 +284,22 @@ fn collect_files(roots: &[&str], exts: &[&str], max_bytes: usize) -> Vec<u8> {
                     continue;
                 }
             }
-            paths.push(entry.into_path());
+            out.push(path);
+        }
+    }
+}
+
+fn collect_files(roots: &[&str], exts: &[&str], max_bytes: usize) -> Vec<u8> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let p = Path::new(root);
+        if !p.exists() {
+            continue;
+        }
+        if p.is_file() {
+            paths.push(p.to_path_buf());
+        } else {
+            walk_dir_sorted(p, exts, &mut paths);
         }
     }
     let mut out = Vec::new();
@@ -380,7 +385,7 @@ fn synth_incompressible(bytes: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "comprehensive ARC vs LZMA2 benchmark; run with --release --features bsc -- --ignored --nocapture"]
+#[ignore = "comprehensive ARC vs LZMA2 benchmark; run with --release -- --ignored --nocapture"]
 fn arc_specialty_vs_lzma2_matrix() {
     // ------------------------------------------------------------------------
     // 1. English Prose / Markdown Docs (~1.84 MiB)
@@ -414,8 +419,6 @@ fn arc_specialty_vs_lzma2_matrix() {
                 &prose,
             ),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method("bsc (BWT+LZP+QLFC)", bsc_default(), &prose));
         if let Some(r) = run_7z_ultra(&prose, "prose") {
             rows.push(r);
         }
@@ -444,8 +447,6 @@ fn arc_specialty_vs_lzma2_matrix() {
                 &code,
             ),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method("bsc (BWT+LZP+QLFC)", bsc_default(), &code));
         if let Some(r) = run_7z_ultra(&code, "code") {
             rows.push(r);
         }
@@ -486,8 +487,6 @@ fn arc_specialty_vs_lzma2_matrix() {
             ),
             run_method("ppmd:o8:64M", ppmd_h(8, 64), &exe_data),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method("bsc (BWT+LZP+QLFC)", bsc_default(), &exe_data));
         if let Some(r) = run_7z_ultra(&exe_data, "exe") {
             rows.push(r);
         }
@@ -519,8 +518,6 @@ fn arc_specialty_vs_lzma2_matrix() {
                 &sqlite,
             ),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method("bsc (BWT+LZP+QLFC)", bsc_default(), &sqlite));
         if let Some(r) = run_7z_ultra(&sqlite, "sqlite") {
             rows.push(r);
         }
@@ -610,12 +607,6 @@ fn arc_specialty_vs_lzma2_matrix() {
                 &pcm,
             ),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method(
-            "lpc(audio)+bsc",
-            Method::Pipeline(vec![Method::Lpc(LpcOptions::default()), bsc_default()]),
-            &pcm,
-        ));
         if let Some(r) = run_7z_ultra(&pcm, "pcm") {
             rows.push(r);
         }
@@ -647,18 +638,6 @@ fn arc_specialty_vs_lzma2_matrix() {
                 &floats,
             ),
         ];
-        #[cfg(feature = "bsc")]
-        rows.push(run_method(
-            "float_xor+bsc",
-            Method::Pipeline(vec![
-                Method::FloatXor(FloatXorOptions {
-                    precision: FloatPrecision::F32,
-                    stride: 4,
-                }),
-                bsc_default(),
-            ]),
-            &floats,
-        ));
         if let Some(r) = run_7z_ultra(&floats, "floats") {
             rows.push(r);
         }
@@ -720,8 +699,6 @@ fn custom_path() {
             &data,
         ),
     ];
-    #[cfg(feature = "bsc")]
-    rows.push(run_method("bsc (BWT+LZP+QLFC)", bsc_default(), &data));
     if let Some(r) = run_7z_ultra(&data, "custom") {
         rows.push(r);
     }

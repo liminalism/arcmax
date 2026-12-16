@@ -14,10 +14,12 @@ use crate::error::{ArcError, Result};
 pub const STREAM_MAGIC: &[u8; 8] = b"ARCMAX\x01\x00";
 pub const BLOCK_MAGIC: &[u8; 4] = b"AMXB";
 pub const LOCATOR_MAGIC: &[u8; 4] = b"AMXL";
+pub const RECOVERY_MAGIC: &[u8; 4] = b"AMXR";
 
 pub const LOCATOR_SIZE: usize = 16;
 pub const FOOTER_SIZE: usize = 64;
 
+#[allow(dead_code)]
 pub const FLAG_ENCRYPTED: u8 = 0b0000_0001;
 pub const FLAG_RECOVERY: u8 = 0b0000_0010;
 
@@ -72,7 +74,7 @@ pub struct Footer {
 }
 
 impl Footer {
-    pub fn serialize(&self, out: &mut impl Write) -> Result<()> {
+    pub fn to_bytes(&self) -> [u8; FOOTER_SIZE] {
         let mut buf = [0u8; FOOTER_SIZE];
         buf[0] = self.version;
         buf[1] = self.flags;
@@ -84,6 +86,11 @@ impl Footer {
         buf[26..42].copy_from_slice(&self.cd_checksum);
         buf[42..50].copy_from_slice(&self.created_at.to_le_bytes());
         // bytes 50..64 stay zero (padding)
+        buf
+    }
+
+    pub fn serialize(&self, out: &mut impl Write) -> Result<()> {
+        let buf = self.to_bytes();
         out.write_all(&buf)?;
         Ok(())
     }
@@ -196,6 +203,7 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
+    #[allow(dead_code)]
     pub fn serialized_size(&self) -> usize {
         4 + 4 + 2 + self.method.len() + 8 + 8 + 4
     }

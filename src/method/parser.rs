@@ -10,12 +10,14 @@ use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
 use crate::codec::lzp::LzpOptions;
-use crate::codec::ppmd::PpmdOptions;
+use crate::codec::mm::MmOptions;
+use crate::codec::ppmd::{PpmdOptions, PpmdRestoreMethod, PpmdVariant};
 use crate::codec::rep::RepOptions;
 use crate::codec::snappy::SnappyOptions;
 use crate::codec::tornado::TornadoOptions;
+use crate::codec::tta::TtaOptions;
 use crate::codec::zstd::ZstdOptions;
-use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions};
+use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions, KdfAlgorithm};
 use crate::error::ArcError;
 use crate::method::ast::{BlockedOptions, Method};
 use crate::srep::SrepConfig;
@@ -82,7 +84,15 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "lzma" => parse_lzma(false, &params),
         "lzma2" => parse_lzma(true, &params),
         "lz4" => Ok(Method::Lz4(Lz4Options::default())),
-        "ppmd" | "ppmdh" | "ppmd7" => parse_ppmd(&params),
+        "ppmd" | "ppmdi" | "ppmdi1" => parse_ppmd(PpmdVariant::I, &params),
+        "ppmdh" | "ppmd7a" => parse_ppmd(PpmdVariant::H, &params),
+        "ppmd7" => parse_ppmd(PpmdVariant::Seven, &params),
+        "ppmd8" => parse_ppmd(PpmdVariant::Eight, &params),
+        "ppmdj" => parse_ppmd(PpmdVariant::J, &params),
+        "rar3ppmd" | "ppmdrar3" | "ppmd-rar3" => parse_ppmd(PpmdVariant::Rar3, &params),
+        "ppmdg" => parse_ppmd(PpmdVariant::G, &params),
+        "mm" => parse_mm(&params),
+        "tta" => parse_tta(&params),
         "delta" => parse_delta(&params),
         "exe" | "bcj" | "bcj_x86" | "bcj-x86" | "x86" => Ok(Method::BcjX86(BcjX86Options)),
         "dispack" => Ok(Method::Dispack(DispackOptions::default())),
@@ -101,15 +111,17 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "floatxor" | "float-xor" | "float_xor" => parse_floatxor(&params),
         "lpc" => parse_lpc(&params),
         "encrypt" | "encryption" => parse_encryption(&name, &params),
-        #[cfg(feature = "bsc")]
-        "bsc" => Ok(Method::Bsc(crate::codec::BscOptions::default())),
         _ => Err(ArcError::InvalidMethod(format!("unknown method: {stage}"))),
     }
 }
 
-// Returns true for names that look like cipher specifications ("aes…", "blowfish…").
+// Returns true for names that look like cipher specifications
+// ("aes…", "blowfish…", "twofish…", "serpent…").
 fn is_cipher_name(name: &str) -> bool {
-    name.starts_with("aes") || name.starts_with("blowfish")
+    name.starts_with("aes")
+        || name.starts_with("blowfish")
+        || name.starts_with("twofish")
+        || name.starts_with("serpent")
 }
 
 fn parse_lzma(lzma2: bool, params: &[&str]) -> Result<Method, ArcError> {
@@ -272,8 +284,8 @@ fn parse_dict(params: &[&str]) -> Result<Method, ArcError> {
     Ok(Method::Dict(options))
 }
 
-fn parse_encryption(name: &str, _params: &[&str]) -> Result<Method, ArcError> {
-    // Name may embed the mode: "blowfish-448/ctr", "aes-256/cfb".
+fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
+    // Name may embed the mode: "blowfish-448/ctr", "aes-256/cfb", "twofish-256/ctr", "serpent-128/cfb".
     let (cipher_part, mode_part) = match name.find('/') {
         Some(pos) => (&name[..pos], Some(&name[pos + 1..])),
         None => (name, None),
@@ -281,7 +293,15 @@ fn parse_encryption(name: &str, _params: &[&str]) -> Result<Method, ArcError> {
 
     let cipher = match cipher_part {
         "aes" | "aes-256" | "encrypt" | "encryption" => CipherAlgorithm::Aes256,
+        "aes-128" => CipherAlgorithm::Aes128,
+        "aes-192" => CipherAlgorithm::Aes192,
         "blowfish" | "blowfish-448" => CipherAlgorithm::Blowfish448,
+        "twofish" | "twofish-256" => CipherAlgorithm::Twofish256,
+        "twofish-128" => CipherAlgorithm::Twofish128,
+        "twofish-192" => CipherAlgorithm::Twofish192,
+        "serpent" | "serpent-256" => CipherAlgorithm::Serpent256,
+        "serpent-128" => CipherAlgorithm::Serpent128,
+        "serpent-192" => CipherAlgorithm::Serpent192,
         _ => {
             return Err(ArcError::InvalidMethod(format!(
                 "unknown cipher: {cipher_part}"
@@ -299,11 +319,86 @@ fn parse_encryption(name: &str, _params: &[&str]) -> Result<Method, ArcError> {
         }
     };
 
-    Ok(Method::Encryption(EncryptionOptions {
+    let mut options = EncryptionOptions {
         cipher,
         mode,
         ..EncryptionOptions::default()
-    }))
+    };
+    let mut saw_iterations = false;
+
+    for param in params {
+        let lower = param.to_ascii_lowercase();
+        if let Some(kdf_name) = lower.strip_prefix("kdf=") {
+            options.kdf = match kdf_name {
+                "pbkdf2" => KdfAlgorithm::Pbkdf2,
+                "argon2id" | "argon2" => KdfAlgorithm::Argon2id,
+                _ => {
+                    return Err(ArcError::InvalidMethod(format!(
+                        "unknown KDF algorithm: {param}"
+                    )))
+                }
+            };
+        } else if lower == "pbkdf2" {
+            options.kdf = KdfAlgorithm::Pbkdf2;
+        } else if lower == "argon2id" || lower == "argon2" {
+            options.kdf = KdfAlgorithm::Argon2id;
+        } else if let Some(v) = lower.strip_prefix('n') {
+            options.iterations = v.parse::<u32>().map_err(|_| {
+                ArcError::InvalidMethod(format!("invalid encryption iterations: {param}"))
+            })?;
+            saw_iterations = true;
+        } else if let Some(v) = lower.strip_prefix('r') {
+            options.rounds = v.parse::<u32>().map_err(|_| {
+                ArcError::InvalidMethod(format!("invalid encryption rounds: {param}"))
+            })?;
+        } else if let Some(v) = lower.strip_prefix('s') {
+            options.salt = decode_hex(v, param)?;
+        } else if let Some(v) = lower.strip_prefix('i') {
+            options.iv = decode_hex(v, param)?;
+        } else if lower == "c" {
+            options.fixed_hex = true;
+        } else if let Some(v) = lower.strip_prefix('c') {
+            options.verification_code = decode_hex(v, param)?;
+        } else if lower == "f" {
+            options.fixed_hex = true;
+        } else if let Some(v) = lower.strip_prefix('f') {
+            options.fixed_hex = match v {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => {
+                    return Err(ArcError::InvalidMethod(format!(
+                        "invalid encryption fixed_hex flag: {param}"
+                    )))
+                }
+            };
+        } else {
+            return Err(ArcError::InvalidMethod(format!(
+                "unknown encryption parameter: {param}"
+            )));
+        }
+    }
+
+    if options.kdf == KdfAlgorithm::Argon2id && !saw_iterations {
+        options.iterations = 3;
+    }
+
+    Ok(Method::Encryption(options))
+}
+
+fn decode_hex(hex: &str, original: &str) -> Result<Vec<u8>, ArcError> {
+    if hex.len() % 2 != 0 {
+        return Err(ArcError::InvalidMethod(format!(
+            "odd-length hex parameter: {original}"
+        )));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for i in (0..hex.len()).step_by(2) {
+        let byte = u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
+            ArcError::InvalidMethod(format!("invalid hex parameter: {original}"))
+        })?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 fn parse_tornado(params: &[&str]) -> Result<Method, ArcError> {
@@ -341,23 +436,141 @@ fn parse_grzip(params: &[&str]) -> Result<Method, ArcError> {
     Ok(Method::Grzip(GrzipOptions { mode }))
 }
 
-fn parse_ppmd(params: &[&str]) -> Result<Method, ArcError> {
-    let mut options = PpmdOptions::default();
+fn parse_ppmd(variant: PpmdVariant, params: &[&str]) -> Result<Method, ArcError> {
+    let mut options = PpmdOptions {
+        variant,
+        ..PpmdOptions::default()
+    };
     for param in params {
-        if let Some(value) = param.strip_prefix('o') {
+        let lower = param.to_ascii_lowercase();
+        if lower == "r" || lower == "r1" {
+            options.restore_method = PpmdRestoreMethod::CutOff;
+        } else if lower == "r0" {
+            options.restore_method = PpmdRestoreMethod::Restart;
+        } else if lower == "r2" {
+            options.restore_method = PpmdRestoreMethod::Freeze;
+        } else if let Some(value) = lower.strip_prefix('r') {
+            let code = value.parse::<u8>().map_err(|_| {
+                ArcError::InvalidMethod(format!("invalid PPMD restore method: {param}"))
+            })?;
+            options.restore_method = PpmdRestoreMethod::try_from(code)?;
+        } else if let Some(value) = lower.strip_prefix("mem") {
+            options.memory_size = parse_size(value)?;
+        } else if let Some(value) = lower.strip_prefix('m') {
+            options.memory_size = parse_size(value)?;
+        } else if let Some(value) = lower.strip_prefix('o') {
             options.order = value
                 .parse::<u8>()
                 .map_err(|_| ArcError::InvalidMethod(format!("invalid PPMD order: {param}")))?;
-        } else if let Some(value) = param.strip_prefix("mem") {
-            options.memory_size = parse_size(value)?;
-        } else if let Ok(order) = param.parse::<u8>() {
+        } else if let Some(value) = lower.strip_prefix('c') {
+            // Optional FreeArc chunk-size hint (validated as size, ignored by codec).
+            let _ = parse_size(value)?;
+        } else if let Ok(order) = lower.parse::<u8>() {
             options.order = order;
         } else {
-            options.memory_size = parse_size(param)?;
+            options.memory_size = parse_size(&lower)?;
         }
     }
     options.validate()?;
     Ok(Method::Ppmd(options))
+}
+
+fn parse_mm(params: &[&str]) -> Result<Method, ArcError> {
+    let mut options = MmOptions::default();
+    for param in params {
+        let lower = param.to_ascii_lowercase();
+        if lower == "d" || lower == "d1" {
+            options.skip_header = true;
+        } else if lower == "d0" {
+            options.skip_header = false;
+        } else if lower == "f" || lower == "f1" {
+            options.is_float = true;
+        } else if lower == "f0" {
+            options.is_float = false;
+        } else if lower == "r" {
+            options.reorder = 1;
+        } else if let Some(v) = lower.strip_prefix('r') {
+            options.reorder = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM reorder: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('c') {
+            options.num_chan = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM channels: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('w') {
+            options.word_size = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM word_size: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('o') {
+            options.offset = parse_size_u32(v)?;
+        } else if let Some(v) = lower.strip_prefix('m') {
+            options.mode = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM mode: {param}")))?;
+        } else if let Ok(mode) = lower.parse::<u8>() {
+            options.mode = mode;
+        } else {
+            return Err(ArcError::InvalidMethod(format!(
+                "unknown MM parameter: {param}"
+            )));
+        }
+    }
+    Ok(Method::Mm(options))
+}
+
+fn parse_tta(params: &[&str]) -> Result<Method, ArcError> {
+    let mut options = TtaOptions::default();
+    for param in params {
+        let lower = param.to_ascii_lowercase();
+        if lower == "d" || lower == "d1" {
+            options.skip_header = true;
+        } else if lower == "d0" {
+            options.skip_header = false;
+        } else if lower == "f" || lower == "f1" {
+            options.is_float = true;
+        } else if lower == "f0" {
+            options.is_float = false;
+        } else if lower == "r" {
+            options.raw_data = 1;
+        } else if let Some(v) = lower.strip_prefix('r') {
+            options.raw_data = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA raw_data: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('c') {
+            options.num_chan = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA channels: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('w') {
+            options.word_size = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA word_size: {param}")))?;
+        } else if let Some(v) = lower.strip_prefix('o') {
+            options.offset = parse_size_u32(v)?;
+        } else if let Some(v) = lower.strip_prefix('m') {
+            options.level = v
+                .parse::<u8>()
+                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA level: {param}")))?;
+        } else if let Ok(level) = lower.parse::<u8>() {
+            options.level = level;
+        } else {
+            return Err(ArcError::InvalidMethod(format!(
+                "unknown TTA parameter: {param}"
+            )));
+        }
+    }
+    if options.level > 3 {
+        return Err(ArcError::InvalidMethod(format!(
+            "TTA level must be 0..=3, got {}",
+            options.level
+        )));
+    }
+    if options.raw_data > 1 {
+        return Err(ArcError::InvalidMethod(format!(
+            "TTA raw_data must be 0..=1, got {}",
+            options.raw_data
+        )));
+    }
+    Ok(Method::Tta(options))
 }
 
 fn parse_delta(params: &[&str]) -> Result<Method, ArcError> {
@@ -377,23 +590,51 @@ fn parse_delta(params: &[&str]) -> Result<Method, ArcError> {
 fn parse_blocked(params: &[&str]) -> Result<Method, ArcError> {
     let mut block_size = 16 * 1024 * 1024;
     let mut threads = 1usize;
-    let mut inner = Method::Store;
+    let mut min_compress_ratio = None;
+    let mut inner_start = params.len();
 
-    for param in params {
-        if let Some(value) = param.strip_prefix('b') {
-            block_size = parse_size(value)?;
-        } else if let Some(value) = param.strip_prefix('t') {
-            threads = parse_usize(value, param)?;
-        } else {
-            inner = Method::from_str(param)?;
+    for (idx, param) in params.iter().enumerate() {
+        let lower = param.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix('b') {
+            if let Ok(sz) = parse_size(value) {
+                block_size = sz;
+                continue;
+            }
+        } else if let Some(value) = lower.strip_prefix('t') {
+            if let Ok(t) = parse_usize(value, param) {
+                threads = t;
+                continue;
+            }
+        } else if let Some(value) = lower.strip_prefix('r') {
+            if let Ok(r) = value.parse::<u8>() {
+                min_compress_ratio = Some(r);
+                continue;
+            }
+        } else if let Some(value) = lower.strip_prefix('i') {
+            if value.parse::<usize>().is_ok() {
+                continue;
+            }
+        } else if let Some(value) = lower.strip_prefix('c') {
+            if parse_size(value).is_ok() {
+                continue;
+            }
         }
+        inner_start = idx;
+        break;
     }
+
+    let inner = if inner_start < params.len() {
+        let inner_str = params[inner_start..].join(":");
+        Method::from_str(&inner_str)?
+    } else {
+        Method::Store
+    };
 
     Ok(Method::Blocked(BlockedOptions {
         inner: Box::new(inner),
         block_size,
         threads,
-        min_compress_ratio: None,
+        min_compress_ratio,
     }))
 }
 
@@ -586,6 +827,43 @@ mod tests {
                 assert_eq!(options.nice_len, Some(273));
             }
             other => panic!("expected lzma method, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_argon2id_default_and_explicit_iterations() {
+        match Method::from_str("aes-256/ctr:kdf=argon2id").expect("parse argon2id default") {
+            Method::Encryption(opts) => {
+                assert_eq!(opts.kdf, KdfAlgorithm::Argon2id);
+                assert_eq!(opts.iterations, 3);
+            }
+            other => panic!("expected encryption method, got {other:?}"),
+        }
+
+        match Method::from_str("aes-256/ctr:kdf=argon2id:n7").expect("parse argon2id explicit") {
+            Method::Encryption(opts) => {
+                assert_eq!(opts.kdf, KdfAlgorithm::Argon2id);
+                assert_eq!(opts.iterations, 7);
+            }
+            other => panic!("expected encryption method, got {other:?}"),
+        }
+
+        match Method::from_str("aes-256/ctr:n5:kdf=argon2id")
+            .expect("parse argon2id explicit before kdf")
+        {
+            Method::Encryption(opts) => {
+                assert_eq!(opts.kdf, KdfAlgorithm::Argon2id);
+                assert_eq!(opts.iterations, 5);
+            }
+            other => panic!("expected encryption method, got {other:?}"),
+        }
+
+        match Method::from_str("aes-256/ctr").expect("parse pbkdf2 default") {
+            Method::Encryption(opts) => {
+                assert_eq!(opts.kdf, KdfAlgorithm::Pbkdf2);
+                assert_eq!(opts.iterations, 1000);
+            }
+            other => panic!("expected encryption method, got {other:?}"),
         }
     }
 }

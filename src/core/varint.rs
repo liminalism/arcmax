@@ -109,17 +109,3 @@ pub fn decode_varint(data: &[u8]) -> Result<(u64, usize)> {
 
     Ok((value, consumed))
 }
-
-/// Write a varint to a writer
-pub fn write_varint<W: std::io::Write>(writer: &mut W, value: u64) -> std::io::Result<usize> {
-    let encoded = encode_varint(value);
-    writer.write_all(&encoded)?;
-    Ok(encoded.len())
-}
-
-/// Write a null-terminated string
-pub fn write_cstring<W: std::io::Write>(writer: &mut W, s: &str) -> std::io::Result<usize> {
-    writer.write_all(s.as_bytes())?;
-    writer.write_all(&[0])?;
-    Ok(s.len() + 1)
-}

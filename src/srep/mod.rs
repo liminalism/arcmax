@@ -4,9 +4,6 @@
 //! and encodes them as a compact match list, reducing entropy before a second-
 //! stage compressor (LZMA, Tornado, zstd, etc.) finishes the job.
 //!
-//! Implementation follows `SREP-port-guide.md` and uses the original
-//! `freearc_cpp_lib/Compression/SREP/srep.cpp` as the algorithmic specification.
-//!
 //! ## Module layout
 //!
 //! ```text
@@ -17,18 +14,17 @@
 //!   format/     — on-disk format: ArchiveHeader, BlockHeader, StatCodec
 //! ```
 //!
-//! ## Implementation stages (see SREP_PORT_PLAN.md)
+//! ## Implementation stages
 //! A – foundations (done)
 //! B – format layer (done)
-//! C – decompressor  (done)
+//! C – decompressor (done)
 //! D – literal encoder (done)
 //! E – rolling hashes + block digests (done)
 //! F – HashTable + SliceHash (done)
 //! G – FixedMatcher -m3/-m4/-m5 (done)
 //! H – InMemDeduplicator -m0 (done)
-//! I – CDC matchers -m1/-m2 (todo)
-//! J – pipeline (todo)
-//! K – performance (todo)
+//! I – CDC matchers -m1/-m2 (done)
+//! J – pipeline integration (done)
 
 pub mod compress;
 pub mod config;

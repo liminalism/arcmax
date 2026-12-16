@@ -150,6 +150,16 @@ pub(crate) fn find_match_start(
 ) -> usize {
     let mut p = match_pos;
     let mut q = cur_pos;
+    while q >= lower + 8 && p >= 8 {
+        let a = u64::from_be_bytes(buf[p - 8..p].try_into().unwrap());
+        let b = u64::from_be_bytes(buf[q - 8..q].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            return q - (diff.trailing_zeros() as usize >> 3);
+        }
+        p -= 8;
+        q -= 8;
+    }
     while q > lower && p > 0 {
         if buf[p - 1] != buf[q - 1] {
             return q;
@@ -167,6 +177,16 @@ pub(crate) fn find_match_start(
 pub(crate) fn find_match_end(buf: &[u8], match_pos: usize, cur_pos: usize, upper: usize) -> usize {
     let mut p = match_pos;
     let mut q = cur_pos;
+    while q + 8 <= upper {
+        let a = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(buf[q..q + 8].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            return q + (diff.trailing_zeros() as usize >> 3);
+        }
+        p += 8;
+        q += 8;
+    }
     while q < upper && buf[p] == buf[q] {
         p += 1;
         q += 1;
@@ -177,10 +197,6 @@ pub(crate) fn find_match_end(buf: &[u8], match_pos: usize, cur_pos: usize, upper
 // ── I/O helpers ───────────────────────────────────────────────────────────────
 
 pub(crate) fn write_u32_le(w: &mut dyn Write, v: u32) -> Result<()> {
-    w.write_all(&v.to_le_bytes()).map_err(ArcError::Io)
-}
-
-pub(crate) fn write_i32_le(w: &mut dyn Write, v: i32) -> Result<()> {
     w.write_all(&v.to_le_bytes()).map_err(ArcError::Io)
 }
 
@@ -200,6 +216,7 @@ fn write_rep_chunk(
     matches: &[RepMatch],
     tail_start: usize,
     tail_len: usize,
+    hdr_buf: &mut Vec<u8>,
 ) -> Result<u64> {
     let num = matches.len();
     let literal_bytes = matches
@@ -207,34 +224,40 @@ fn write_rep_chunk(
         .map(|m| m.literal_len)
         .sum::<usize>()
         .saturating_add(tail_len);
-    let compr_size = 4usize
-        .saturating_add(num.saturating_mul(4))
-        .saturating_add(num.saturating_mul(4))
-        .saturating_add((num + 1).saturating_mul(4))
-        .saturating_add(literal_bytes);
+    let header_table_bytes = 4usize
+        .saturating_add(num.saturating_mul(12))
+        .saturating_add(4);
+    let compr_size = header_table_bytes.saturating_add(literal_bytes);
 
-    write_u32_le(output, checked_u32(compr_size, "chunk size")?)?;
-    write_i32_le(output, checked_i32(num, "match count")?)?;
-
-    for m in matches {
-        write_i32_le(output, checked_i32(m.len, "match length")?)?;
-    }
-    for m in matches {
-        write_i32_le(output, checked_i32(m.offset, "match offset")?)?;
-    }
-    for m in matches {
-        write_i32_le(output, checked_i32(m.literal_len, "literal length")?)?;
-    }
-    write_i32_le(output, checked_i32(tail_len, "literal length")?)?;
+    hdr_buf.clear();
+    hdr_buf.reserve(4 + header_table_bytes);
+    hdr_buf.extend_from_slice(&checked_u32(compr_size, "chunk size")?.to_le_bytes());
+    hdr_buf.extend_from_slice(&checked_i32(num, "match count")?.to_le_bytes());
 
     for m in matches {
+        hdr_buf.extend_from_slice(&checked_i32(m.len, "match length")?.to_le_bytes());
+    }
+    for m in matches {
+        hdr_buf.extend_from_slice(&checked_i32(m.offset, "match offset")?.to_le_bytes());
+    }
+    for m in matches {
+        hdr_buf.extend_from_slice(&checked_i32(m.literal_len, "literal length")?.to_le_bytes());
+    }
+    hdr_buf.extend_from_slice(&checked_i32(tail_len, "literal length")?.to_le_bytes());
+    output.write_all(hdr_buf).map_err(ArcError::Io)?;
+
+    for m in matches {
+        if m.literal_len > 0 {
+            output
+                .write_all(&buf[m.literal_start..m.literal_start + m.literal_len])
+                .map_err(ArcError::Io)?;
+        }
+    }
+    if tail_len > 0 {
         output
-            .write_all(&buf[m.literal_start..m.literal_start + m.literal_len])
+            .write_all(&buf[tail_start..tail_start + tail_len])
             .map_err(ArcError::Io)?;
     }
-    output
-        .write_all(&buf[tail_start..tail_start + tail_len])
-        .map_err(ArcError::Io)?;
 
     Ok(4 + compr_size as u64)
 }
@@ -244,14 +267,19 @@ fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> R
         return Ok(0);
     }
 
-    let (hash_size, l) = calc_hash_params(opts);
-    if l == 0 || hash_size == 0 {
+    let (base_hash_size, l) = calc_hash_params(opts);
+    if l == 0 || base_hash_size == 0 {
         return Err(codec_err("REP hash parameters resolved to zero"));
     }
 
+    // Cap hash table to what this block can actually populate (wire format is
+    // independent of encoder hash size), and store u32 positions (half memory).
+    let max_entries = roundup_pow2((buf.len() / l).saturating_mul(2).max(16));
+    let hash_size = base_hash_size.min(max_entries).max(1);
+
     let hash_mask = hash_size - 1;
     let prime_power_l = power_u32(PRIME, l);
-    let mut hasharr = vec![usize::MAX; hash_size];
+    let mut hasharr = vec![u32::MAX; hash_size];
     let mut bytes_out = 0u64;
 
     let min_match_len = opts.min_match_len.max(1) as usize;
@@ -260,10 +288,12 @@ fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> R
 
     let mut indexed_pos = 0usize;
     let mut emitted_pos = 0usize;
+    let mut matches = Vec::new();
+    let mut hdr_buf = Vec::new();
 
     while emitted_pos < buf.len() {
         let flush_end = (emitted_pos + MAX_BLOCK).min(buf.len());
-        let mut matches = Vec::new();
+        matches.clear();
 
         while indexed_pos + (2 * l) <= buf.len() && indexed_pos + l < flush_end {
             let (hash, best_offset) = max_hash_in_block(buf, indexed_pos, l, prime_power_l);
@@ -271,40 +301,43 @@ fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> R
             let slot = (hash as usize) & hash_mask;
 
             if i >= emitted_pos {
-                let match_pos = hasharr[slot];
-                if match_pos != usize::MAX && match_pos < i {
-                    let offset = i - match_pos;
-                    if offset <= opts.block_size {
-                        let lower = emitted_pos.max(offset);
-                        let upper = flush_end.min(buf.len());
-                        let start = find_match_start(buf, match_pos, i, lower);
-                        let end = find_match_end(buf, match_pos, i, upper);
-                        let threshold = if offset < barrier {
-                            min_match_len
-                        } else {
-                            smallest_len
-                        };
+                let raw_pos = hasharr[slot];
+                if raw_pos != u32::MAX {
+                    let match_pos = raw_pos as usize;
+                    if match_pos < i {
+                        let offset = i - match_pos;
+                        if offset <= opts.block_size {
+                            let lower = emitted_pos.max(offset);
+                            let upper = flush_end.min(buf.len());
+                            let start = find_match_start(buf, match_pos, i, lower);
+                            let end = find_match_end(buf, match_pos, i, upper);
+                            let threshold = if offset < barrier {
+                                min_match_len
+                            } else {
+                                smallest_len
+                            };
 
-                        if end - start >= threshold {
-                            matches.push(RepMatch {
-                                literal_start: emitted_pos,
-                                literal_len: start - emitted_pos,
-                                offset,
-                                len: end - start,
-                            });
-                            emitted_pos = end;
+                            if end - start >= threshold {
+                                matches.push(RepMatch {
+                                    literal_start: emitted_pos,
+                                    literal_len: start - emitted_pos,
+                                    offset,
+                                    len: end - start,
+                                });
+                                emitted_pos = end;
+                            }
                         }
                     }
                 }
             }
 
-            hasharr[slot] = i;
+            hasharr[slot] = i as u32;
             indexed_pos += l;
         }
 
         let tail_start = emitted_pos;
         let tail_len = flush_end - emitted_pos;
-        bytes_out += write_rep_chunk(output, buf, &matches, tail_start, tail_len)?;
+        bytes_out += write_rep_chunk(output, buf, &matches, tail_start, tail_len, &mut hdr_buf)?;
         emitted_pos = flush_end;
     }
 
@@ -325,29 +358,27 @@ pub fn rep_compress(
 
     write_u32_le(output, opts.block_size as u32)?;
     let mut bytes_out = 4u64;
-    let mut block = vec![0u8; opts.block_size.min(MAX_BLOCK)];
+    let mut block: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 64 * 1024];
 
     loop {
-        let mut filled = 0usize;
-        while filled < opts.block_size {
-            if filled == block.len() {
-                block.resize((block.len() * 2).min(opts.block_size), 0);
-            }
-            let read_end = opts.block_size.min(block.len());
-            let n = input.read(&mut block[filled..read_end])?;
+        block.clear();
+        while block.len() < opts.block_size {
+            let want = (opts.block_size - block.len()).min(scratch.len());
+            let n = input.read(&mut scratch[..want])?;
             if n == 0 {
                 break;
             }
-            filled += n;
+            block.extend_from_slice(&scratch[..n]);
         }
 
-        if filled == 0 {
+        if block.is_empty() {
             break;
         }
 
-        bytes_out += encode_data_block(&block[..filled], output, opts)?;
+        bytes_out += encode_data_block(&block, output, opts)?;
 
-        if filled < opts.block_size {
+        if block.len() < opts.block_size {
             break;
         }
     }

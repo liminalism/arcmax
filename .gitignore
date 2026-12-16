@@ -33,3 +33,12 @@ results.csv
 
 # Large local sample corpus.
 test-files-temp/
+
+# AKR: rebuildable cache, disposable agent notes and local-only secrets.
+.akr/cache/
+.agent/scratch/
+.agent/handoffs/
+.akr/secrets/
+
+# Local official FreeArc binary installation (used only for local interop tests).
+/FreeArc/

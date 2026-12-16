@@ -20,8 +20,7 @@ use std::hash::Hasher;
 
 use crate::srep::compress::block_sink::MatchSink;
 use crate::srep::error::SrepError;
-use crate::srep::format::StatCodec;
-use crate::srep::hash::rolling::{CrcRollingHash, PolyRolling64, CRC32_CASTAGNOLI, PRIME_M3};
+use crate::srep::hash::rolling::{CrcRollingHash, CRC32_CASTAGNOLI};
 
 // --------------------------------------------------------------------------
 // Constants (match the C++ source)

@@ -2,14 +2,12 @@ use std::io::Cursor;
 
 use crate::codec::filters::{
     BcjX86Filter, BcjX86Options, DeltaFilter, DispackFilter, Filter, FloatXorFilter, LpcFilter,
-    RawBayerFilter, RawBayerOptions, RowFilter,
+    RawBayerFilter, RowFilter,
 };
-#[cfg(feature = "bsc")]
-use crate::codec::BscCodec;
 use crate::codec::{
-    BrotliCodec, Codec, DictCodec, EncryptionCodec, Lz4Codec, LzmaCodec, LzpCodec, OoxmlCodec,
-    PpmdCodec, RepCodec, SnappyCodec, SqlTemplateCodec, SrepCodec, TokenDictCodec, TornadoCodec,
-    XzCodec, ZstdCodec,
+    BlockedCodec, BrotliCodec, Codec, DictCodec, EncryptionCodec, GrzipCodec, Lz4Codec, LzmaCodec,
+    LzpCodec, MmCodec, OoxmlCodec, PpmdCodec, RepCodec, SnappyCodec, SqlTemplateCodec, SrepCodec,
+    TokenDictCodec, TornadoCodec, TtaCodec, XzCodec, ZstdCodec,
 };
 use crate::error::{ArcError, Result};
 use crate::method::Method;
@@ -89,22 +87,16 @@ impl Stage {
 
 /// Translate a `Method` into a flat list of executable [`Stage`]s.
 ///
-/// `Pipeline` variants are flattened; `Blocked` is treated as a single
-/// unsupported stage until parallel-block execution is wired. This function
-/// never fails: unrecognized methods become `Stage::Unsupported` entries.
+/// `Pipeline` variants are flattened; `Blocked` (`4x4`) wraps its inner
+/// pipeline in a parallel [`BlockedCodec`]. This function never fails:
+/// unresolved methods (such as `Method::Auto`) become `Stage::Unsupported`
+/// entries.
 pub fn plan(method: &Method) -> Vec<Stage> {
     plan_with_context(method, &PipelineContext::default())
 }
 
 /// Like [`plan`] but with a context that carries runtime values (e.g. password).
 pub fn plan_with_context(method: &Method, ctx: &PipelineContext) -> Vec<Stage> {
-    // When the ffi-codecs feature is enabled, try to satisfy the method from
-    // the C bridge adapters before falling through to native/unsupported.
-    #[cfg(feature = "ffi-codecs")]
-    if let Some(stages) = try_plan_ffi(method) {
-        return stages;
-    }
-
     match method {
         Method::Store => Vec::new(),
 
@@ -135,6 +127,12 @@ pub fn plan_with_context(method: &Method, ctx: &PipelineContext) -> Vec<Stage> {
         Method::Rep(opts) => vec![Stage::Codec(Box::new(RepCodec::new(opts.clone())))],
 
         Method::Dict(opts) => vec![Stage::Codec(Box::new(DictCodec::new(opts.clone())))],
+
+        Method::Grzip(opts) => vec![Stage::Codec(Box::new(GrzipCodec::new(*opts)))],
+
+        Method::Mm(opts) => vec![Stage::Codec(Box::new(MmCodec::new(*opts)))],
+
+        Method::Tta(opts) => vec![Stage::Codec(Box::new(TtaCodec::new(*opts)))],
 
         Method::Xz(opts) => vec![Stage::Codec(Box::new(XzCodec::new(*opts)))],
 
@@ -177,33 +175,16 @@ pub fn plan_with_context(method: &Method, ctx: &PipelineContext) -> Vec<Stage> {
             Err(e) => vec![Stage::Unsupported(e.to_string())],
         },
 
+        Method::Blocked(opts) => vec![Stage::Codec(Box::new(BlockedCodec::new(
+            opts.clone(),
+            ctx.clone(),
+        )))],
+
         Method::Pipeline(stages) => stages
             .iter()
             .flat_map(|s| plan_with_context(s, ctx))
             .collect(),
 
-        #[cfg(feature = "bsc")]
-        Method::Bsc(opts) => vec![Stage::Codec(Box::new(BscCodec::new(*opts)))],
-
-        // Recognized but not yet natively implemented.
-        other => vec![Stage::Unsupported(other.to_string())],
-    }
-}
-
-/// Try to resolve `method` using an FFI-backed adapter.
-///
-/// Returns `Some(stages)` when a C bridge adapter is available for this method,
-/// `None` to let the caller fall through to native or unsupported handling.
-#[cfg(feature = "ffi-codecs")]
-fn try_plan_ffi(method: &Method) -> Option<Vec<Stage>> {
-    use crate::codec::{GrzipFfiCodec, LzmaFfiCodec, LzpFfiCodec, TornadoFfiCodec};
-    match method {
-        Method::Tornado(opts) => Some(vec![Stage::Codec(Box::new(TornadoFfiCodec::new(
-            opts.clone(),
-        )))]),
-        Method::Lzma(opts) => Some(vec![Stage::Codec(Box::new(LzmaFfiCodec::new(*opts)))]),
-        Method::Grzip(opts) => Some(vec![Stage::Codec(Box::new(GrzipFfiCodec::new(*opts)))]),
-        Method::Lzp(opts) => Some(vec![Stage::Codec(Box::new(LzpFfiCodec::new(*opts)))]),
-        _ => None,
+        Method::Auto => vec![Stage::Unsupported("auto".to_string())],
     }
 }

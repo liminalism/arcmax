@@ -17,9 +17,6 @@
 //! # Quick B10 benchmark (default build):
 //! cargo test --release --test codec_bench_text -- --include-ignored --nocapture
 //!
-//! # With BSC:
-//! cargo test --release --features bsc --test codec_bench_text -- --include-ignored --nocapture
-//!
 //! # Full corpus (slow — loads 3+ GiB into RAM):
 //! cargo test --release --test codec_bench_text large_corpus -- --include-ignored --nocapture
 //! ```
@@ -151,89 +148,6 @@ fn bench_one(label: &str, method: Method, data: &[u8]) -> BenchResult {
     }
 }
 
-#[cfg(feature = "legacy-ffi-tests")]
-fn bench_freearc_ppmd_h(label: &str, order: u8, memory_size: usize, data: &[u8]) -> BenchResult {
-    use std::os::raw::c_int;
-
-    extern "C" {
-        fn freearc_ppmd_compress(
-            input: *mut u8,
-            input_size: c_int,
-            output: *mut u8,
-            output_size: c_int,
-            order: c_int,
-            memory_size: usize,
-        ) -> c_int;
-
-        fn freearc_ppmd_decompress(
-            input: *mut u8,
-            input_size: c_int,
-            output: *mut u8,
-            output_size: c_int,
-            order: c_int,
-            memory_size: usize,
-        ) -> c_int;
-    }
-
-    let t0 = Instant::now();
-    let mut cap = (data.len() + data.len() / 2 + 1024).max(4096);
-    let compressed = loop {
-        let mut src = data.to_vec();
-        let mut out = vec![0u8; cap];
-        let result = unsafe {
-            freearc_ppmd_compress(
-                src.as_mut_ptr(),
-                src.len() as c_int,
-                out.as_mut_ptr(),
-                out.len() as c_int,
-                order as c_int,
-                memory_size,
-            )
-        };
-        if result >= 0 {
-            out.truncate(result as usize);
-            break out;
-        }
-        cap *= 2;
-        if cap > data.len().saturating_mul(16).max(64 * 1024 * 1024) {
-            eprintln!("  SKIP {label}: FreeArc PPMd-H output did not fit buffer");
-            return BenchResult {
-                label: label.to_string(),
-                original: data.len(),
-                compressed: 0,
-                encode_ms: 0,
-                roundtrip_ok: false,
-            };
-        }
-    };
-    let encode_ms = t0.elapsed().as_millis();
-
-    let mut src = compressed.clone();
-    let mut decoded = vec![0u8; data.len()];
-    let decoded_len = unsafe {
-        freearc_ppmd_decompress(
-            src.as_mut_ptr(),
-            src.len() as c_int,
-            decoded.as_mut_ptr(),
-            decoded.len() as c_int,
-            order as c_int,
-            memory_size,
-        )
-    };
-    let roundtrip_ok = decoded_len >= 0 && {
-        decoded.truncate(decoded_len as usize);
-        decoded == data
-    };
-
-    BenchResult {
-        label: label.to_string(),
-        original: data.len(),
-        compressed: compressed.len(),
-        encode_ms,
-        roundtrip_ok,
-    }
-}
-
 fn print_table(results: &[BenchResult]) {
     // Sort by compressed size ascending (best first), Store last.
     let mut sorted: Vec<&BenchResult> = results.iter().filter(|r| r.compressed > 0).collect();
@@ -323,7 +237,7 @@ fn methods() -> Vec<(&'static str, Method)> {
         ("store", Method::Store),
         ("lz4", Method::Lz4(Lz4Options::default())),
         // ── General-purpose LZ ───────────────────────────────────────────────
-        // Zstd now uses the `zstd` crate (libzstd binding) — roundtrip is correct.
+        // Zstd uses the pure-Rust `mzstd` crate.
         ("zstd:3", Method::Zstd(ZstdOptions { level: 3 })),
         ("zstd:19", Method::Zstd(ZstdOptions { level: 19 })),
         (
@@ -436,31 +350,6 @@ fn methods() -> Vec<(&'static str, Method)> {
         ),
     ];
 
-    // ── BSC — BWT+QLFC, feature-gated ────────────────────────────────────────
-    #[cfg(feature = "bsc")]
-    {
-        use arcmax::codec::BscOptions;
-        list.push(("bsc (default)", Method::Bsc(BscOptions::default())));
-        list.push(("bsc (max)", Method::Bsc(BscOptions::max())));
-        list.push(("bsc (fast)", Method::Bsc(BscOptions::fast())));
-        // BSC with LZP preprocessing (LZP removes repeated patterns before BWT).
-        list.push((
-            "lzp+bsc",
-            Method::Pipeline(vec![
-                Method::Lzp(LzpOptions::default()),
-                Method::Bsc(BscOptions::default()),
-            ]),
-        ));
-        // SREP long-range dedup + BSC BWT — the power combo for large corpora.
-        list.push((
-            "srep+bsc",
-            Method::Pipeline(vec![
-                Method::Srep(arcmax::srep::SrepConfig::default()),
-                Method::Bsc(BscOptions::default()),
-            ]),
-        ));
-    }
-
     list
 }
 
@@ -485,29 +374,6 @@ fn bench_text_codecs_on_cbeta_xml() {
     for (label, method) in all_methods {
         eprint!("  [{:27}] ", label);
         let r = bench_one(label, method, &corpus);
-        if r.compressed > 0 {
-            eprintln!(
-                "  {:.3}x  ({:.1}%)  {}ms{}",
-                r.ratio(),
-                r.savings_pct(),
-                r.encode_ms,
-                if r.roundtrip_ok {
-                    ""
-                } else {
-                    "  *** ROUNDTRIP FAIL ***"
-                }
-            );
-        }
-        results.push(r);
-    }
-
-    #[cfg(feature = "legacy-ffi-tests")]
-    for (label, order, memory_size) in [
-        ("ppmd-h-freeArc-c:o6:mem16m", 6, 16 * 1024 * 1024),
-        ("ppmd-h-freeArc-c:o12:mem32m", 12, 32 * 1024 * 1024),
-    ] {
-        eprint!("  [{:27}] ", label);
-        let r = bench_freearc_ppmd_h(label, order, memory_size, &corpus);
         if r.compressed > 0 {
             eprintln!(
                 "  {:.3}x  ({:.1}%)  {}ms{}",
@@ -577,106 +443,6 @@ fn bench_text_codecs_on_cbeta_xml() {
         unexpected_failures.is_empty(),
         "Unexpected roundtrip failures: {unexpected_failures:?}"
     );
-
-    #[cfg(feature = "legacy-ffi-tests")]
-    assert_ppmd_h_matches_freearc(&results);
-
-    // ── BSC quality assertion (feature-gated) ─────────────────────────────────
-    #[cfg(feature = "bsc")]
-    {
-        let bsc_size = results
-            .iter()
-            .find(|r| r.label == "bsc (default)")
-            .map(|r| r.compressed)
-            .unwrap_or(usize::MAX);
-
-        let ppmd6_size = results
-            .iter()
-            .find(|r| r.label == "ppmd:o6:mem16m")
-            .map(|r| r.compressed)
-            .unwrap_or(usize::MAX);
-
-        eprintln!("  BSC vs PPMd comparison:");
-        eprintln!(
-            "    PPMd o6:  {:>12} B  ({:.2}%)",
-            fmt_bytes(ppmd6_size),
-            (1.0 - ppmd6_size as f64 / original_size as f64) * 100.0
-        );
-        eprintln!(
-            "    PPMd o12: {:>12} B  ({:.2}%)",
-            fmt_bytes(ppmd12_size),
-            (1.0 - ppmd12_size as f64 / original_size as f64) * 100.0
-        );
-        eprintln!(
-            "    BSC:      {:>12} B  ({:.2}%)",
-            fmt_bytes(bsc_size),
-            (1.0 - bsc_size as f64 / original_size as f64) * 100.0
-        );
-
-        if bsc_size < ppmd12_size {
-            eprintln!(
-                "  → BSC wins over PPMd o12 by {} B ({:.1}%)",
-                ppmd12_size - bsc_size,
-                (ppmd12_size as f64 - bsc_size as f64) / ppmd12_size as f64 * 100.0
-            );
-        } else if bsc_size < ppmd6_size {
-            eprintln!(
-                "  → BSC beats PPMd o6 but not o12 (delta: +{} B vs o12)",
-                bsc_size - ppmd12_size
-            );
-        } else {
-            eprintln!(
-                "  → PPMd wins over BSC (BSC is +{} B over PPMd o6)",
-                bsc_size - ppmd6_size
-            );
-        }
-        eprintln!();
-
-        // BSC should be competitive with PPMd on structured text.
-        // Allow 15% slack — BSC shines on larger blocks and may be at a
-        // disadvantage on this 4.5 MiB corpus at default 25 MiB block size.
-        let threshold = ppmd6_size + ppmd6_size * 15 / 100;
-        assert!(
-            bsc_size <= threshold,
-            "BSC ({bsc_size} B) should be within 15% of PPMd o6 ({ppmd6_size} B) on XML text"
-        );
-    }
-}
-
-#[cfg(feature = "legacy-ffi-tests")]
-fn assert_ppmd_h_matches_freearc(results: &[BenchResult]) {
-    for (native_label, freearc_label) in [
-        ("ppmd:o6:mem16m", "ppmd-h-freeArc-c:o6:mem16m"),
-        ("ppmd:o12:mem32m", "ppmd-h-freeArc-c:o12:mem32m"),
-    ] {
-        let native = results
-            .iter()
-            .find(|r| r.label == native_label)
-            .expect("missing native PPMd-H result");
-        let freearc = results
-            .iter()
-            .find(|r| r.label == freearc_label)
-            .expect("missing FreeArc PPMd-H result");
-
-        if native.compressed == 0 || freearc.compressed == 0 {
-            continue;
-        }
-
-        let native_payload = native.compressed.saturating_sub(8);
-        let delta = native_payload.abs_diff(freearc.compressed);
-        let tolerance = (freearc.compressed / 100).max(16);
-        eprintln!(
-            "  PPMd-H parity: {native_label} native payload {} B vs FreeArc C {} B (delta {:+} B)",
-            fmt_bytes(native_payload),
-            fmt_bytes(freearc.compressed),
-            native_payload as isize - freearc.compressed as isize
-        );
-        assert!(
-            delta <= tolerance,
-            "native {native_label} payload ({native_payload} B) regressed beyond 1% vs original FreeArc C ({freearc} B)",
-            freearc = freearc.compressed
-        );
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -693,7 +459,6 @@ fn assert_ppmd_h_matches_freearc(results: &[BenchResult]) {
 // Run only when you need the full-scale numbers (release mode required):
 //
 //   cargo test --release --test codec_bench_text large_corpus -- --include-ignored --nocapture
-//   cargo test --release --features bsc --test codec_bench_text large_corpus -- --include-ignored --nocapture
 
 fn methods_large() -> Vec<(&'static str, Method)> {
     use arcmax::codec::lzma::LzmaOptions;
@@ -741,20 +506,6 @@ fn methods_large() -> Vec<(&'static str, Method)> {
             ]),
         ),
     ];
-
-    // ── BSC pair (feature-gated) ──────────────────────────────────────────────
-    #[cfg(feature = "bsc")]
-    {
-        use arcmax::codec::BscOptions;
-        list.push(("bsc", Method::Bsc(BscOptions::default())));
-        list.push((
-            "srep+bsc",
-            Method::Pipeline(vec![
-                Method::Srep(arcmax::srep::SrepConfig::default()),
-                Method::Bsc(BscOptions::default()),
-            ]),
-        ));
-    }
 
     list
 }

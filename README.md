@@ -1,39 +1,193 @@
 # arcmax
 
-Fast native Rust CLI `.arc` decompressor & archiver (restored from OpenArc's git history and upgraded for standalone use).
+A 100% pure-Rust, MIT-licensed `.arc` archive library and CLI with zero C/C++ FFI dependencies.
 
-## Supported `.arc` formats (auto-detected)
+`arcmax` reads, verifies, extracts, repairs, and creates **FreeArc** (`ArC\x01`), **Classic SEA ARC / PKARC** (`0x1A`), and **ArcMax** (`ARCMAX\x01\x00`) archives, and provides a modular suite of pure-Rust compression codecs, prefilters, encryption ciphers, Reed-Solomon recovery records, and multi-volume splitting.
 
-- **FreeArc (`.arc`, `ArC\x01`)** — solid-block batched extraction & verification with CRC-32 checks, subdirectory preservation, password decryption (`-p`), and native Rust decoders for `store`/`storing`, `lzma`, `lzma2`, `ppmd` (PPMd-H), `tor`/`tornado`, `grzip`, `rep`, `dict`, `srep`, `mm`, `delta`, `lzp`, `exe`/`bcj`, `dispack`, `4x4` (parallelized via Rayon), `zstd`, `lz4`, `brotli`, `snappy`, `deflate`/`zlib`, and `xz`.
-- **Classic SEA ARC / PKARC (`.arc`, `0x1A`)** — methods 1–9 (stored, RLE90 packed, Huffman squeezed, static/dynamic LZW crunched, PKARC 13-bit squashed) with CRC-16/ARC verification.
-- **ArcMax (`.arc`, `ARCMAX\x01\x00`)** — create, list, verify, and extract with BLAKE3 integrity verification.
+---
 
-## Usage
+## Highlights
 
-```powershell
-# Extract any .arc file (FreeArc, Classic SEA ARC, or ArcMax)
-arcmax extract archive.arc .\output_dir
-arcmax x archive.arc -o .\output_dir
+- **100% Pure Rust, MIT Licensed** — no `cc` build script, no bundled C/C++ libraries, no system dependencies.
+- **Official FreeArc 0.67 / 0.666 Interoperability** — read and write FreeArc `.arc` archives across multi-stage pipelines, solid blocks, directory entries, timestamps, legacy & `:f` password encryption, and constant-memory streaming extraction.
+- **Full Pure-Rust Codec Suite** — symmetric encode & decode for FreeArc's specialty codecs (`ppmd`, `tor`/`tornado`, `grzip`, `rep`, `dict`, `srep`, `lzp`, `mm`, `tta`, `delta`, `exe`/`bcj`, `dispack`, parallel `4x4`) alongside `lzma`/`lzma2`/`xz`, `zstd`, `lz4`, `brotli`, `snappy`, and `deflate`/`zlib`.
+- **Complete PPMd Family** — pure-Rust PPMd Variant I rev. 1 (FreeArc, orders `2..=128`, `r0` Restart / `r1` CutOff / `r2` Freeze), PPMdH / PPMd7a, PPMd7 (7z), PPMd8 (ZIP method 98), PPMd-J, PPMd-G, and RAR3-PPMd.
+- **Built-in Encryption, Recovery & Multi-Volume Support** — pure-Rust AES, Blowfish, Twofish, and Serpent (CTR & CFB), AVX2/SSSE3 + Rayon GF(2⁸) Reed-Solomon recovery records (`arcmax repair`), and `.001`/`.002` multi-volume archives.
+
+---
+
+## Installation
+
+### From Source
+
+```bash
+git clone https://github.com/liminalism/arcmax
+cd arcmax
+cargo build --release --bin arcmax
+```
+
+### As a Rust Library
+
+```toml
+[dependencies]
+arcmax = "0.2"
+```
+
+For a minimal pure-Rust core library build (no CLI, no optional modern codecs):
+
+```toml
+[dependencies]
+arcmax = { version = "0.2", default-features = false }
+```
+
+---
+
+## CLI Usage
+
+Format detection is automatic across FreeArc, Classic SEA ARC, ArcMax, and `.001` multi-volume sets.
+
+```bash
+# Extract any .arc archive (or .001 multi-volume set)
+arcmax extract archive.arc ./output_dir
+arcmax x archive.arc.001 -o ./output_dir
 
 # Extract an encrypted FreeArc archive
-arcmax extract secret.arc .\output_dir -p mypassword
+arcmax extract secret.arc ./output_dir -p mypassword
 
-# List archive contents & detected format
+# List contents and detected container format
 arcmax list archive.arc
 
-# Verify archive integrity without writing files
+# Verify integrity without writing files to disk
 arcmax verify archive.arc
 
-# Create an ArcMax archive
-arcmax create out.arc .\folder --method zstd --level 22
+# Create an ArcMax archive (optional multi-volume split + Reed-Solomon recovery)
+arcmax create out.arc ./folder --method zstd --level 22
+arcmax create out.arc ./folder --volume 10M --recovery 10
 
-# Interactive wizard (no arguments)
+# Repair a damaged archive in place using its recovery record
+arcmax repair out.arc
+
+# Launch interactive wizard
 arcmax
 ```
 
-## Build
+| Command | Aliases | Description |
+|---|---|---|
+| `extract <input.arc> [dest] [-o dir] [-p pass]` | `x`, `e` | Extract archive contents |
+| `list <input.arc> [-p pass]` | `l`, `t` | List archive entries and format |
+| `verify <input.arc> [-p pass]` | `v` | Verify checksums without extracting |
+| `create <out.arc> <paths...> [opts]` | `c` | Create an ArcMax archive |
+| `repair <input.arc>` | `r` | Repair a damaged archive via Reed-Solomon recovery |
 
-```powershell
-cargo build --release --bin arcmax
-# Binary: target\release\arcmax.exe
+---
+
+## Library Quick Start
+
+### Auto-detect and extract any `.arc` archive
+
+```rust
+use std::path::Path;
+use arcmax::archive::AnyArchiveReader;
+
+let mut archive = AnyArchiveReader::open_file(Path::new("sample.arc"), None)?;
+println!("Format: {}", archive.format().display_name());
+
+for entry in archive.entries() {
+    println!("{} ({} bytes, {})", entry.path, entry.original_size, entry.method);
+}
+
+archive.extract_to_dir(Path::new("./out"), |_progress| {})?;
 ```
+
+### Create an official FreeArc-compatible archive
+
+```rust
+use std::fs::File;
+use arcmax::archive::{FreeArcOptions, FreeArcWriter};
+
+let file = File::create("bundle.arc")?;
+let mut writer = FreeArcWriter::new(
+    file,
+    FreeArcOptions {
+        compression: "rep:16m+exe+delta+lzma:16m".to_string(),
+        compression_level: 5,
+        encryption: None,
+        password: None,
+    },
+)?
+.with_recovery_percent(10);
+
+writer.add_file("docs/readme.txt", b"Hello FreeArc from pure Rust!")?;
+writer.finish()?;
+```
+
+### Self-describing compressed (and optionally encrypted) byte streams
+
+```rust
+use std::str::FromStr;
+use arcmax::{compress_with, decompress, CompressionOptions, Method};
+
+let method = Method::from_str("ppmd:o8:mem16m").unwrap();
+let frame = compress_with(b"repeated text ".repeat(512).as_slice(),
+    CompressionOptions::default().with_method(method))?;
+let plain = decompress(&frame)?;
+```
+
+---
+
+## Supported Formats & Codecs
+
+### Archive Containers
+
+| Format | Magic | Read | Write | Integrity | Recovery | Multi-Volume |
+|---|---|:---:|:---:|---|:---:|:---:|
+| **FreeArc** (`.arc`) | `ArC\x01` | Yes | Yes | CRC-32 | Reed-Solomon (`BlockType::Recovery`) | `.001`+ |
+| **ArcMax** (`.arc`) | `ARCMAX\x01\x00` | Yes | Yes | BLAKE3 | Reed-Solomon (`AMXR`) | `.001`+ |
+| **Classic SEA ARC / PKARC** (`.arc`) | `0x1A` | Yes (methods 1–9) | — | CRC-16/ARC | — | — |
+
+### Compression Codecs & Prefilters
+
+- **FreeArc native codecs (encode & decode):** `store`/`storing`, `lzma`, `lzma2`, `ppmd`, `tor`/`tornado`, `grzip`, `rep`, `dict`, `srep` (M0–M5), `lzp`, `mm`, `tta`, `delta` (table-detecting), `exe`/`bcj`, `dispack`, `4x4` (Rayon parallel).
+- **PPMd variants:** `ppmd` / `ppmdi` (Variant I rev. 1, orders `2..=128`, `r0`/`r1`/`r2`), `ppmdh` / `ppmd7a`, `ppmd7` (7z, up to order `64`), `ppmd8` (ZIP method 98), `ppmdj`, `ppmdg`, `rar3ppmd`.
+- **Additional codecs & filters:** `xz`, `zstd` (`mzstd`), `lz4`, `brotli`, `snappy`, `deflate`/`zlib`, `ooxml`, `rawbayer`, `rowfilter`, `floatxor`, `lpc`, `tokendict`, `sqltemplate`.
+- **Encryption:** `aes-128`/`192`/`256`, `blowfish-448`, `twofish-128`/`192`/`256`, `serpent-128`/`192`/`256` (CTR & CFB, cascadable, PBKDF2-HMAC-SHA512 & optional Argon2id).
+
+---
+
+## Cargo Features
+
+Default features enable the CLI binary and all optional codecs:
+
+| Feature | Enables |
+|---|---|
+| `cli` | `arcmax` CLI binary (`walkdir`) |
+| `zstd` | Zstandard via pure-Rust `mzstd` |
+| `lz4` | LZ4 via `lz4_flex` |
+| `brotli` | Brotli via `brotli` |
+| `snappy` | Snappy via `snap` |
+| `deflate` | Deflate / zlib via `flate2` (`zlib-rs`) |
+| `ooxml` | OOXML / ODF container unwrapper (`zip`) |
+| `tar-zst` | `.tar.zst` archive helpers (`tar`, `zstd`) |
+| `mmap` | Memory-mapped file reads (`memmap2`) |
+| `argon2` | Argon2id key derivation (`argon2`) |
+
+---
+
+## Development & Testing
+
+```bash
+# Run the full test suite (unit, codec round-trips, CLI, and 25 official FreeArc golden fixtures)
+cargo test --all-targets
+
+# Verify minimal pure-Rust library build
+cargo test --lib --no-default-features
+
+# Dry-run crates.io package verification
+cargo package --allow-dirty
+```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

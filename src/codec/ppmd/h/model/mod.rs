@@ -504,7 +504,7 @@ impl<RC> PPMd7<RC> {
             let mut c = self.min_context;
             let up_branch = self.found_state.as_ref().get_successor();
             let mut num_ps = 0;
-            let mut ps: [Option<NonNull<State>>; 64] = [None; 64];
+            let mut ps: [Option<NonNull<State>>; 65] = [None; 65];
 
             if self.order_fall != 0 {
                 let fresh = num_ps;
@@ -1166,6 +1166,7 @@ impl<R: Read> PPMd7<RangeDecoder<R>> {
     }
 
     /// Gets a reference to the underlying reader.
+    #[allow(dead_code)]
     pub(crate) fn get_ref(&self) -> &R {
         &self.rc.reader
     }
@@ -1174,10 +1175,12 @@ impl<R: Read> PPMd7<RangeDecoder<R>> {
     ///
     /// Note that mutation of the stream may result in surprising results if
     /// this decoder is continued to be used.
+    #[allow(dead_code)]
     pub(crate) fn get_mut(&mut self) -> &mut R {
         &mut self.rc.reader
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_inner(self) -> R {
         let manual_drop_self = ManuallyDrop::new(self);
         unsafe {
@@ -1207,6 +1210,7 @@ impl<W: Write> PPMd7<RangeEncoder<W>> {
     }
 
     /// Gets a reference to the underlying writer.
+    #[allow(dead_code)]
     pub(crate) fn get_ref(&self) -> &W {
         &self.rc.writer
     }
@@ -1215,6 +1219,7 @@ impl<W: Write> PPMd7<RangeEncoder<W>> {
     ///
     /// Note that mutating the output/input state of the stream may corrupt
     /// this object, so care must be taken when using this method.
+    #[allow(dead_code)]
     pub(crate) fn get_mut(&mut self) -> &mut W {
         &mut self.rc.writer
     }

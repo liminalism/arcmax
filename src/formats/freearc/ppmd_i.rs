@@ -1,70 +1,34 @@
-//! Safe Rust bridge to the 64-bit-safe FreeArc PPMd Variant I.1 decoder
-//! (`freearc_cpp_lib/ppmd_i_64bit.cpp`).
+//! Pure-Rust FreeArc PPMd Variant I rev. 1 stream compression & decompression.
 
-use anyhow::{bail, Result};
-use std::ffi::c_void;
+use anyhow::{anyhow, Result};
 use std::io::{Read, Write};
-use std::os::raw::c_int;
 
-type ReadCb = extern "C" fn(ctx: *mut c_void, buf: *mut u8, len: c_int) -> c_int;
-type WriteCb = extern "C" fn(ctx: *mut c_void, buf: *const u8, len: c_int) -> c_int;
+use crate::codec::ppmd::i::{PpmdIDecoder, PpmdIEncoder};
+use crate::codec::ppmd::{PpmdOptions, PpmdRestoreMethod, PpmdVariant};
 
-extern "C" {
-    fn freearc_ppmd_i_decompress(
-        order: c_int,
-        mem_bytes: u32,
-        mr_method: c_int,
-        read_cb: ReadCb,
-        write_cb: WriteCb,
-        ctx: *mut c_void,
-    ) -> c_int;
+/// Compress a stream using FreeArc PPMd Variant I rev. 1 from `reader` into `writer`.
+#[allow(dead_code)]
+pub fn compress_ppmd_i_stream<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    order: u8,
+    mem_bytes: u32,
+    mr_method: u8,
+) -> Result<()> {
+    let restore_method = PpmdRestoreMethod::try_from(mr_method).map_err(|e| anyhow!("{e}"))?;
+    let options = PpmdOptions {
+        order,
+        memory_size: (mem_bytes as usize).min(PpmdOptions::MAX_MEMORY_SIZE),
+        variant: PpmdVariant::I,
+        restore_method,
+    };
+    let mut encoder = PpmdIEncoder::new(writer, options).map_err(|e| anyhow!("{e}"))?;
+    std::io::copy(reader, &mut encoder)?;
+    encoder.finish()?;
+    Ok(())
 }
 
-struct BridgeState<'a, R: Read, W: Write> {
-    reader: &'a mut R,
-    writer: &'a mut W,
-    err: Option<std::io::Error>,
-}
-
-extern "C" fn read_trampoline<R: Read, W: Write>(
-    ctx: *mut c_void,
-    buf: *mut u8,
-    len: c_int,
-) -> c_int {
-    let state = unsafe { &mut *(ctx as *mut BridgeState<'_, R, W>) };
-    if state.err.is_some() || len <= 0 {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
-    match state.reader.read(slice) {
-        Ok(n) => n as c_int,
-        Err(e) => {
-            state.err = Some(e);
-            -1
-        }
-    }
-}
-
-extern "C" fn write_trampoline<R: Read, W: Write>(
-    ctx: *mut c_void,
-    buf: *const u8,
-    len: c_int,
-) -> c_int {
-    let state = unsafe { &mut *(ctx as *mut BridgeState<'_, R, W>) };
-    if state.err.is_some() || len < 0 {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(buf, len as usize) };
-    match state.writer.write_all(slice) {
-        Ok(()) => len,
-        Err(e) => {
-            state.err = Some(e);
-            -1
-        }
-    }
-}
-
-/// Decompress a FreeArc PPMd Variant I.1 stream from `reader` into `writer`.
+/// Decompress a FreeArc PPMd Variant I rev. 1 stream from `reader` into `writer`.
 pub fn decompress_ppmd_i_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -72,26 +36,14 @@ pub fn decompress_ppmd_i_stream<R: Read, W: Write>(
     mem_bytes: u32,
     mr_method: u8,
 ) -> Result<()> {
-    let mut state = BridgeState {
-        reader,
-        writer,
-        err: None,
+    let restore_method = PpmdRestoreMethod::try_from(mr_method).map_err(|e| anyhow!("{e}"))?;
+    let options = PpmdOptions {
+        order,
+        memory_size: (mem_bytes as usize).min(PpmdOptions::MAX_MEMORY_SIZE),
+        variant: PpmdVariant::I,
+        restore_method,
     };
-    let rc = unsafe {
-        freearc_ppmd_i_decompress(
-            order as c_int,
-            mem_bytes,
-            mr_method as c_int,
-            read_trampoline::<R, W>,
-            write_trampoline::<R, W>,
-            (&mut state as *mut BridgeState<'_, R, W>).cast(),
-        )
-    };
-    if let Some(io_err) = state.err {
-        return Err(io_err.into());
-    }
-    if rc != 0 {
-        bail!("FreeArc PPMd-I.1 decompression failed with error code {rc}");
-    }
+    let mut decoder = PpmdIDecoder::new(reader, options).map_err(|e| anyhow!("{e}"))?;
+    std::io::copy(&mut decoder, writer)?;
     Ok(())
 }

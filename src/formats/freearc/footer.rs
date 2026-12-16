@@ -16,7 +16,8 @@ pub struct FooterBlock {
 
 impl FooterBlock {
     // Note: This reads the CONTENT of the footer block (decompressed), not the descriptor.
-    pub fn read<R: Read>(reader: &mut R, footer_desc_pos: u64) -> Result<Self> {
+    // `footer_block_pos` is the file offset of the start of the footer block payload.
+    pub fn read<R: Read>(reader: &mut R, footer_block_pos: u64) -> Result<Self> {
         // 1. Number of control blocks (VarInt)
         let (num_blocks, _) = read_varint(reader)?;
 
@@ -30,7 +31,7 @@ impl FooterBlock {
             let compressor = read_stringz(reader)?;
 
             let (rel_offset, _) = read_varint(reader)?;
-            let pos = footer_desc_pos.checked_sub(rel_offset).unwrap_or(0);
+            let pos = footer_block_pos.checked_sub(rel_offset).unwrap_or(0);
 
             let (orig_size, _) = read_varint(reader)?;
             let (comp_size, _) = read_varint(reader)?;
@@ -86,7 +87,7 @@ impl FooterBlock {
         })
     }
 
-    pub fn write<W: Write>(&self, writer: &mut W, footer_desc_pos: u64) -> Result<()> {
+    pub fn write<W: Write>(&self, writer: &mut W, footer_block_pos: u64) -> Result<()> {
         // 1. Number of blocks
         write_varint(writer, self.control_blocks.len() as u64)?;
 
@@ -97,10 +98,12 @@ impl FooterBlock {
 
             let pos = block
                 .pos
-                .expect("Block position must be set for writing footer");
-            let rel_offset = footer_desc_pos
-                .checked_sub(pos)
-                .expect("Block position is after footer descriptor?");
+                .ok_or_else(|| anyhow::anyhow!("Block position must be set for writing footer"))?;
+            let rel_offset = footer_block_pos.checked_sub(pos).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Control block position {pos} is after footer block position {footer_block_pos}"
+                )
+            })?;
             write_varint(writer, rel_offset)?;
 
             write_varint(writer, block.orig_size)?;

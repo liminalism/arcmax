@@ -74,9 +74,10 @@ impl BlockDescriptor {
         reader.read_exact(&mut desc_crc_buf)?;
         let desc_crc = u32::from_le_bytes(desc_crc_buf);
 
-        // Official FreeArc hashes fields after the 4-byte signature; arcmax's
-        // FreeArcWriter hashes including the signature. Accept either so both
-        // real FreeArc archives and arcmax-written archives validate cleanly.
+        // Official FreeArc 0.67 (Arc.exe / unarc.exe) computes the descriptor CRC
+        // over all fields including the 4-byte `ArC\x01` signature (`crc_with_sig`).
+        // Also accept `crc_without_sig` as a legacy fallback for older third-party
+        // writers.
         let crc_with_sig = crc32fast::hash(&recorded);
         let crc_without_sig = crc32fast::hash(&recorded[4..]);
         if desc_crc != crc_with_sig && desc_crc != crc_without_sig {

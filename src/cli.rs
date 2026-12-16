@@ -1,10 +1,12 @@
 //! arcmax CLI — command dispatch and interactive wizard.
 
 use anyhow::{bail, Context, Result};
-use arcmax::archive::{AnyArchiveReader, ArchiveWriter, ExtractProgress, WriteProgress};
+use arcmax::archive::{
+    repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, VolumeWriter, WriteProgress,
+};
 use arcmax::codec::ZstdOptions;
 use arcmax::Method;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -248,6 +250,8 @@ struct CreateOpts {
     inputs: Vec<PathBuf>,
     method: Method,
     block_threshold: usize,
+    volume_size: Option<u64>,
+    recovery_percent: u8,
 }
 
 struct ExtractOpts {
@@ -266,11 +270,16 @@ struct VerifyOpts {
     password: Option<String>,
 }
 
+struct RepairOpts {
+    input: PathBuf,
+}
+
 enum Command {
     Create(CreateOpts),
     Extract(ExtractOpts),
     List(ListOpts),
     Verify(VerifyOpts),
+    Repair(RepairOpts),
     Interactive,
     Help,
     Version,
@@ -295,8 +304,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "extract" | "x" | "e" => parse_extract(rest),
         "list" | "l" | "t" => parse_list(rest),
         "verify" | "v" => parse_verify(rest),
+        "repair" | "r" => parse_repair(rest),
         _ => bail!(
-            "Unknown subcommand '{}'. Use: create, extract, list, verify, or run without args for interactive mode.",
+            "Unknown subcommand '{}'. Use: create, extract, list, verify, repair, or run without args for interactive mode.",
             sub
         ),
     }
@@ -304,7 +314,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
 
 fn parse_create(args: &[String]) -> Result<Command> {
     if args.is_empty() {
-        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--method zstd] [--level 22] [--block 268435456]");
+        bail!("create requires an output path.\nUsage: arcmax create <output.arc> <path...> [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>]");
     }
 
     let mut output: Option<PathBuf> = None;
@@ -312,6 +322,8 @@ fn parse_create(args: &[String]) -> Result<Command> {
     let mut method_str = "zstd".to_string();
     let mut level: i32 = 22;
     let mut block_threshold: usize = 256 * 1024 * 1024;
+    let mut volume_size: Option<u64> = None;
+    let mut recovery_percent: u8 = 0;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -340,6 +352,35 @@ fn parse_create(args: &[String]) -> Result<Command> {
                 block_threshold =
                     parse_size(v).with_context(|| format!("Invalid --block '{v}'"))?;
             }
+            "--volume" | "-v" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --volume"))?;
+                let sz = parse_size_u64(v).with_context(|| format!("Invalid --volume '{v}'"))?;
+                if sz < VolumeWriter::MIN_VOLUME_SIZE {
+                    bail!(
+                        "Volume size {} is below minimum {} bytes",
+                        sz,
+                        VolumeWriter::MIN_VOLUME_SIZE
+                    );
+                }
+                volume_size = Some(sz);
+            }
+            "--recovery" | "-r" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after --recovery"))?;
+                let trimmed = v.trim().trim_end_matches('%');
+                let pct: u8 = trimmed
+                    .parse()
+                    .with_context(|| format!("Invalid --recovery '{v}'"))?;
+                if pct > 100 {
+                    bail!("--recovery percentage must be 0..=100, got {pct}");
+                }
+                recovery_percent = pct;
+            }
             arg if !arg.starts_with('-') => {
                 if output.is_none() {
                     output = Some(PathBuf::from(arg));
@@ -363,6 +404,8 @@ fn parse_create(args: &[String]) -> Result<Command> {
         inputs,
         method,
         block_threshold,
+        volume_size,
+        recovery_percent,
     }))
 }
 
@@ -476,8 +519,20 @@ fn parse_verify(args: &[String]) -> Result<Command> {
     Ok(Command::Verify(VerifyOpts { input, password }))
 }
 
+fn parse_repair(args: &[String]) -> Result<Command> {
+    if args.is_empty() {
+        bail!("repair requires an archive path.\nUsage: arcmax repair <input.arc>");
+    }
+    if args.len() > 1 {
+        bail!("Unexpected extra argument '{}' for repair", args[1]);
+    }
+    Ok(Command::Repair(RepairOpts {
+        input: PathBuf::from(&args[0]),
+    }))
+}
+
 /// Parse a size string: accepts plain integers or suffixes K/M/G (case-insensitive).
-fn parse_size(s: &str) -> Result<usize> {
+fn parse_size_u64(s: &str) -> Result<u64> {
     let s = s.trim();
     let (digits, suffix) = s
         .find(|c: char| c.is_ascii_alphabetic())
@@ -493,7 +548,13 @@ fn parse_size(s: &str) -> Result<usize> {
         "G" | "GB" | "GIB" => 1 << 30,
         other => bail!("Unknown size suffix '{other}'. Use K, M, or G."),
     };
-    Ok((n * mul) as usize)
+    n.checked_mul(mul)
+        .ok_or_else(|| anyhow::anyhow!("Size overflows u64: '{s}'"))
+}
+
+fn parse_size(s: &str) -> Result<usize> {
+    let sz = parse_size_u64(s)?;
+    usize::try_from(sz).with_context(|| format!("Size overflows usize: '{s}'"))
 }
 
 fn build_method(name: &str, level: i32) -> Result<Method> {
@@ -616,6 +677,8 @@ fn wizard_create() -> Result<()> {
         inputs,
         method,
         block_threshold: 256 * 1024 * 1024,
+        volume_size: None,
+        recovery_percent: 0,
     })
 }
 
@@ -700,9 +763,6 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
         }
     }
 
-    let file = std::fs::File::create(&opts.output)
-        .with_context(|| format!("creating {}", opts.output.display()))?;
-
     // Print summary before spawning the renderer so it doesn't clobber the 3-line block.
     println!(
         "Packing {total_files} files ({}) into {}",
@@ -714,45 +774,97 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
     let tx2 = tx.clone();
     let start = Instant::now();
 
-    let mut writer = ArchiveWriter::new(file)
-        .context("initializing archive writer")?
-        .with_method(opts.method)
-        .with_block_threshold(opts.block_threshold)
-        .with_progress(move |p: WriteProgress| {
-            let _ = tx2.try_send(ProgressEvent::Writing {
-                block_id: p.block_id,
-                total_blocks_hint: est_blocks,
-                files_in_block: p.files_in_block,
-                ratio: p.block_ratio,
-                bytes_done: p.total_uncompressed_bytes,
-                total_bytes,
+    let (arc_size, vol_count) = if let Some(vol_size) = opts.volume_size {
+        let mut writer = ArchiveWriter::create_volumes(&opts.output, vol_size)
+            .context("initializing multi-volume archive writer")?
+            .with_method(opts.method)
+            .with_block_threshold(opts.block_threshold)
+            .with_recovery_percent(opts.recovery_percent)
+            .with_progress(move |p: WriteProgress| {
+                let _ = tx2.try_send(ProgressEvent::Writing {
+                    block_id: p.block_id,
+                    total_blocks_hint: est_blocks,
+                    files_in_block: p.files_in_block,
+                    ratio: p.block_ratio,
+                    bytes_done: p.total_uncompressed_bytes,
+                    total_bytes,
+                });
             });
-        });
 
-    let write_res = (|| -> Result<()> {
-        for input in &opts.inputs {
-            add_path(&mut writer, input)?;
+        let write_res = (|| -> Result<Vec<PathBuf>> {
+            for input in &opts.inputs {
+                add_path(&mut writer, input)?;
+            }
+            let vol = writer.finish().context("finalizing archive")?;
+            vol.finish_volumes().context("flushing volumes")
+        })();
+        match write_res {
+            Ok(paths) => {
+                let total_vol_bytes: u64 = paths
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                (total_vol_bytes, Some(paths.len()))
+            }
+            Err(err) => {
+                drop(tx);
+                let _ = renderer.join();
+                return Err(err);
+            }
         }
-        writer.finish().context("finalizing archive")?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        drop(tx);
-        let _ = renderer.join();
-        return Err(err);
-    }
+    } else {
+        let file = std::fs::File::create(&opts.output)
+            .with_context(|| format!("creating {}", opts.output.display()))?;
+        let mut writer = ArchiveWriter::new(file)
+            .context("initializing archive writer")?
+            .with_method(opts.method)
+            .with_block_threshold(opts.block_threshold)
+            .with_recovery_percent(opts.recovery_percent)
+            .with_progress(move |p: WriteProgress| {
+                let _ = tx2.try_send(ProgressEvent::Writing {
+                    block_id: p.block_id,
+                    total_blocks_hint: est_blocks,
+                    files_in_block: p.files_in_block,
+                    ratio: p.block_ratio,
+                    bytes_done: p.total_uncompressed_bytes,
+                    total_bytes,
+                });
+            });
+
+        let write_res = (|| -> Result<()> {
+            for input in &opts.inputs {
+                add_path(&mut writer, input)?;
+            }
+            writer.finish().context("finalizing archive")?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            drop(tx);
+            let _ = renderer.join();
+            return Err(err);
+        }
+
+        let size = std::fs::metadata(&opts.output)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        (size, None)
+    };
 
     let elapsed = start.elapsed();
-    let arc_size = std::fs::metadata(&opts.output)
-        .map(|m| m.len())
-        .unwrap_or(0);
     let ratio_pct = arc_size as f64 / total_bytes.max(1) as f64 * 100.0;
 
-    let summary = format!(
-        "{total_files} files | {} → {} ({ratio_pct:.1}%)",
-        format_bytes(total_bytes),
-        format_bytes(arc_size),
-    );
+    let summary = match vol_count {
+        Some(n) => format!(
+            "{total_files} files | {} → {} ({ratio_pct:.1}%, {n} volumes)",
+            format_bytes(total_bytes),
+            format_bytes(arc_size),
+        ),
+        None => format!(
+            "{total_files} files | {} → {} ({ratio_pct:.1}%)",
+            format_bytes(total_bytes),
+            format_bytes(arc_size),
+        ),
+    };
     let _ = tx.send(ProgressEvent::Done { elapsed, summary });
     let _ = renderer.join();
 
@@ -760,9 +872,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
 }
 
 fn cmd_extract(opts: ExtractOpts) -> Result<()> {
-    let file = std::fs::File::open(&opts.input)
-        .with_context(|| format!("opening {}", opts.input.display()))?;
-    let mut reader = AnyArchiveReader::open(file, opts.password)
+    let mut reader = AnyArchiveReader::open_file(&opts.input, opts.password.as_deref())
         .with_context(|| format!("reading {}", opts.input.display()))?;
 
     let entries = reader.entries();
@@ -815,9 +925,7 @@ fn cmd_extract(opts: ExtractOpts) -> Result<()> {
 }
 
 fn cmd_list(opts: ListOpts) -> Result<()> {
-    let file = std::fs::File::open(&opts.input)
-        .with_context(|| format!("opening {}", opts.input.display()))?;
-    let reader = AnyArchiveReader::open(file, opts.password)
+    let reader = AnyArchiveReader::open_file(&opts.input, opts.password.as_deref())
         .with_context(|| format!("reading {}", opts.input.display()))?;
 
     let entries = reader.entries();
@@ -850,9 +958,7 @@ fn cmd_list(opts: ListOpts) -> Result<()> {
 }
 
 fn cmd_verify(opts: VerifyOpts) -> Result<()> {
-    let file = std::fs::File::open(&opts.input)
-        .with_context(|| format!("opening {}", opts.input.display()))?;
-    let mut reader = AnyArchiveReader::open(file, opts.password)
+    let mut reader = AnyArchiveReader::open_file(&opts.input, opts.password.as_deref())
         .with_context(|| format!("reading {}", opts.input.display()))?;
 
     let entries = reader.entries();
@@ -906,6 +1012,21 @@ fn cmd_verify(opts: VerifyOpts) -> Result<()> {
     Ok(())
 }
 
+fn cmd_repair(opts: RepairOpts) -> Result<()> {
+    let report = repair_archive(&opts.input)
+        .with_context(|| format!("repairing {}", opts.input.display()))?;
+    println!(
+        "Checked {} shards: {} corrupted, {} repaired ({} bytes repaired, footer_repaired={}, locator_repaired={})",
+        report.shards_checked,
+        report.corrupted_shards,
+        report.repaired_shards,
+        report.bytes_repaired,
+        report.footer_repaired,
+        report.locator_repaired
+    );
+    Ok(())
+}
+
 // ============================================================================
 // Filesystem helpers
 // ============================================================================
@@ -913,7 +1034,7 @@ fn cmd_verify(opts: VerifyOpts) -> Result<()> {
 /// Recursively walk a path and add all files to the writer.
 /// Directories are stored with the directory name as the archive prefix.
 /// Plain files are stored under their filename only.
-fn add_path(writer: &mut ArchiveWriter<std::fs::File>, path: &Path) -> Result<()> {
+fn add_path<W: Write + Seek>(writer: &mut ArchiveWriter<W>, path: &Path) -> Result<()> {
     if path.is_file() {
         let name = path
             .file_name()
@@ -983,7 +1104,8 @@ fn print_help() {
     println!("  arcmax extract <input.arc> [dest-dir] [-o <dir>] [-p <password>]");
     println!("  arcmax list    <input.arc> [-p <password>]");
     println!("  arcmax verify  <input.arc> [-p <password>]");
-    println!("  arcmax create  <output.arc> <path...> [--method zstd] [--level 22] [--block 256M]");
+    println!("  arcmax repair  <input.arc>");
+    println!("  arcmax create  <output.arc> <path...> [--method zstd] [--level 22] [--block 256M] [--volume <SIZE>] [--recovery <PCT>]");
     println!("  arcmax                                           — interactive wizard");
     println!();
     println!("OPTIONS:");
@@ -992,8 +1114,10 @@ fn print_help() {
     println!("  -m, --method   METHOD      Compression algorithm for create (default: zstd)");
     println!("  -l, --level    N           Zstd level 1-22 (default: 22)");
     println!("  -b, --block    N[K|M|G]    Solid block size for create (default: 256M)");
+    println!("  -v, --volume   N[K|M|G]    Split output into multi-volume files (.001, .002, ...)");
+    println!("  -r, --recovery PCT         Add Reed-Solomon recovery record (1-100%)");
     println!();
-    println!("ALIASES: extract=x/e, list=l/t, verify=v, create=c");
+    println!("ALIASES: extract=x/e, list=l/t, verify=v, create=c, repair=r");
 }
 
 fn print_version() {
@@ -1011,6 +1135,7 @@ pub fn run() -> Result<()> {
         Command::Extract(opts) => cmd_extract(opts),
         Command::List(opts) => cmd_list(opts),
         Command::Verify(opts) => cmd_verify(opts),
+        Command::Repair(opts) => cmd_repair(opts),
         Command::Interactive => interactive_wizard(),
         Command::Help => {
             print_help();
@@ -1020,5 +1145,79 @@ pub fn run() -> Result<()> {
             print_version();
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arcmax_cli_unit_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_create_list_verify_extract_multi_volume_with_recovery() {
+        let root = temp_dir("cli_vol_rec");
+        let src = root.join("payload");
+        std::fs::create_dir_all(&src).unwrap();
+        let data = b"CLI multi-volume recovery test content! ".repeat(400);
+        std::fs::write(src.join("data.txt"), &data).unwrap();
+
+        let base_arc = root.join("out.arc");
+        let vol1 = root.join("out.arc.001");
+        let extract_dir = root.join("extracted");
+
+        let args = vec![
+            "arcmax".to_string(),
+            "create".to_string(),
+            base_arc.to_string_lossy().into_owned(),
+            src.to_string_lossy().into_owned(),
+            "--method".to_string(),
+            "store".to_string(),
+            "--volume".to_string(),
+            "4K".to_string(),
+            "--recovery".to_string(),
+            "15".to_string(),
+        ];
+        match parse_args(&args).unwrap() {
+            Command::Create(opts) => {
+                assert_eq!(opts.volume_size, Some(4096));
+                assert_eq!(opts.recovery_percent, 15);
+                cmd_create(opts).unwrap();
+            }
+            _ => panic!("expected Command::Create"),
+        }
+
+        assert!(vol1.exists());
+        assert!(root.join("out.arc.002").exists());
+        assert!(root.join("out.arc.003").exists());
+
+        cmd_list(ListOpts {
+            input: vol1.clone(),
+            password: None,
+        })
+        .unwrap();
+        cmd_verify(VerifyOpts {
+            input: vol1.clone(),
+            password: None,
+        })
+        .unwrap();
+        cmd_extract(ExtractOpts {
+            input: vol1,
+            dest: extract_dir.clone(),
+            password: None,
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(extract_dir.join("payload/data.txt")).unwrap(), data);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -10,17 +10,16 @@ use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
 use crate::codec::lzp::LzpOptions;
-use crate::codec::ppmd::PpmdOptions;
+use crate::codec::mm::MmOptions;
+use crate::codec::ppmd::{PpmdOptions, PpmdRestoreMethod, PpmdVariant};
 use crate::codec::rep::RepOptions;
 use crate::codec::snappy::SnappyOptions;
 use crate::codec::tornado::TornadoOptions;
+use crate::codec::tta::TtaOptions;
 use crate::codec::xz::XzOptions;
 use crate::codec::zstd::ZstdOptions;
-use crate::crypto::EncryptionOptions;
+use crate::crypto::{CipherMode, EncryptionOptions, KdfAlgorithm};
 use crate::srep::SrepConfig;
-
-#[cfg(feature = "bsc")]
-use crate::codec::BscOptions;
 
 #[derive(Debug, Clone)]
 pub enum Method {
@@ -38,6 +37,8 @@ pub enum Method {
     Grzip(GrzipOptions),
     Lzp(LzpOptions),
     Dict(DictOptions),
+    Mm(MmOptions),
+    Tta(TtaOptions),
     Delta(DeltaOptions),
     BcjX86(BcjX86Options),
     Dispack(DispackOptions),
@@ -59,9 +60,6 @@ pub enum Method {
     /// Sentinel for the archive writer: resolve the best method per-file at
     /// write time via the filetype router. Never stored in a block header.
     Auto,
-    /// libbsc BWT+QLFC codec — requires the `bsc` feature.
-    #[cfg(feature = "bsc")]
-    Bsc(BscOptions),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +115,25 @@ impl fmt::Display for Method {
             }
             Method::Snappy(_) => f.write_str("snappy"),
             Method::Ppmd(options) => {
-                write!(f, "ppmd:o{}:mem{}", options.order, options.memory_size)
+                let variant = match options.variant {
+                    PpmdVariant::I => "ppmd",
+                    PpmdVariant::H => "ppmdh",
+                    PpmdVariant::Seven => "ppmd7",
+                    PpmdVariant::Eight => "ppmd8",
+                    PpmdVariant::J => "ppmdj",
+                    PpmdVariant::Rar3 => "rar3ppmd",
+                    PpmdVariant::G => "ppmdg",
+                };
+                let restore = match options.restore_method {
+                    PpmdRestoreMethod::Restart => 0,
+                    PpmdRestoreMethod::CutOff => 1,
+                    PpmdRestoreMethod::Freeze => 2,
+                };
+                write!(
+                    f,
+                    "{variant}:o{}:mem{}:r{restore}",
+                    options.order, options.memory_size
+                )
             }
             Method::Rep(_) => f.write_str("rep"),
             Method::Srep(_) => f.write_str("srep"),
@@ -126,6 +142,56 @@ impl fmt::Display for Method {
                 write!(f, "lzp:m{}:h{}", options.min_match, options.hash_size_log)
             }
             Method::Dict(_) => f.write_str("dict"),
+            Method::Mm(options) => {
+                f.write_str("mm")?;
+                if options.mode != 9 {
+                    write!(f, ":m{}", options.mode)?;
+                }
+                if options.skip_header {
+                    f.write_str(":d")?;
+                }
+                if options.is_float {
+                    f.write_str(":f")?;
+                }
+                if options.num_chan != 0 {
+                    write!(f, ":c{}", options.num_chan)?;
+                }
+                if options.word_size != 0 {
+                    write!(f, ":w{}", options.word_size)?;
+                }
+                if options.offset != 0 {
+                    write!(f, ":o{}", options.offset)?;
+                }
+                if options.reorder != 0 {
+                    write!(f, ":r{}", options.reorder)?;
+                }
+                Ok(())
+            }
+            Method::Tta(options) => {
+                f.write_str("tta")?;
+                if options.level != 3 {
+                    write!(f, ":m{}", options.level)?;
+                }
+                if options.skip_header {
+                    f.write_str(":d")?;
+                }
+                if options.is_float {
+                    f.write_str(":f")?;
+                }
+                if options.num_chan != 0 {
+                    write!(f, ":c{}", options.num_chan)?;
+                }
+                if options.word_size != 0 {
+                    write!(f, ":w{}", options.word_size)?;
+                }
+                if options.offset != 0 {
+                    write!(f, ":o{}", options.offset)?;
+                }
+                if options.raw_data != 0 {
+                    write!(f, ":r{}", options.raw_data)?;
+                }
+                Ok(())
+            }
             Method::Delta(options) => write!(f, "delta:{}", options.stride),
             Method::BcjX86(_) => f.write_str("exe"),
             Method::Dispack(_) => f.write_str("dispack"),
@@ -137,13 +203,49 @@ impl fmt::Display for Method {
                     options.row_stride, options.bytes_per_pixel
                 )
             }
-            Method::Encryption(_) => f.write_str("encryption"),
-            Method::Blocked(options) => {
+            Method::Encryption(options) => {
+                let mode = match options.mode {
+                    CipherMode::Ctr => "ctr",
+                    CipherMode::Cfb => "cfb",
+                };
+                let kdf = match options.kdf {
+                    KdfAlgorithm::Pbkdf2 => "pbkdf2",
+                    KdfAlgorithm::Argon2id => "argon2id",
+                };
                 write!(
                     f,
-                    "4x4:b{}:t{}:{}",
-                    options.block_size, options.threads, options.inner
-                )
+                    "{}/{}:kdf={}:n{}",
+                    options.cipher.canonical_name(),
+                    mode,
+                    kdf,
+                    options.iterations
+                )?;
+                if options.rounds != 0 {
+                    write!(f, ":r{}", options.rounds)?;
+                }
+                if !options.salt.is_empty() {
+                    f.write_str(":s")?;
+                    write_hex(f, &options.salt)?;
+                }
+                if !options.iv.is_empty() {
+                    f.write_str(":i")?;
+                    write_hex(f, &options.iv)?;
+                }
+                if !options.verification_code.is_empty() {
+                    f.write_str(":c")?;
+                    write_hex(f, &options.verification_code)?;
+                }
+                if options.fixed_hex {
+                    f.write_str(":f")?;
+                }
+                Ok(())
+            }
+            Method::Blocked(options) => {
+                write!(f, "4x4:b{}:t{}", options.block_size, options.threads)?;
+                if let Some(ratio) = options.min_compress_ratio {
+                    write!(f, ":r{ratio}")?;
+                }
+                write!(f, ":{}", options.inner)
             }
             Method::Pipeline(stages) => {
                 let parts = stages.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -164,8 +266,6 @@ impl fmt::Display for Method {
             ),
             Method::Lpc(opts) => write!(f, "lpc:{}", opts.max_order),
             Method::Auto => f.write_str("auto"),
-            #[cfg(feature = "bsc")]
-            Method::Bsc(_) => f.write_str("bsc"),
         }
     }
 }
@@ -352,6 +452,22 @@ impl Method {
                 mem = 8,
                 par = false
             ),
+            Method::Mm(_) => cap!(
+                comp = 400,
+                decomp = 600,
+                ratio = 100,
+                min = 512,
+                mem = 2,
+                par = false
+            ),
+            Method::Tta(_) => cap!(
+                comp = 80,
+                decomp = 120,
+                ratio = 55,
+                min = 512,
+                mem = 6,
+                par = false
+            ),
 
             // ── Byte-level filters ───────────────────────────────────────────
             Method::Delta(_) => cap!(
@@ -460,18 +576,16 @@ impl Method {
                 })
                 .unwrap_or_default(),
 
-            // ── Blocked / Auto / BSC ─────────────────────────────────────────
+            // ── Blocked / Auto ───────────────────────────────────────────────
             Method::Blocked(opts) => opts.inner.capabilities(),
             Method::Auto => CodecCapabilities::default(),
-            #[cfg(feature = "bsc")]
-            Method::Bsc(_) => cap!(
-                comp = 50,
-                decomp = 300,
-                ratio = 17,
-                min = 4096,
-                mem = 256,
-                par = true
-            ),
         }
     }
+}
+
+fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
+    for &b in bytes {
+        write!(f, "{b:02x}")?;
+    }
+    Ok(())
 }

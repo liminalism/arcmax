@@ -29,9 +29,6 @@ use crate::codec::zstd::ZstdOptions;
 use crate::method::Method;
 use crate::srep::SrepConfig;
 
-#[cfg(feature = "bsc")]
-use crate::codec::BscOptions;
-
 // ── FileTypeHint ──────────────────────────────────────────────────────────────
 
 /// Broad file-type classification used for codec pipeline selection.
@@ -371,17 +368,12 @@ pub fn detect(filename: &str, header: &[u8]) -> FileTypeHint {
 
 /// The codec to prefer for text / source / markup files.
 ///
-/// Both PPMd and BSC (BWT+QLFC) have strong high-order statistical models that
-/// outperform general-purpose LZ codecs on natural language and source code.
-/// BSC tends to win on larger blocks (> 1 MiB) but requires the `bsc` Cargo
-/// feature and a GCC toolchain.
+/// PPMd has a strong high-order statistical model that outperforms
+/// general-purpose LZ codecs on natural language and source code.
 #[derive(Debug, Clone)]
 pub enum TextCodec {
     /// PPMd order-12, 32 MiB context window.
     Ppmd(PpmdOptions),
-    /// libbsc BWT+QLFC — requires the `bsc` feature.
-    #[cfg(feature = "bsc")]
-    Bsc(BscOptions),
     /// Fall back to `SuggestionConfig::default_codec` unchanged.
     Default,
 }
@@ -503,18 +495,6 @@ impl SuggestionConfig {
     pub fn with_ppmd_text() -> Self {
         Self {
             text_codec: TextCodec::Ppmd(PpmdOptions::default()),
-            ..Self::default()
-        }
-    }
-
-    /// Use BSC for text files.
-    ///
-    /// BSC typically achieves better ratios than PPMd on blocks > 1 MiB.
-    /// Requires the `bsc` Cargo feature.
-    #[cfg(feature = "bsc")]
-    pub fn with_bsc_text() -> Self {
-        Self {
-            text_codec: TextCodec::Bsc(BscOptions::default()),
             ..Self::default()
         }
     }
@@ -644,8 +624,6 @@ pub fn suggest_pipeline(hint: FileTypeHint, cfg: &SuggestionConfig) -> Method {
         // repetition without needing byte-exact dedup.
         FileTypeHint::Text => match &cfg.text_codec {
             TextCodec::Ppmd(opts) => Method::Ppmd(*opts),
-            #[cfg(feature = "bsc")]
-            TextCodec::Bsc(opts) => Method::Bsc(*opts),
             TextCodec::Default => cfg.default_codec.clone(),
         },
 

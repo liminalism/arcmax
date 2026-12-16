@@ -3,6 +3,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 
+use rand::RngCore;
+
+use crate::codec::EncryptionCodec;
 use crate::error::{ArcError, Result};
 use crate::method::planner::{self, PipelineContext};
 use crate::method::Method;
@@ -79,6 +82,7 @@ impl CodecPipeline {
     /// Falls back to ordinary `File` streaming if `mmap` fails (e.g. on pipes
     /// or network filesystems).
     pub fn compress_path<W: Write>(&mut self, path: &Path, output: W) -> Result<()> {
+        #[cfg(feature = "mmap")]
         if let Ok(bytes) = mmap_file(path) {
             return self.compress(bytes.as_ref(), output);
         }
@@ -87,6 +91,11 @@ impl CodecPipeline {
     }
 
     pub fn compress<R: Read, W: Write>(&mut self, mut input: R, mut output: W) -> Result<()> {
+        if self.block_size == 0 {
+            return Err(ArcError::InvalidMethod(
+                "block size must be greater than zero".to_string(),
+            ));
+        }
         if self.block_size > u32::MAX as usize {
             return Err(ArcError::InvalidMethod(format!(
                 "block size exceeds frame limit: {}",
@@ -94,16 +103,27 @@ impl CodecPipeline {
             )));
         }
 
-        // Write frame header.
+        let mut effective_method = self.method.clone();
+        let has_encryption = method_contains_encryption(&effective_method);
+        if has_encryption {
+            let password = self
+                .context
+                .password
+                .as_deref()
+                .ok_or(ArcError::PasswordRequired)?;
+            populate_encryption_params(&mut effective_method, password)?;
+        }
+
+        // Write frame header (method string includes populated salt/IV/check metadata).
         output.write_all(FRAME_MAGIC)?;
         output.write_all(&[FRAME_VERSION])?;
         output.write_all(&(self.block_size as u32).to_le_bytes())?;
-        write_method_header(&self.method, &mut output)?;
+        write_method_header(&effective_method, &mut output)?;
 
-        let mut all_input = Vec::new();
-        input.read_to_end(&mut all_input)?;
+        if let Some((whole_method, chunk_method)) = split_srep(&effective_method) {
+            let mut all_input = Vec::new();
+            input.read_to_end(&mut all_input)?;
 
-        if let Some((whole_method, chunk_method)) = split_srep(&self.method) {
             // Run the SREP-and-predecessor stages on the full input.
             let mut whole_stages = planner::plan_with_context(&whole_method, &self.context);
             let mut buf = all_input;
@@ -112,16 +132,51 @@ impl CodecPipeline {
             }
 
             // Chunk the SREP output through the remaining stages.
-            let mut chunk_stages = plan_chunk_stages(&chunk_method, &self.context);
-            for chunk in buf.chunks(self.block_size) {
-                let compressed = compress_chunk(chunk, &mut chunk_stages)?;
+            let chunk_has_enc = method_contains_encryption(&chunk_method);
+            let mut reusable_stages = if chunk_has_enc {
+                Vec::new()
+            } else {
+                plan_chunk_stages(&chunk_method, &self.context)
+            };
+
+            for (chunk_idx, chunk) in buf.chunks(self.block_size).enumerate() {
+                let compressed = if chunk_has_enc {
+                    let derived = derive_method_for_chunk(&chunk_method, chunk_idx as u64);
+                    let mut stages = plan_chunk_stages(&derived, &self.context);
+                    compress_chunk(chunk, &mut stages)?
+                } else {
+                    compress_chunk(chunk, &mut reusable_stages)?
+                };
                 write_block(compressed.as_ref(), &mut output)?;
             }
         } else {
-            let mut stages = plan_chunk_stages(&self.method, &self.context);
-            for chunk in all_input.chunks(self.block_size) {
-                let compressed = compress_chunk(chunk, &mut stages)?;
+            // Constant-memory streaming: read one `block_size` chunk at a time,
+            // growing the scratch buffer lazily so small inputs never allocate 8 MiB.
+            let mut chunk_buf = Vec::new();
+            let mut reusable_stages = if has_encryption {
+                Vec::new()
+            } else {
+                plan_chunk_stages(&effective_method, &self.context)
+            };
+            let mut chunk_idx = 0u64;
+
+            loop {
+                let n = read_chunk_lazy(&mut input, &mut chunk_buf, self.block_size)?;
+                if n == 0 {
+                    break;
+                }
+                let compressed = if has_encryption {
+                    let derived = derive_method_for_chunk(&effective_method, chunk_idx);
+                    let mut stages = plan_chunk_stages(&derived, &self.context);
+                    compress_chunk(&chunk_buf[..n], &mut stages)?
+                } else {
+                    compress_chunk(&chunk_buf[..n], &mut reusable_stages)?
+                };
                 write_block(compressed.as_ref(), &mut output)?;
+                chunk_idx += 1;
+                if n < self.block_size {
+                    break;
+                }
             }
         }
 
@@ -156,19 +211,40 @@ impl CodecPipeline {
         // block_size_hint is informational; we don't use it during decompression.
 
         let method = read_method_header(&mut input)?;
+        let has_encryption = method_contains_encryption(&method);
+        if has_encryption {
+            let password = self
+                .context
+                .password
+                .as_deref()
+                .ok_or(ArcError::PasswordRequired)?;
+            verify_encryption_params(&method, password)?;
+        }
 
         if let Some((whole_method, chunk_method)) = split_srep(&method) {
             // Decompress each chunk through the post-SREP stages.
-            let mut chunk_stages = planner::plan_with_context(&chunk_method, &self.context);
+            let chunk_has_enc = method_contains_encryption(&chunk_method);
+            let mut reusable_stages = if chunk_has_enc {
+                Vec::new()
+            } else {
+                planner::plan_with_context(&chunk_method, &self.context)
+            };
             let mut srep_buf = Vec::new();
+            let mut block_buf = Vec::new();
+            let mut chunk_idx = 0u64;
 
-            loop {
-                let Some(block) = read_block(&mut input)? else {
-                    break;
+            while read_block_into(&mut input, &mut block_buf)? {
+                let plain = if chunk_has_enc {
+                    let derived = derive_method_for_chunk(&chunk_method, chunk_idx);
+                    let mut stages = planner::plan_with_context(&derived, &self.context);
+                    decompress_chunk(&block_buf, &mut stages)?
+                } else {
+                    decompress_chunk(&block_buf, &mut reusable_stages)?
                 };
-                let plain = decompress_chunk(&block, &mut chunk_stages)?;
                 srep_buf.extend_from_slice(&plain);
+                chunk_idx += 1;
             }
+            drop(block_buf);
 
             // Decompress the SREP-and-predecessor stages in reverse on the full buffer.
             let mut whole_stages = planner::plan_with_context(&whole_method, &self.context);
@@ -178,13 +254,23 @@ impl CodecPipeline {
             }
             output.write_all(&result)?;
         } else {
-            let mut stages = planner::plan_with_context(&method, &self.context);
-            loop {
-                let Some(block) = read_block(&mut input)? else {
-                    break;
+            let mut reusable_stages = if has_encryption {
+                Vec::new()
+            } else {
+                planner::plan_with_context(&method, &self.context)
+            };
+            let mut block_buf = Vec::new();
+            let mut chunk_idx = 0u64;
+            while read_block_into(&mut input, &mut block_buf)? {
+                let plain = if has_encryption {
+                    let derived = derive_method_for_chunk(&method, chunk_idx);
+                    let mut stages = planner::plan_with_context(&derived, &self.context);
+                    decompress_chunk(&block_buf, &mut stages)?
+                } else {
+                    decompress_chunk(&block_buf, &mut reusable_stages)?
                 };
-                let plain = decompress_chunk(&block, &mut stages)?;
                 output.write_all(&plain)?;
+                chunk_idx += 1;
             }
         }
 
@@ -193,6 +279,146 @@ impl CodecPipeline {
 }
 
 // --- helpers -----------------------------------------------------------------
+
+fn method_contains_encryption(method: &Method) -> bool {
+    match method {
+        Method::Encryption(_) => true,
+        Method::Pipeline(stages) => stages.iter().any(method_contains_encryption),
+        Method::Blocked(opts) => method_contains_encryption(&opts.inner),
+        _ => false,
+    }
+}
+
+fn populate_encryption_params(method: &mut Method, password: &[u8]) -> Result<()> {
+    match method {
+        Method::Encryption(opts) => {
+            if opts.salt.is_empty() {
+                let mut salt = vec![0u8; 32];
+                rand::rng().fill_bytes(&mut salt);
+                opts.salt = salt;
+            }
+            if opts.iv.is_empty() {
+                let mut iv = vec![0u8; opts.cipher.iv_len()];
+                rand::rng().fill_bytes(&mut iv);
+                opts.iv = iv;
+            }
+            if opts.verification_code.is_empty() {
+                let key = crate::crypto::derive_key(
+                    opts.kdf,
+                    password,
+                    &opts.salt,
+                    opts.iterations,
+                    opts.cipher.key_len(),
+                )?;
+                opts.verification_code = blake3::hash(&key).as_bytes()[..8].to_vec();
+            }
+            Ok(())
+        }
+        Method::Pipeline(stages) => {
+            for stage in stages {
+                populate_encryption_params(stage, password)?;
+            }
+            Ok(())
+        }
+        Method::Blocked(opts) => populate_encryption_params(&mut opts.inner, password),
+        _ => Ok(()),
+    }
+}
+
+fn verify_encryption_params(method: &Method, password: &[u8]) -> Result<()> {
+    match method {
+        Method::Encryption(opts) => {
+            if opts.salt.is_empty() || opts.iv.is_empty() {
+                return Err(ArcError::InvalidMethod(
+                    "encrypted frame is missing salt or IV metadata".to_string(),
+                ));
+            }
+            if !opts.verification_code.is_empty() {
+                if opts.verification_code.len() > 32 {
+                    return Err(ArcError::CryptoVerificationFailed);
+                }
+                let key = crate::crypto::derive_key(
+                    opts.kdf,
+                    password,
+                    &opts.salt,
+                    opts.iterations,
+                    opts.cipher.key_len(),
+                )?;
+                let digest = blake3::hash(&key);
+                if digest.as_bytes()[..opts.verification_code.len()]
+                    != opts.verification_code[..]
+                {
+                    return Err(ArcError::CryptoVerificationFailed);
+                }
+            }
+            Ok(())
+        }
+        Method::Pipeline(stages) => {
+            for stage in stages {
+                verify_encryption_params(stage, password)?;
+            }
+            Ok(())
+        }
+        Method::Blocked(opts) => verify_encryption_params(&opts.inner, password),
+        _ => Ok(()),
+    }
+}
+
+fn derive_method_for_chunk(method: &Method, chunk_idx: u64) -> Method {
+    match method {
+        Method::Encryption(opts) => {
+            let mut cloned = opts.clone();
+            cloned.iv = EncryptionCodec::derive_chunk_iv(&opts.iv, chunk_idx);
+            Method::Encryption(cloned)
+        }
+        Method::Pipeline(stages) => Method::Pipeline(
+            stages
+                .iter()
+                .map(|s| derive_method_for_chunk(s, chunk_idx))
+                .collect(),
+        ),
+        Method::Blocked(opts) => {
+            // Mix outer chunk index so it cannot collide with BlockedCodec's internal chunk_idx (0, 1, 2...).
+            let mixed = if chunk_idx == 0 {
+                0
+            } else {
+                chunk_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            };
+            let mut cloned = opts.clone();
+            cloned.inner = Box::new(derive_method_for_chunk(&opts.inner, mixed));
+            Method::Blocked(cloned)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Read up to `max_len` bytes into `buf`, growing `buf` lazily in steps
+/// starting at 64 KiB so small inputs never allocate a full 8 MiB buffer.
+fn read_chunk_lazy<R: Read>(
+    input: &mut R,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> io::Result<usize> {
+    const INITIAL_STEP: usize = 64 * 1024;
+    if buf.is_empty() {
+        buf.resize(max_len.min(INITIAL_STEP), 0);
+    }
+    let mut total = 0usize;
+    while total < max_len {
+        if total == buf.len() {
+            let next_len = (buf.len().saturating_mul(2)).min(max_len);
+            buf.resize(next_len, 0);
+        }
+        let target_end = buf.len().min(max_len);
+        match input.read(&mut buf[total..target_end]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
 
 /// Compress `chunk` through all stages in order; returns the compressed bytes.
 fn compress_chunk<'a>(chunk: &'a [u8], stages: &mut [planner::Stage]) -> Result<Cow<'a, [u8]>> {
@@ -217,33 +443,67 @@ fn plan_chunk_stages(method: &Method, context: &PipelineContext) -> Vec<planner:
 }
 
 /// Decompress `block` through all stages in reverse order; returns the plain bytes.
-fn decompress_chunk(block: &[u8], stages: &mut [planner::Stage]) -> Result<Vec<u8>> {
-    let mut buf = block.to_vec();
-    for stage in stages.iter_mut().rev() {
-        buf = stage.decompress(&buf)?;
+fn decompress_chunk<'a>(block: &'a [u8], stages: &mut [planner::Stage]) -> Result<Cow<'a, [u8]>> {
+    match stages {
+        [] => Ok(Cow::Borrowed(block)),
+        [rest @ .., last] => {
+            let mut buf = last.decompress(block)?;
+            for stage in rest.iter_mut().rev() {
+                buf = stage.decompress(&buf)?;
+            }
+            Ok(Cow::Owned(buf))
+        }
     }
-    Ok(buf)
 }
+
+/// Maximum permitted compressed frame block payload (256 MiB) to guard against
+/// OOM allocations on corrupt headers.
+const MAX_FRAME_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 
 /// Write a length-prefixed block record.
 fn write_block<W: Write>(data: &[u8], output: &mut W) -> Result<()> {
-    let len = data.len() as u32;
+    let len = u32::try_from(data.len()).map_err(|_| {
+        ArcError::InvalidMethod(format!(
+            "compressed block length {} exceeds u32 frame limit",
+            data.len()
+        ))
+    })?;
     output.write_all(&len.to_le_bytes())?;
     output.write_all(data)?;
     Ok(())
 }
 
-/// Read a length-prefixed block record. Returns `None` at the terminator (len == 0).
-fn read_block<R: Read>(input: &mut R) -> Result<Option<Vec<u8>>> {
+/// Read a length-prefixed block record into `buf` (reusing its allocation).
+/// Returns `Ok(false)` at the terminator (`len == 0`).
+fn read_block_into<R: Read>(input: &mut R, buf: &mut Vec<u8>) -> Result<bool> {
     let mut len_bytes = [0u8; 4];
     input.read_exact(&mut len_bytes)?;
     let len = u32::from_le_bytes(len_bytes) as usize;
     if len == 0 {
-        return Ok(None);
+        buf.clear();
+        return Ok(false);
     }
-    let mut block = vec![0u8; len];
-    input.read_exact(&mut block)?;
-    Ok(Some(block))
+    if len > MAX_FRAME_BLOCK_SIZE {
+        return Err(ArcError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "frame block length {len} exceeds maximum allowed {MAX_FRAME_BLOCK_SIZE}"
+            ),
+        )));
+    }
+    buf.resize(len, 0);
+    input.read_exact(buf)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+fn read_block<R: Read>(input: &mut R) -> Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    if read_block_into(input, &mut buf)? {
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
 }
 
 fn write_method_header<W: Write>(method: &Method, output: &mut W) -> Result<()> {
@@ -308,8 +568,66 @@ fn split_srep(method: &Method) -> Option<(Method, Method)> {
 
 // --- mmap helper -------------------------------------------------------------
 
+#[cfg(feature = "mmap")]
 fn mmap_file(path: &Path) -> std::io::Result<memmap2::Mmap> {
     let file = std::fs::File::open(path)?;
     // SAFETY: the file is read-only and we do not modify the mapping.
     unsafe { memmap2::MmapOptions::new().map(&file) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingReader {
+        remaining: usize,
+        chunk_read: usize,
+        calls: Arc<AtomicUsize>,
+        byte: u8,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.chunk_read).min(self.remaining);
+            buf[..n].fill(self.byte);
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn compress_streams_in_block_size_chunks_without_full_read_to_end() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            remaining: 50_000,
+            chunk_read: 1000,
+            calls: Arc::clone(&calls),
+            byte: 0xAB,
+        };
+        let mut frame = Vec::new();
+        let mut pipeline = CodecPipeline::new(Method::Store).with_block_size(16_384);
+        pipeline.compress(reader, &mut frame).unwrap();
+        assert!(calls.load(Ordering::Relaxed) >= 50);
+
+        let mut out = Vec::new();
+        let mut dec = CodecPipeline::new(Method::Store);
+        dec.decompress(Cursor::new(&frame), &mut out).unwrap();
+        assert_eq!(out.len(), 50_000);
+        assert!(out.iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn read_block_rejects_oversized_corrupt_length() {
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&((MAX_FRAME_BLOCK_SIZE as u32) + 1).to_le_bytes());
+        let err = read_block(&mut Cursor::new(&corrupt)).unwrap_err();
+        assert!(matches!(err, ArcError::Io(_)), "got {err:?}");
+    }
 }

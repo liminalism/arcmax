@@ -23,6 +23,7 @@ pub enum Lz4Mode {
 
 #[derive(Debug, Clone)]
 pub struct Lz4Codec {
+    #[cfg_attr(not(feature = "lz4"), allow(dead_code))]
     options: Lz4Options,
 }
 
@@ -44,38 +45,60 @@ impl Codec for Lz4Codec {
     }
 
     fn compress(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
-        let mut source = Vec::new();
-        input.read_to_end(&mut source)?;
+        #[cfg(feature = "lz4")]
+        {
+            let mut source = Vec::new();
+            input.read_to_end(&mut source)?;
 
-        let encoded = match self.options.mode {
-            Lz4Mode::SizePrependedBlock => lz4_flex::compress_prepend_size(&source),
-        };
-        output.write_all(&encoded)?;
+            let encoded = match self.options.mode {
+                Lz4Mode::SizePrependedBlock => lz4_flex::compress_prepend_size(&source),
+            };
+            output.write_all(&encoded)?;
 
-        Ok(CodecReport {
-            bytes_in: source.len() as u64,
-            bytes_out: encoded.len() as u64,
-        })
+            Ok(CodecReport {
+                bytes_in: source.len() as u64,
+                bytes_out: encoded.len() as u64,
+            })
+        }
+
+        #[cfg(not(feature = "lz4"))]
+        {
+            let _ = (input, output);
+            Err(ArcError::UnsupportedCodec(
+                "lz4 requires the 'lz4' feature".into(),
+            ))
+        }
     }
 
     fn decompress(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
-        let mut source = Vec::new();
-        input.read_to_end(&mut source)?;
+        #[cfg(feature = "lz4")]
+        {
+            let mut source = Vec::new();
+            input.read_to_end(&mut source)?;
 
-        let decoded = match self.options.mode {
-            Lz4Mode::SizePrependedBlock => {
-                lz4_flex::decompress_size_prepended(&source).map_err(|err| ArcError::Codec {
-                    codec: "lz4",
-                    message: err.to_string(),
-                })?
-            }
-        };
-        output.write_all(&decoded)?;
+            let decoded = match self.options.mode {
+                Lz4Mode::SizePrependedBlock => {
+                    lz4_flex::decompress_size_prepended(&source).map_err(|err| ArcError::Codec {
+                        codec: "lz4",
+                        message: err.to_string(),
+                    })?
+                }
+            };
+            output.write_all(&decoded)?;
 
-        Ok(CodecReport {
-            bytes_in: source.len() as u64,
-            bytes_out: decoded.len() as u64,
-        })
+            Ok(CodecReport {
+                bytes_in: source.len() as u64,
+                bytes_out: decoded.len() as u64,
+            })
+        }
+
+        #[cfg(not(feature = "lz4"))]
+        {
+            let _ = (input, output);
+            Err(ArcError::UnsupportedCodec(
+                "lz4 requires the 'lz4' feature".into(),
+            ))
+        }
     }
 
     fn memory_usage(&self, _direction: Direction) -> MemoryUsage {

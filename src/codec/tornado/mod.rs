@@ -3,8 +3,6 @@ pub(crate) mod codec;
 pub(crate) mod decode;
 pub(crate) mod encode;
 pub(crate) mod entropy;
-#[cfg(feature = "ffi-codecs")]
-pub(crate) mod ffi;
 pub(crate) mod format;
 pub(crate) mod huffman;
 pub(crate) mod lz77;

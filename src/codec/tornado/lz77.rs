@@ -1,15 +1,4 @@
-use crate::codec::tornado::format::TableKind;
 use crate::error::{ArcError, Result};
-
-pub const REP_DIST_COUNT: usize = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LzCommand {
-    Literal(u8),
-    Match { len: usize, dist: usize },
-    Table { kind: TableKind, len: usize },
-    End,
-}
 
 #[derive(Debug, Clone)]
 pub struct LzWindow {
@@ -25,10 +14,6 @@ impl LzWindow {
             pos: 0,
             produced: 0,
         }
-    }
-
-    pub fn produced(&self) -> u64 {
-        self.produced
     }
 
     pub fn push_literal<W: std::io::Write>(&mut self, b: u8, out: &mut W) -> Result<()> {

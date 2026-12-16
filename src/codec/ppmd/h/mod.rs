@@ -15,6 +15,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]
 pub enum Error {
+    #[allow(dead_code)]
     InvalidParameter,
     MemoryAllocation,
     IoError(std::io::Error),
@@ -74,10 +75,12 @@ impl<W: Write> PpmdHEncoder<W> {
         Ok(Self { ppmd })
     }
 
+    #[allow(dead_code)]
     pub fn get_ref(&self) -> &W {
         self.ppmd.get_ref()
     }
 
+    #[allow(dead_code)]
     pub fn get_mut(&mut self) -> &mut W {
         self.ppmd.get_mut()
     }
@@ -130,14 +133,17 @@ impl<R: Read> PpmdHDecoder<R> {
         })
     }
 
+    #[allow(dead_code)]
     pub fn get_ref(&self) -> &R {
         self.ppmd.get_ref()
     }
 
+    #[allow(dead_code)]
     pub fn get_mut(&mut self) -> &mut R {
         self.ppmd.get_mut()
     }
 
+    #[allow(dead_code)]
     pub fn into_inner(self) -> R {
         self.ppmd.into_inner()
     }
@@ -197,11 +203,7 @@ mod tests {
     use super::*;
 
     fn roundtrip(input: &[u8], order: u8, memory_size: usize) {
-        let options = PpmdOptions {
-            order,
-            memory_size,
-            variant: PpmdVariant::H,
-        };
+        let options = PpmdOptions::new(order, memory_size, PpmdVariant::H);
         let mut compressed = Vec::new();
         {
             let mut enc = PpmdHEncoder::new(&mut compressed, options).unwrap();
@@ -237,16 +239,14 @@ mod tests {
     fn roundtrip_high_order() {
         let input = b"abcdefghijklmnopqrstuvwxyz".repeat(512);
         roundtrip(&input, 16, 1 << 22);
+        roundtrip(&input, 32, 1 << 22);
+        roundtrip(&input, 64, 1 << 22);
     }
 
     #[test]
     fn compressed_smaller_than_input() {
         let input = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".repeat(256);
-        let options = PpmdOptions {
-            order: 8,
-            memory_size: 1 << 20,
-            variant: PpmdVariant::H,
-        };
+        let options = PpmdOptions::new(8, 1 << 20, PpmdVariant::H);
         let mut compressed = Vec::new();
         {
             let mut enc = PpmdHEncoder::new(&mut compressed, options).unwrap();

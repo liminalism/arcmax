@@ -600,65 +600,6 @@ fn store_is_optimal_for_random_data() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BSC — feature-gated tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[cfg(feature = "bsc")]
-mod bsc_tests {
-    use super::*;
-    use arcmax::codec::BscOptions;
-    use arcmax::filetype::TextCodec;
-
-    #[test]
-    fn suggest_text_with_bsc_returns_bsc_method() {
-        let cfg = SuggestionConfig::with_bsc_text();
-        let m = suggest_pipeline(FileTypeHint::Text, &cfg);
-        assert!(matches!(m, Method::Bsc(_)), "expected Bsc, got {m:?}");
-    }
-
-    #[test]
-    fn roundtrip_text_bsc() {
-        let cfg = SuggestionConfig::with_bsc_text();
-        roundtrip(
-            suggest_pipeline(FileTypeHint::Text, &cfg),
-            &make_text_fixture(),
-        );
-    }
-
-    #[test]
-    fn bsc_text_beats_lzma_on_text() {
-        use arcmax::codec::lzma::LzmaOptions;
-
-        let text = make_text_fixture();
-        let bsc_size = compressed_size(Method::Bsc(BscOptions::default()), &text);
-        let lzma_size = compressed_size(Method::Lzma(LzmaOptions::default()), &text);
-
-        // BSC is expected to match or beat LZMA on compressible text.
-        // We allow 5% slack because both codecs vary with block size.
-        let threshold = lzma_size + lzma_size / 20;
-        assert!(
-            bsc_size <= threshold,
-            "BSC ({bsc_size} B) should be within 5% of LZMA ({lzma_size} B) on text"
-        );
-    }
-
-    #[test]
-    fn bsc_parses_from_method_string() {
-        use std::str::FromStr;
-        let m = Method::from_str("bsc").unwrap();
-        assert!(matches!(m, Method::Bsc(_)));
-    }
-
-    #[test]
-    fn bsc_plan_is_supported() {
-        use arcmax::method::planner::plan;
-        let stages = plan(&Method::Bsc(BscOptions::default()));
-        assert_eq!(stages.len(), 1);
-        assert!(stages[0].is_supported());
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // SREP-friendly file types (VmImage, ColumnarData, TarBundle)
 // ─────────────────────────────────────────────────────────────────────────────
 
