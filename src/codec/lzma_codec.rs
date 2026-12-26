@@ -3,7 +3,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lzma_rust2::{CountingWriter, LZMA2Options, LZMA2Reader, LZMA2Writer, LZMAReader, LZMAWriter};
+use lzma_rust2::{LzmaOptions as LZMA2Options, Lzma2Reader, Lzma2Writer, Lzma2Options, LzmaReader, LzmaWriter};
 
 use crate::codec::framing;
 use crate::codec::lzma::LzmaOptions;
@@ -135,13 +135,6 @@ fn read_chunk(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-/// Native LZMA/LZMA2 codec backed by `lzma-rust2`.
-///
-/// Framing matches `LzmaFfiCodec`: an 8-byte LE uncompressed-size header
-/// precedes the raw LZMA/LZMA2 stream so the decoder knows how much to allocate.
-///
-/// When `options.lzma2 == true`, produces raw LZMA2 chunks (no XZ container).
-/// When `options.lzma2 == false`, produces a raw LZMA1 stream with an end marker.
 pub struct LzmaCodec {
     options: LzmaOptions,
 }
@@ -181,8 +174,8 @@ impl Codec for LzmaCodec {
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
 
         if self.options.lzma2 {
-            let cw = CountingWriter::new(&mut spill);
-            let mut writer = LZMA2Writer::new(cw, &opts);
+            let cw = &mut spill;
+            let mut writer = Lzma2Writer::new(cw, Lzma2Options { lzma_options: opts.clone(), ..Default::default() });
             loop {
                 let n = read_chunk(input, &mut buf)?;
                 if n == 0 {
@@ -199,9 +192,9 @@ impl Codec for LzmaCodec {
                 message: format!("encode finish failed: {e}"),
             })?;
         } else {
-            let cw = CountingWriter::new(&mut spill);
+            let cw = &mut spill;
             let mut writer =
-                LZMAWriter::new_no_header(cw, &opts, true).map_err(|e| ArcError::Codec {
+                LzmaWriter::new_no_header(cw, &opts, true).map_err(|e| ArcError::Codec {
                     codec: "lzma",
                     message: format!("encoder init failed: {e}"),
                 })?;
@@ -241,7 +234,7 @@ impl Codec for LzmaCodec {
         let mut bytes_out = 0u64;
 
         if self.options.lzma2 {
-            let mut reader = LZMA2Reader::new(&mut cr, self.options.dict_size, None);
+            let mut reader = Lzma2Reader::new(&mut cr, self.options.dict_size, None);
             loop {
                 let n = read_chunk(&mut reader, &mut buf).map_err(|e| ArcError::Codec {
                     codec: "lzma2",
@@ -254,7 +247,7 @@ impl Codec for LzmaCodec {
                 bytes_out += n as u64;
             }
         } else {
-            let reader = LZMAReader::new(
+            let reader = LzmaReader::new(
                 &mut cr,
                 expected_len as u64,
                 self.options.lc,
@@ -316,7 +309,6 @@ mod tests {
 
     #[test]
     fn lzma_and_lzma2_stream_and_spill_roundtrip() {
-        // Incompressible 1.1 MiB payload forces compressed output > SPILL_INLINE_LIMIT (1 MiB)
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut data = vec![0u8; 1100 * 1024];
         for b in &mut data {

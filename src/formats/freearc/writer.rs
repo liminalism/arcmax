@@ -32,20 +32,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Standard 8-byte FreeArc 0.67 Header block payload (`ArC\x01\x00\x00\x06\x06`).
 const HEADER_PAYLOAD: [u8; 8] = [0x41, 0x72, 0x43, 0x01, 0x00, 0x00, 0x06, 0x06];
 
-/// Default solid block auto-flush threshold (16 MiB).
 const SOLID_BLOCK_THRESHOLD: usize = 16 * 1024 * 1024;
 
-/// Maximum permitted `4x4` chunk size (256 MiB).
 const MAX_4X4_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ArchiveOptions {
-    pub compression: String, // e.g. "lzma", "ppmd", "rep+exe+delta+lzma"
+    pub compression: String,
     pub compression_level: i32,
-    pub encryption: Option<String>, // e.g. "aes-256", "twofish-256/cfb"
+    pub encryption: Option<String>,
     pub password: Option<String>,
 }
 
@@ -64,7 +61,6 @@ pub struct FreeArcWriter<W: Write + Seek> {
     writer: W,
     options: ArchiveOptions,
 
-    // State
     initial_offset: u64,
     initial_header_bytes: Vec<u8>,
     header_desc: Option<BlockDescriptor>,
@@ -75,14 +71,12 @@ pub struct FreeArcWriter<W: Write + Seek> {
 
     current_offset: u64,
 
-    // Pending data for solid block
     pending_data: Vec<u8>,
-    pending_files: Vec<FileInfo>, // Files & directories in current pending block
+    pending_files: Vec<FileInfo>,
     block_threshold: usize,
     memory_limit: Option<usize>,
     cancel_token: Option<Arc<AtomicBool>>,
 
-    // Recovery record state (0 = disabled, 1..=100 = enabled)
     recovery_percent: u8,
     recovery_spool: Option<ProtectedSpool>,
     recovery_invalid: bool,
@@ -96,8 +90,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
     fn new_inner(mut writer: W, options: ArchiveOptions) -> Result<Self> {
         let start_offset = writer.stream_position()?;
 
-        // Official FreeArc 0.67 layout starts at offset 0 with the 8-byte Header
-        // payload immediately followed by its 23-byte local BlockDescriptor.
         let mut initial_header_bytes = Vec::new();
         let header_desc = if start_offset == 0 {
             initial_header_bytes.extend_from_slice(&HEADER_PAYLOAD);
@@ -129,7 +121,7 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             header_desc,
             files: Vec::new(),
             data_blocks: Vec::new(),
-            directories: vec![String::new()], // Root dir
+            directories: vec![String::new()],
             dir_map,
             current_offset,
             pending_data: Vec::new(),
@@ -143,15 +135,11 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         })
     }
 
-    /// Override the solid-block auto-flush threshold (default 16 MiB).
-    ///
-    /// Setting `0` is rejected with [`ArcError::InvalidMethod`] when writing or finalizing.
     pub fn with_block_threshold(mut self, bytes: usize) -> Self {
         self.block_threshold = bytes;
         self
     }
 
-    /// Validated variant of [`Self::with_block_threshold`] that rejects zero immediately.
     pub fn try_with_block_threshold(mut self, bytes: usize) -> ArcResult<Self> {
         if bytes == 0 {
             return Err(ArcError::InvalidMethod(
@@ -162,13 +150,11 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         Ok(self)
     }
 
-    /// Set a soft memory budget (in bytes) to bound solid block accumulation.
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = Some(bytes);
         self
     }
 
-    /// Validated variant of [`Self::with_memory_limit`] that rejects zero budgets.
     pub fn try_with_memory_limit(mut self, bytes: usize) -> ArcResult<Self> {
         if bytes == 0 {
             return Err(ArcError::InvalidMethod(
@@ -179,7 +165,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         Ok(self)
     }
 
-    /// Attach a cooperative cancellation flag checked between files and blocks.
     pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel_token = Some(cancel);
         self
@@ -213,10 +198,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         }
     }
 
-    /// Enable Reed-Solomon recovery records (`BlockType::Recovery`) with `pct`%
-    /// parity overhead (e.g. `5..=20`). Passing `0` disables recovery records.
-    ///
-    /// Must be called before any solid data block is flushed.
     pub fn with_recovery_percent(mut self, pct: u8) -> Self {
         let clamped = pct.min(100);
         self.recovery_percent = clamped;
@@ -353,12 +334,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             .map_err(ArcError::from_anyhow)
     }
 
-    /// Stream a file from any [`Read`] source into the FreeArc archive.
-    ///
-    /// Large files exceeding the effective block threshold are streamed directly
-    /// to disk without buffering the entire file in RAM when the configured
-    /// codec supports single-stage streaming (`store`, `lzma`, `lzma2`, `zstd`,
-    /// `deflate`, `zlib`, `delta`).
     pub fn add_reader<R: Read>(
         &mut self,
         archive_path: &str,
@@ -408,7 +383,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         let dir_index = self.intern_dir(dir_part);
         let effective_threshold = self.effective_block_threshold();
 
-        // Direct streaming path for large unencrypted files with streaming-capable codecs.
         if size_hint.is_some_and(|sz| sz > effective_threshold as u64)
             && self.options.encryption.is_none()
             && self.can_stream_single_stage()
@@ -641,7 +615,7 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             compressor: method_string,
             original_size,
             compressed_size,
-            offset, // Absolute for now, converted to relative in finish()
+            offset,
             abs_pos: Some(offset),
             num_files: self.pending_files.len() as u32,
         });
@@ -783,7 +757,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
 
         let dir_start_pos = self.current_offset;
 
-        // Convert absolute offsets to relative: offset = dir_start_pos - block_pos
         for block in &mut self.data_blocks {
             block.offset = dir_start_pos
                 .checked_sub(block.offset)
@@ -800,14 +773,12 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             files,
         };
 
-        // Serialize Directory
         let mut dir_content = Vec::new();
         dir_block.write(&mut dir_content)?;
 
         let dir_orig_size = dir_content.len() as u64;
         let dir_orig_crc = crc32fast::hash(&dir_content);
 
-        // Compress Directory (always LZMA or storing + configured encryption)
         let (dir_compressed, dir_method) = self.compress_control_block(&dir_content)?;
         let dir_comp_size = dir_compressed.len() as u64;
 
@@ -816,7 +787,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             spool.write_all(&dir_compressed)?;
         }
 
-        // Write Directory local BlockDescriptor immediately before RecoveryBlock/FooterBlock
         let dir_desc_pos = self.writer.stream_position()?;
         let dir_desc = BlockDescriptor {
             block_type: BlockType::Directory,
@@ -838,7 +808,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
         }
         control_blocks.push(dir_desc);
 
-        // Optional Reed-Solomon BlockType::Recovery (`type = 5`) protecting `[0..recovery_start]`.
         let mut footer_recovery = String::new();
         if self.recovery_percent > 0 {
             if self.recovery_invalid || self.initial_offset != 0 {
@@ -875,8 +844,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
             footer_recovery = format!("arcmax-rs:{}", self.recovery_percent);
         }
 
-        // Prepare Footer with relative offsets from `footer_start_pos`.
-        // `control_blocks` order matches FreeArc 0.67: [header_desc, dir_desc (, recovery_desc)].
         let footer_start_pos = self.current_offset;
         let footer = FooterBlock {
             control_blocks,
@@ -912,8 +879,6 @@ impl<W: Write + Seek> FreeArcWriter<W> {
 }
 
 impl FreeArcWriter<VolumeWriter> {
-    /// Create a multi-volume FreeArc archive writer splitting output into
-    /// numbered volumes (`.001`, `.002`, ...) of at most `volume_size` bytes each.
     pub fn create_volumes(
         base_path: &Path,
         volume_size: u64,
@@ -1257,6 +1222,13 @@ fn compress_freearc_stage(
                 .map_err(|e| anyhow!("ARM64 BCJ encode failed: {e}"))?;
             Ok((out, "arm64".to_string()))
         }
+        "fot" => {
+            let params: Vec<_> = spec.params.iter().map(String::as_str).collect();
+            let opts = crate::codec::FotOptions::parse(&params)?;
+            let mut out = Vec::new();
+            crate::codec::FotFilter::new(opts).encode(data, &mut out)?;
+            Ok((out, opts.to_string()))
+        }
         "glb" | "gltf" => compress_freearc_glb_stage(data, &spec.params),
         "amxf" => {
             let mode = spec
@@ -1445,7 +1417,7 @@ fn compress_freearc_lzma_stage(
     params: &[String],
     default_level: i32,
 ) -> Result<(Vec<u8>, String)> {
-    use lzma_rust2::{CountingWriter, LZMA2Options, LZMAWriter};
+    use lzma_rust2::{LzmaOptions as LZMA2Options, LzmaWriter};
 
     let has_explicit_dict = params.iter().any(|p| {
         let low = p.trim_start_matches('*').to_ascii_lowercase();
@@ -1494,8 +1466,8 @@ fn compress_freearc_lzma_stage(
     }
 
     let mut out = Vec::new();
-    let cw = CountingWriter::new(&mut out);
-    let mut writer = LZMAWriter::new_no_header(cw, &opts, true)
+    let cw = &mut out;
+    let mut writer = LzmaWriter::new_no_header(cw, &opts, true)
         .map_err(|e| anyhow!("LZMA encoder init failed: {e}"))?;
     writer.write_all(data)?;
     writer.finish()?;
@@ -1523,7 +1495,7 @@ fn compress_freearc_lzma2_stage(
     params: &[String],
     default_level: i32,
 ) -> Result<(Vec<u8>, String)> {
-    use lzma_rust2::{CountingWriter, LZMA2Options, LZMA2Writer};
+    use lzma_rust2::{LzmaOptions as LZMA2Options, Lzma2Writer, Lzma2Options};
 
     let has_explicit_dict = params.iter().any(|p| {
         let low = p.trim_start_matches('*').to_ascii_lowercase();
@@ -1540,8 +1512,8 @@ fn compress_freearc_lzma2_stage(
     opts.dict_size = dict_size;
 
     let mut out = Vec::new();
-    let cw = CountingWriter::new(&mut out);
-    let mut writer = LZMA2Writer::new(cw, &opts);
+    let cw = &mut out;
+    let mut writer = Lzma2Writer::new(cw, Lzma2Options { lzma_options: opts.clone(), ..Default::default() });
     writer.write_all(data)?;
     writer.finish()?;
 
@@ -1608,7 +1580,7 @@ fn stream_freearc_lzma<R: Read, W: Write>(
     params: &[String],
     default_level: i32,
 ) -> Result<String> {
-    use lzma_rust2::{CountingWriter, LZMA2Options, LZMAWriter};
+    use lzma_rust2::{LzmaOptions as LZMA2Options, LzmaWriter};
 
     let has_explicit_dict = params.iter().any(|p| {
         let low = p.trim_start_matches('*').to_ascii_lowercase();
@@ -1656,8 +1628,8 @@ fn stream_freearc_lzma<R: Read, W: Write>(
         opts.nice_len = fb.clamp(LZMA2Options::NICE_LEN_MIN, LZMA2Options::NICE_LEN_MAX);
     }
 
-    let cw = CountingWriter::new(sink);
-    let mut writer = LZMAWriter::new_no_header(cw, &opts, true)
+    let cw = sink;
+    let mut writer = LzmaWriter::new_no_header(cw, &opts, true)
         .map_err(|e| anyhow!("LZMA stream encoder init failed: {e}"))?;
     io::copy(reader, &mut writer)?;
     writer.finish()?;
@@ -1685,7 +1657,7 @@ fn stream_freearc_lzma2<R: Read, W: Write>(
     params: &[String],
     default_level: i32,
 ) -> Result<String> {
-    use lzma_rust2::{CountingWriter, LZMA2Options, LZMA2Writer};
+    use lzma_rust2::{LzmaOptions as LZMA2Options, Lzma2Writer, Lzma2Options};
 
     let has_explicit_dict = params.iter().any(|p| {
         let low = p.trim_start_matches('*').to_ascii_lowercase();
@@ -1701,8 +1673,8 @@ fn stream_freearc_lzma2<R: Read, W: Write>(
     let mut opts = LZMA2Options::with_preset(preset);
     opts.dict_size = dict_size;
 
-    let cw = CountingWriter::new(sink);
-    let mut writer = LZMA2Writer::new(cw, &opts);
+    let cw = sink;
+    let mut writer = Lzma2Writer::new(cw, Lzma2Options { lzma_options: opts.clone(), ..Default::default() });
     io::copy(reader, &mut writer)?;
     writer.finish()?;
 
@@ -2146,8 +2118,6 @@ fn compress_freearc_tta_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>
     Ok((out, "tta".to_string()))
 }
 
-/// Native FreeArc `C_LZP.cpp` block encoder (compatible with `decompress_lzp_native`
-/// and official `Arc.exe`).
 fn lzp_encode_freearc_block(
     input: &[u8],
     min_len: usize,
@@ -2374,7 +2344,7 @@ fn compress_freearc_4x4_stage(
         .map(|(_, payload, _)| 8 + payload.len())
         .sum::<usize>();
     let mut out = Vec::with_capacity(total_out_len);
-    out.extend_from_slice(&0u32.to_le_bytes()); // version = 0
+    out.extend_from_slice(&0u32.to_le_bytes());
     for (out_size, payload, _) in encoded_chunks {
         out.extend_from_slice(&out_size.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -2426,7 +2396,6 @@ fn apply_encryption_stage(
         } else if p == "f" || p == "c" {
             fixed_flag = true;
         } else if p.starts_with('r') {
-            // `:r0` is standard rounds.
         } else if p == "ctr" || p == "cfb" {
             generator = generator.with_mode(&p)?;
         } else {
@@ -2440,8 +2409,6 @@ fn apply_encryption_stage(
         return Ok((gen_method, encrypted));
     }
 
-    // Reformat to official FreeArc 0.666/0.67 wire order (`:nITER:r0:iIV:sSALT:cCHECK`)
-    // without `:f` so both `FreeArcReader` and `FreeArc/bin/Arc.exe` (0.666) accept it.
     let parts: Vec<&str> = gen_method.split(':').collect();
     let compat_method = format!(
         "{}:{}:r0:{}:{}:{}",
@@ -2517,7 +2484,6 @@ mod tests {
         writer.add_dir("empty_dir", 1_700_000_456).unwrap();
         let bytes = writer.finish().unwrap().into_inner();
 
-        // Check Header block at offset 0 (8-byte payload + 23-byte local descriptor)
         assert_eq!(&bytes[..8], &HEADER_PAYLOAD);
 
         let reader = FreeArcReader::new(Cursor::new(bytes.clone()), password.map(|s| s.to_string()))
@@ -2549,7 +2515,6 @@ mod tests {
         assert!(saw_dir);
         assert_eq!(extracted["sub/payload.bin"], payload);
 
-        // Also test process_all_streaming (which exercises streaming pipeline for supported codecs!)
         let (count, verified_bytes) = reader
             .verify_all()
             .unwrap_or_else(|e| panic!("verify_all failed for {compression}/{encryption:?}: {e:#}"));
@@ -2591,7 +2556,6 @@ mod tests {
         roundtrip_archive("mm", None, None, &wav);
         roundtrip_archive("tta", None, None, &wav);
 
-        // Verify encryption (CTR & CFB across AES, Blowfish, Twofish, Serpent)
         for enc in [
             "aes-256/ctr",
             "aes-256/cfb",
@@ -2604,7 +2568,6 @@ mod tests {
         ] {
             roundtrip_archive("lzma:1mb", Some(enc), Some("hunter2"), &text);
         }
-        // Inline encryption in compression string
         roundtrip_archive("tor:3+twofish-256/cfb:f", None, Some("secret"), &text);
     }
 
@@ -2627,7 +2590,6 @@ mod tests {
 
     #[test]
     fn writer_handles_dir_only_zero_byte_and_add_path() {
-        // Dir-only archive
         let mut w = FreeArcWriter::new(
             Cursor::new(Vec::new()),
             ArchiveOptions {
@@ -2647,7 +2609,6 @@ mod tests {
         assert_eq!(r.directory.files[0].time, 1_700_000_001);
         assert_eq!(r.directory.files[1].time, 1_700_000_002);
 
-        // Zero-byte file only archive
         let mut w0 = FreeArcWriter::new(
             Cursor::new(Vec::new()),
             ArchiveOptions {
@@ -2665,7 +2626,6 @@ mod tests {
         assert_eq!(r0.directory.files[0].time, 1_700_000_777);
         assert_eq!(r0.extract_file(0).unwrap(), b"");
 
-        // add_path from disk
         let temp_root = std::env::temp_dir().join(format!("arcmax_add_path_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
         std::fs::create_dir_all(temp_root.join("nested")).unwrap();
@@ -2696,7 +2656,6 @@ mod tests {
 
     #[test]
     fn stream_block_to_sink_handles_multi_stage_push_pipelines_and_non_streamable_exceptions() {
-        // dispack and srep must remain non-streamable in can_stream_pipeline
         assert!(!can_stream_pipeline(&parse_codec_chain("dispack"), &[]));
         assert!(!can_stream_pipeline(&parse_codec_chain("srep"), &[]));
         assert!(!can_stream_pipeline(
@@ -2704,7 +2663,6 @@ mod tests {
             &[]
         ));
 
-        // Multi-stage pipeline with push decoder at idx > 0 (delta+tor and rep+tor)
         let text = sample_text_data();
         for method in ["delta+tor:3", "rep:1mb+tor:3"] {
             let chain = parse_codec_chain(method);
@@ -2712,7 +2670,6 @@ mod tests {
             roundtrip_archive(method, None, None, &text);
         }
 
-        // Verify direct stream_block_to_sink rejects oversized 4x4 / lz4 headers cleanly
         let mut bad_4x4 = Vec::new();
         bad_4x4.extend_from_slice(&0u32.to_le_bytes());
         bad_4x4.extend_from_slice(&(300 * 1024 * 1024i32).to_le_bytes());
@@ -2739,10 +2696,8 @@ mod tests {
 
         let text = sample_text_data();
         let wav = sample_wav_data();
-        // Synthetic x86 CALL-heavy payload (>= 16 KiB + trailing tail) to exercise both TAG_EXE and TAG_DATA
         let mut x86_exe = Vec::with_capacity(20 * 1024);
         for i in 0..4000u32 {
-            // E8 <rel32 with high byte 0xFF> (backward call) + NOPs
             x86_exe.push(0xE8);
             x86_exe.extend_from_slice(&((-(i as i32 * 4 + 16)) as u32).to_le_bytes());
             x86_exe.push(0x90);
@@ -2860,7 +2815,6 @@ mod tests {
                 "Arc.exe extracted bytes mismatch for {method} ({enc:?})"
             );
 
-            // Verify Arc.exe l sees timestamp (2023-11-14/15) on the first case
             if idx == 0 {
                 let mut l_cmd = std::process::Command::new(&arc_exe);
                 l_cmd.arg("l").arg("-y").arg(&arc_path);
@@ -2924,14 +2878,12 @@ mod tests {
         assert!(paths[1].ends_with("freearc_split.arc.002"));
         assert!(paths[2].ends_with("freearc_split.arc.003"));
 
-        // 1. Open directly via FreeArcReader(VolumeReader::open(...))
         let vr = VolumeReader::open(&paths[0]).unwrap();
         let direct_reader = FreeArcReader::new(vr, None).unwrap();
         assert_eq!(direct_reader.directory.files.len(), 3);
         let (verified_count, _) = direct_reader.verify_all().unwrap();
         assert_eq!(verified_count, 2);
 
-        // 2. Open via AnyArchiveReader::open_volumes
         let mut unified = AnyArchiveReader::open_volumes(&paths[0], None).unwrap();
         assert_eq!(unified.format(), ArchiveFormat::FreeArc);
         let out_dir = root.join("extracted");
@@ -2999,7 +2951,6 @@ mod tests {
 
         let original_bytes = std::fs::read(&arc_path).unwrap();
 
-        // Phase 1: Corrupt a 512-byte sector in data + bytes in Directory area.
         {
             let mut bytes = original_bytes.clone();
             for b in &mut bytes[4096..4096 + 512] {
@@ -3010,7 +2961,6 @@ mod tests {
             std::fs::write(&arc_path, &bytes).unwrap();
         }
 
-        // Verify FreeArcReader fails before repair.
         assert!(FreeArcReader::new(File::open(&arc_path).unwrap(), None)
             .and_then(|r| r.verify_all())
             .is_err());
@@ -3021,7 +2971,6 @@ mod tests {
         assert!(!report1.footer_repaired);
         assert_eq!(std::fs::read(&arc_path).unwrap(), original_bytes);
 
-        // Phase 2: Corrupt Header signature at offset 0 + Data sector + wipe FooterBlock & Footer descriptor at EOF!
         {
             let mut bytes = original_bytes.clone();
             bytes[0..4].copy_from_slice(b"BAD!");
@@ -3042,7 +2991,6 @@ mod tests {
         assert_eq!(report2.repaired_shards, report2.corrupted_shards);
         assert!(report2.footer_repaired);
 
-        // Confirm repaired archive opens and extracts exact original files!
         let mut extracted = std::collections::BTreeMap::new();
         let reader = FreeArcReader::new(File::open(&arc_path).unwrap(), None).unwrap();
         reader

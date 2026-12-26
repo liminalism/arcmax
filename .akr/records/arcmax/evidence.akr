@@ -1,0 +1,15 @@
+akr 0.1
+project arcmax
+
+record arcmax.evidence.signoff-arcmax-milestone-density-codecs-bench/1 : evidence {
+    title "Manual signoff for `bench` on arcmax.milestone.density-codecs"
+    state verified
+    result pass
+    method manual
+    observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+    summary """
+        Roundtrip-verified sizes against LZMA2 and 7z are in arcmax.observation.density-2026-12-26 and arcmax.observation.adaptive-vs-zstd.
+        """
+    author "dk"
+    created_at 2026-12-26
+}

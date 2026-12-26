@@ -115,7 +115,6 @@ impl TornadoOptions {
             16 => MatchFinderKind::BinaryTree { min_len: 5 },
             _ => unreachable!(),
         };
-        // Entropy coder per FreeArc std_Tornado_method[].
         let entropy = match level {
             1 => EntropyKind::Byte,
             2 => EntropyKind::Bit,

@@ -1,21 +1,3 @@
-//! WinZip Self-Extractor-style GUI stub (`arcmax-sfx-gui`) powered by `liminalkit`.
-//!
-//! Build with (separate unpublished workspace crate):
-//! ```text
-//! cargo build --profile sfx -p arcmax-sfx-gui --bin arcmax-sfx-gui
-//! ```
-//!
-//! Supports:
-//! - Headless CLI overrides (`--info`, `--list`, `--verify`, `--silent`, `-y`, `--no-run`, `-o`, `--overwrite`, `-p`)
-//! - Classic WinZip Self-Extractor single-window layout:
-//!   - Title & introductory banner message
-//!   - Optional license text panel with "I accept" gate
-//!   - "Unzip to folder:" editable path field + native folder Browse dialog
-//!   - Overwrite toggle + optional password input
-//!   - Visible post-extract command preview + opt-out toggle
-//!   - Live progress bar & file counter during background extraction
-//!   - Unzip / Verify / Close actions (with optional `--sfx-auto-close`)
-
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -128,7 +110,6 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Silent/unattended mode skips opening a window completely
     if silent {
         let using_temp = baked.delete_temp && dest_override.is_none();
         let dest = dest_override.unwrap_or_else(|| {
@@ -157,7 +138,6 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Probe archive metadata for initial display
     let (format_label, entry_count, needs_password) =
         match AnyArchiveReader::open_file(&exe_path, password_override.as_deref()) {
             Ok(r) => (r.format().display_name().to_string(), r.entries().len(), false),
@@ -422,7 +402,6 @@ impl Screen for SfxGuiScreen {
         let root = Rect::new(pad, pad, ctx.size.0 - pad * 2, ctx.size.1 - pad * 2);
         let mut flow = Flow::down(root, ui.px(10));
 
-        // 1. Classic WinZip-style header banner panel
         let header_box = ui.panel(flow.take(ui.px(64)));
         let mut hflow = Flow::down(header_box, ui.px(4));
         ui.heading(hflow.take(ui.px(24)), &self.title);
@@ -438,7 +417,6 @@ impl Screen for SfxGuiScreen {
         });
         ui.label(hflow.take(ui.px(18)), &subtitle, ui.theme.text_dim, Align::Left);
 
-        // 2. Optional License panel with acceptance gate
         if let Some(lic) = &self.baked.license {
             let lic_panel = ui.panel(flow.take(ui.px(74)));
             let preview: String = lic.lines().take(3).collect::<Vec<_>>().join("  ");
@@ -451,7 +429,6 @@ impl Screen for SfxGuiScreen {
             );
         }
 
-        // 3. "Unzip to folder:" label + input + Browse button
         ui.label(
             flow.take(ui.px(18)),
             "Unzip to folder:",
@@ -484,7 +461,6 @@ impl Screen for SfxGuiScreen {
             }
         }
 
-        // 4. Optional Password input
         if self.show_password {
             let pass_row = hstack(
                 flow.take(ui.px(32)),
@@ -508,14 +484,12 @@ impl Screen for SfxGuiScreen {
             );
         }
 
-        // 5. Overwrite checkbox
         ui.checkbox(
             flow.take(ui.px(24)),
             &mut self.overwrite_without_prompt,
             "Overwrite files without prompting",
         );
 
-        // 6. Optional Post-extract command preview + checkbox
         if let Some(cmd) = &self.baked.run_cmd {
             let args_s = if self.baked.run_args.is_empty() {
                 String::new()
@@ -526,7 +500,6 @@ impl Screen for SfxGuiScreen {
             ui.checkbox(flow.take(ui.px(24)), &mut self.run_after_checked, &label);
         }
 
-        // 7. Progress bar + status text
         let track_rect = flow.take(ui.px(14));
         let fill_colour = match self.state {
             WorkerState::Error => ui.theme.alarm,
@@ -546,7 +519,6 @@ impl Screen for SfxGuiScreen {
             Align::Left,
         );
 
-        // 8. Bottom WinZip-style action bar: [Unzip] [Verify] [spacer] [Close]
         let btn_row = hstack(
             flow.take_end(ui.px(36)),
             ui.px(8),
@@ -578,7 +550,6 @@ impl Screen for SfxGuiScreen {
     }
 }
 
-/// Load a crisp system TrueType font into a static [`FontSet`] for `liminalkit`.
 fn load_system_font_set() -> anyhow::Result<&'static FontSet> {
     let candidates: &[&str] = if cfg!(windows) {
         &[
@@ -614,7 +585,6 @@ fn load_system_font_set() -> anyhow::Result<&'static FontSet> {
     anyhow::bail!("no readable system TrueType font found for GUI SFX stub")
 }
 
-/// Zero-dependency native OS folder browser dialog.
 fn native_folder_picker(initial: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {

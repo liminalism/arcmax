@@ -6,27 +6,13 @@ use crate::srep::error::SrepError;
 use crate::srep::format::constants::*;
 use crate::srep::types::Stat;
 
-/// Decoded representation of the SREP archive header (first 16+ bytes).
-///
-/// On-disk layout (little-endian u32 words):
-///   [0] BULAT_ZIGANSHIN_SIGNATURE (0x26351817)
-///   [1] SREP_SIGNATURE            (0x50455253)
-///   [2] packed: bits  0- 7 = format_version
-///                     8-15 = hash_num
-///                    16-23 = hash_seed_size
-///                    24-31 = (hash_digest_len - 16) & 0xFF
-///   [3] base_len
-///   [4..4+seed_size] hash seed bytes
 #[derive(Debug, Clone)]
 pub struct ArchiveHeader {
     pub output_mode: OutputMode,
     pub round_matches: bool,
     pub hash: HashKind,
-    /// Random seed for keyed hashes (VMAC / SipHash). Empty for unkeyed hashes.
     pub seed: Vec<u8>,
-    /// `BASE_LEN` = minimum guaranteed match length (= chunk_len for -m3).
     pub base_len: u32,
-    /// Digest length in bytes per block (from the archive, may differ from HashKind default).
     pub digest_len: usize,
 }
 
@@ -42,8 +28,6 @@ impl ArchiveHeader {
         let format_version = (packed & 0xFF) as u8;
         let hash_num = ((packed >> 8) & 0xFF) as u8;
         let seed_size = ((packed >> 16) & 0xFF) as usize;
-        // C++ stores (hash_size - 16) as a u8, allowing wraparound for small
-        // digests like SipHash's 8 bytes (encoded as 248). Decode mirrors that.
         let digest_stored = ((packed >> 24) & 0xFF) as usize;
         let digest_len = (digest_stored + 16) & 0xFF;
         let base_len = r.read_u32::<LE>()?;
@@ -92,8 +76,6 @@ impl ArchiveHeader {
 
         let hash_num = self.hash.archive_num();
         let seed_size = self.seed.len() as u8;
-        // Matches C++: stored byte = (hash_size - 16) with u8 wraparound so
-        // sub-16 digests (SipHash = 8 → 248) round-trip correctly.
         let digest_stored = (self.digest_len as u8).wrapping_sub(16);
 
         let packed: Stat = (format_version as u32)
@@ -110,26 +92,14 @@ impl ArchiveHeader {
         Ok(())
     }
 
-    /// Total bytes occupied by the archive header (fixed words + seed).
     pub fn on_disk_size(&self) -> usize {
         ARCHIVE_HEADER_WORDS * size_of::<Stat>() + self.seed.len()
     }
 }
 
-/// The 24-byte INDEX_LZ footer (6 STAT words, written at the very end of the archive).
-///
-/// Layout (all little-endian u32):
-///   [0] stat_size low 32 bits   — total bytes of all stat arrays
-///   [1] stat_size high 32 bits
-///   [2] footer_size             — total bytes of footer region (stats + block-size list + this record)
-///   [3] footer_version          — must be FOOTER_VERSION (1)
-///   [4] ~SREP_SIGNATURE
-///   [5] ~BULAT_ZIGANSHIN_SIGNATURE
 #[derive(Debug, Clone, Copy)]
 pub struct IndexLzFooter {
-    /// Total bytes of the concatenated per-block STAT arrays.
     pub stat_size: u64,
-    /// Total bytes of the footer region (stat data + per-block sizes + these 6 words).
     pub footer_size: u32,
 }
 

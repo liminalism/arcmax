@@ -1,23 +1,13 @@
-//! Pure-Rust game-ship texture pipeline:
-//! - Area-box / bilinear downscaling (`:maxtex=2048|1024`)
-//! - Baseline JPEG spatial decoder & lossy 4:2:0 FDCT encoder (zero C/FFI)
-//! - Canonical PNG downscaling via `arcmax::codec::filters::glb::png_lossless`
-//! - GPU-native BC1 (DXT1 RGB, 4 bpp) & BC5 (RGTC2 normal maps, 8 bpp) block encoders
-
 use arcmax::codec::filters::glb::png_lossless::{decode_png_pixels, encode_canonical_png};
 
-/// Decoded raw RGB/RGBA raster image.
 #[derive(Debug, Clone)]
 pub struct RasterImage {
     pub width: u32,
     pub height: u32,
-    /// Bytes per pixel (3 = RGB8, 4 = RGBA8, 1 = Gray8).
     pub bpp: usize,
     pub pixels: Vec<u8>,
 }
 
-/// Downscale an interleaved `u8` image (`bpp` in `1..=4`) so `max(w, h) <= max_dim`
-/// using an area-averaging box filter (high quality, zero ringing).
 pub fn downscale_pixels(
     pixels: &[u8],
     w: u32,
@@ -62,7 +52,6 @@ pub fn downscale_pixels(
     (out, nw, nh)
 }
 
-/// Decode either a PNG or baseline JPEG into an RGB8/RGBA8 [`RasterImage`].
 pub fn decode_image_any(raw: &[u8]) -> Option<RasterImage> {
     if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         let png = decode_png_pixels(raw)?;
@@ -79,9 +68,6 @@ pub fn decode_image_any(raw: &[u8]) -> Option<RasterImage> {
     None
 }
 
-/// Cook an embedded PNG or JPEG texture according to `max_dim` and optional lossy `jpeg_quality`.
-///
-/// Returns `Some((cooked_bytes, mime_type))` if transformed, or `None` if left untouched.
 pub fn cook_embedded_texture(
     raw: &[u8],
     max_dim: Option<u32>,
@@ -103,7 +89,6 @@ pub fn cook_embedded_texture(
                 png.pixels = scaled;
                 png.width = nw;
                 png.height = nh;
-                // Update IHDR width/height in pre_chunks
                 for (ct, cd) in &mut png.pre_chunks {
                     if ct == b"IHDR" && cd.len() == 13 {
                         cd[0..4].copy_from_slice(&nw.to_be_bytes());
@@ -113,7 +98,6 @@ pub fn cook_embedded_texture(
                 changed = true;
             }
         }
-        // Only convert RGB8 non-normal PNGs to JPEG if explicitly requested via texture_quality
         if !is_normal_or_data_png && png.bpp == 3 {
             if let Some(q) = jpeg_quality {
                 let jpg = encode_baseline_jpeg_rgb(&png.pixels, png.width, png.height, 3, q);
@@ -129,7 +113,6 @@ pub fn cook_embedded_texture(
         return None;
     }
 
-    // JPEG path
     if max_dim.is_some() || jpeg_quality.is_some() {
         let mut img = decode_baseline_jpeg(raw)?;
         let mut needs_reencode = jpeg_quality.is_some();
@@ -154,10 +137,6 @@ pub fn cook_embedded_texture(
     None
 }
 
-// ============================================================================
-// GPU-Native BC1 (DXT1 RGB, 4 bpp) & BC5 (RGTC2 Normals, 8 bpp) Block Encoders
-// ============================================================================
-
 #[inline]
 fn rgb8_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
@@ -175,8 +154,6 @@ fn rgb565_to_rgb8(c: u16) -> [u8; 3] {
     ]
 }
 
-/// Encode an RGB8/RGBA8 image into GPU-native BC1 (DXT1, opaque 4-color mode,
-/// 8 bytes per 4×4 block = 4 bits/pixel).
 pub fn encode_bc1(pixels: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
     let bw = (w as usize).div_ceil(4);
     let bh = (h as usize).div_ceil(4);
@@ -205,7 +182,6 @@ pub fn encode_bc1(pixels: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
                 }
             }
 
-            // Slight inset bounding box (1/16) reduces endpoint overshoot on smooth gradients.
             for c in 0..3 {
                 let inset = (max_c[c] - min_c[c]) >> 4;
                 min_c[c] = min_c[c].saturating_add(inset);
@@ -266,7 +242,6 @@ pub fn encode_bc1(pixels: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
     out
 }
 
-/// Decode BC1 blocks back to RGB8 (useful for verification and software fallback).
 pub fn decode_bc1_rgb(bc1: &[u8], w: u32, h: u32) -> Vec<u8> {
     let bw = (w as usize).div_ceil(4);
     let bh = (h as usize).div_ceil(4);
@@ -344,7 +319,6 @@ fn encode_bc4_channel_block(vals: &[u8; 16], out: &mut Vec<u8>) {
         out.extend_from_slice(&[0u8; 6]);
         return;
     }
-    // 8-value linear ramp mode: a0 > a1
     let a0 = hi;
     let a1 = lo;
     let mut pal = [0u8; 8];
@@ -371,8 +345,6 @@ fn encode_bc4_channel_block(vals: &[u8; 16], out: &mut Vec<u8>) {
     out.extend_from_slice(&bits.to_le_bytes()[..6]);
 }
 
-/// Encode two channels (R & G — ideal for tangent-space normal maps where Z = sqrt(1 - x² - y²))
-/// into GPU-native BC5 (RGTC2, 16 bytes per 4×4 block = 8 bits/pixel).
 pub fn encode_bc5_rg(pixels: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
     let bw = (w as usize).div_ceil(4);
     let bh = (h as usize).div_ceil(4);
@@ -397,10 +369,6 @@ pub fn encode_bc5_rg(pixels: &[u8], w: u32, h: u32, bpp: usize) -> Vec<u8> {
     }
     out
 }
-
-// ============================================================================
-// Pure-Rust Baseline JPEG Decoder & Lossy 4:2:0 FDCT Encoder
-// ============================================================================
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
@@ -643,7 +611,6 @@ fn encode_dct_block(
     }
 }
 
-/// Encode an RGB8/RGBA8/Gray8 image into a standard baseline 4:2:0 JPEG (`SOF0`).
 pub fn encode_baseline_jpeg_rgb(
     pixels: &[u8],
     w: u32,
@@ -660,22 +627,18 @@ pub fn encode_baseline_jpeg_rgb(
     let ac_c = build_huff_enc(&STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS);
 
     let mut out = Vec::with_capacity((w as usize * h as usize) / 4 + 1024);
-    // SOI
     out.extend_from_slice(&[0xFF, 0xD8]);
-    // DQT (Y=0, C=1) in zigzag order
     for (id, qt) in [(0u8, &qt_y), (1u8, &qt_c)] {
         out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, id]);
         for i in 0..64 {
             out.push(qt[ZIGZAG[i]]);
         }
     }
-    // SOF0 (4:2:0 YCbCr)
     out.extend_from_slice(&[0xFF, 0xC0, 0x00, 17, 8]);
     out.extend_from_slice(&(h as u16).to_be_bytes());
     out.extend_from_slice(&(w as u16).to_be_bytes());
     out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
 
-    // DHT
     let write_dht = |out: &mut Vec<u8>, id: u8, bits: &[u8; 16], vals: &[u8]| {
         let len = (2 + 1 + 16 + vals.len()) as u16;
         out.extend_from_slice(&[0xFF, 0xC4]);
@@ -689,7 +652,6 @@ pub fn encode_baseline_jpeg_rgb(
     write_dht(&mut out, 0x10, &STD_AC_LUMA_BITS, &STD_AC_LUMA_VALS);
     write_dht(&mut out, 0x11, &STD_AC_CHROMA_BITS, &STD_AC_CHROMA_VALS);
 
-    // SOS
     out.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
 
     let mut bw = JpgBw {
@@ -746,7 +708,6 @@ pub fn encode_baseline_jpeg_rgb(
     out
 }
 
-/// Pure-Rust baseline (`SOF0`) JPEG spatial decoder returning an RGB8 [`RasterImage`].
 pub fn decode_baseline_jpeg(raw: &[u8]) -> Option<RasterImage> {
     if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
         return None;
@@ -1002,7 +963,6 @@ pub fn decode_baseline_jpeg(raw: &[u8]) -> Option<RasterImage> {
     for my in 0..mcu_rows {
         for mx in 0..mcu_cols {
             if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
-                // Rewind buffered whole bytes & skip RST marker
                 let extra = (bits_left / 8) as usize;
                 for _ in 0..extra {
                     if pos >= 2 && raw[pos - 1] == 0x00 && raw[pos - 2] == 0xFF {

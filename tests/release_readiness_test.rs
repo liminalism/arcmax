@@ -1,7 +1,3 @@
-//! Comprehensive regression tests for release readiness (v0.2.0+), streaming
-//! bounded-memory creation, parallel blocks, ArcMax encryption, presets,
-//! extraction limits, and CLI usability.
-
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -36,10 +32,6 @@ fn temp_dir(name: &str) -> PathBuf {
 fn arcmax_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_arcmax"))
 }
-
-// ============================================================================
-// 1. Block size validation (--block 0 / library guards)
-// ============================================================================
 
 #[test]
 fn library_rejects_zero_block_size_and_memory_limit() {
@@ -112,10 +104,6 @@ fn cli_rejects_zero_block_size_without_panicking() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ============================================================================
-// 2. Redacted Debug implementations for password-bearing structs
-// ============================================================================
-
 #[test]
 fn debug_redacts_passwords_everywhere() {
     let secret = "SuperSecretPassphrase_98765";
@@ -163,10 +151,6 @@ fn debug_redacts_passwords_everywhere() {
     assert!(dbg_builder.contains("<redacted>"));
 }
 
-// ============================================================================
-// 3. Stronger default KDF & legacy compatibility
-// ============================================================================
-
 #[test]
 fn encryption_defaults_are_strong_and_legacy_parses_compatibly() {
     let def = EncryptionOptions::default();
@@ -185,7 +169,6 @@ fn encryption_defaults_are_strong_and_legacy_parses_compatibly() {
     assert_eq!(legacy.kdf, KdfAlgorithm::Pbkdf2);
     assert_eq!(legacy.iterations, LEGACY_FREEARC_PBKDF2_ITERATIONS);
 
-    // Legacy serialized method string without kdf/n keeps PBKDF2/1000
     let parsed_legacy: Method = "aes-256/ctr:s01020304:i05060708".parse().unwrap();
     match parsed_legacy {
         Method::Encryption(opts) => {
@@ -195,7 +178,6 @@ fn encryption_defaults_are_strong_and_legacy_parses_compatibly() {
         other => panic!("expected Encryption, got {other:?}"),
     }
 
-    // Explicit pbkdf2 without n gets strong default iterations
     let parsed_pbkdf2: Method = "aes-256/ctr:kdf=pbkdf2".parse().unwrap();
     match parsed_pbkdf2 {
         Method::Encryption(opts) => {
@@ -206,10 +188,6 @@ fn encryption_defaults_are_strong_and_legacy_parses_compatibly() {
     }
 }
 
-// ============================================================================
-// 4. ArcMax encrypted archive round-trip (Option A)
-// ============================================================================
-
 #[test]
 fn arcmax_encrypted_archive_roundtrip_and_password_errors() {
     let payload = b"Confidential ArcMax encrypted payload! ".repeat(200);
@@ -217,7 +195,7 @@ fn arcmax_encrypted_archive_roundtrip_and_password_errors() {
         cipher: CipherAlgorithm::Aes256,
         mode: CipherMode::Ctr,
         kdf: KdfAlgorithm::Pbkdf2,
-        iterations: 100, // fast for unit test
+        iterations: 100,
         ..EncryptionOptions::default()
     };
     let method = Method::Pipeline(vec![Method::Store, Method::Encryption(enc)]);
@@ -229,18 +207,15 @@ fn arcmax_encrypted_archive_roundtrip_and_password_errors() {
     writer.add_file("secret.txt", &payload).unwrap();
     let archive_bytes = writer.finish().unwrap().into_inner();
 
-    // Probe reports encrypted == true
     let info = probe_archive(Cursor::new(&archive_bytes), None).unwrap();
     assert_eq!(info.format, ArchiveFormat::ArcMax);
     assert!(info.encrypted);
     assert_eq!(info.entry_count, 1);
 
-    // Extracting without password fails with PasswordRequired
     let mut r_no_pw = AnyArchiveReader::open(Cursor::new(&archive_bytes), None).unwrap();
     let err = r_no_pw.extract_entry("secret.txt").unwrap_err();
     assert!(matches!(err, ArcError::PasswordRequired), "got {err:?}");
 
-    // Extracting with wrong password fails with CryptoVerificationFailed
     let mut r_bad = AnyArchiveReader::open(
         Cursor::new(&archive_bytes),
         Some("wrong-pass".to_string()),
@@ -252,7 +227,6 @@ fn arcmax_encrypted_archive_roundtrip_and_password_errors() {
         "got {err:?}"
     );
 
-    // Extracting with right password succeeds byte-for-byte
     let mut r_ok = AnyArchiveReader::open(
         Cursor::new(&archive_bytes),
         Some("correct-horse".to_string()),
@@ -262,13 +236,8 @@ fn arcmax_encrypted_archive_roundtrip_and_password_errors() {
     assert_eq!(recovered, payload);
 }
 
-// ============================================================================
-// 5. Streaming large files, bounded memory, parallel blocks & cancellation
-// ============================================================================
-
 #[test]
 fn streaming_large_file_and_parallel_blocks_roundtrip() {
-    // 1. ArcMax streaming large file (> block_threshold) + multiple small solid blocks with threads=4
     let large_payload: Vec<u8> = (0..(300 * 1024))
         .map(|i| ((i * 31 + (i >> 8)) & 0xFF) as u8)
         .collect();
@@ -299,7 +268,6 @@ fn streaming_large_file_and_parallel_blocks_roundtrip() {
         format!("block-file-5-payload-").repeat(1200).into_bytes()
     );
 
-    // 2. FreeArc streaming large file (> block_threshold) directly to sink
     let mut fa_writer = FreeArcWriter::new(
         Cursor::new(Vec::new()),
         FreeArcOptions {
@@ -334,10 +302,6 @@ fn cancellation_aborts_archive_creation() {
     assert!(matches!(err, ArcError::Cancelled), "got {err:?}");
 }
 
-// ============================================================================
-// 6. ArchiveBuilder, Presets, ExtractionLimits & glob matching
-// ============================================================================
-
 #[test]
 fn archive_builder_presets_and_extraction_limits() {
     assert!(glob_match("*.png", "assets/icons/logo.png"));
@@ -359,7 +323,6 @@ fn archive_builder_presets_and_extraction_limits() {
         .finish(&arc_path)
         .unwrap();
 
-    // Test max_total_bytes limit enforcement
     let out_fail = root.join("out_fail");
     let mut r = AnyArchiveReader::open_file(&arc_path, None).unwrap();
     let err = r
@@ -374,7 +337,6 @@ fn archive_builder_presets_and_extraction_limits() {
         .unwrap_err();
     assert!(matches!(err, ArcError::LimitExceeded(_)), "got {err:?}");
 
-    // Test include/exclude globs & OverwritePolicy::Error
     let out_ok = root.join("out_ok");
     let mut r = AnyArchiveReader::open_file(&arc_path, None).unwrap();
     let n = r
@@ -394,7 +356,6 @@ fn archive_builder_presets_and_extraction_limits() {
     assert!(out_ok.join("assets/logo.png").exists());
     assert!(!out_ok.join("cache/temp.dat").exists());
 
-    // Re-extracting with OverwritePolicy::Error fails with AlreadyExists
     let mut r2 = AnyArchiveReader::open_file(&arc_path, None).unwrap();
     let err = r2
         .extract_to_dir_with_limits(
@@ -412,10 +373,6 @@ fn archive_builder_presets_and_extraction_limits() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// ============================================================================
-// 7. CLI regression tests: --level, --preset, --json, info, codecs, crypto stdin
-// ============================================================================
-
 #[cfg(feature = "cli")]
 #[test]
 fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
@@ -425,7 +382,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
     std::fs::write(src.join("keep.txt"), b"keep me please ".repeat(100)).unwrap();
     std::fs::write(src.join("cache/skip.tmp"), b"skip this cache").unwrap();
 
-    // 1. --level rejected for unsupported codecs (store, lz4) and conflicting inline level
     let bad_arc = root.join("bad.arc");
     for args in [
         vec!["create", bad_arc.to_str().unwrap(), src.to_str().unwrap(), "--method", "store", "--level", "5"],
@@ -436,7 +392,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
         assert!(!out.status.success(), "expected failure for args {args:?}");
     }
 
-    // 2. --level applied cleanly for lzma
     let lzma_arc = root.join("lzma_l1.arc");
     let st = Command::new(arcmax_bin())
         .args([
@@ -452,7 +407,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
         .unwrap();
     assert!(st.success());
 
-    // 3. --dry-run does not create output file
     let dry_arc = root.join("dry.arc");
     let dry_out = Command::new(arcmax_bin())
         .args([
@@ -469,7 +423,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
     assert!(!dry_arc.exists());
     assert!(String::from_utf8_lossy(&dry_out.stdout).contains("[dry-run]"));
 
-    // 4. Encrypted ArcMax via --password-stdin + info --json + list --json + verify --json
     let enc_arc = root.join("enc.arc");
     let mut child = Command::new(arcmax_bin())
         .args([
@@ -529,7 +482,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
     let verify_s = String::from_utf8_lossy(&verify_out.stdout);
     assert!(verify_s.contains("\"ok\": true"), "verify json: {verify_s}");
 
-    // 5. Selective extract with --include / --exclude
     let extract_dir = root.join("filtered_out");
     let ext_out = Command::new(arcmax_bin())
         .args([
@@ -553,7 +505,6 @@ fn cli_level_validation_json_info_codecs_and_encrypted_stdin() {
     assert!(extract_dir.join("data/keep.txt").exists());
     assert!(!extract_dir.join("data/cache/skip.tmp").exists());
 
-    // 6. codecs --json
     let codecs_out = Command::new(arcmax_bin())
         .args(["codecs", "--json"])
         .output()

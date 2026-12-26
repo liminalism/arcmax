@@ -1,0 +1,16 @@
+akr 0.1
+project arcmax
+
+record arcmax.policy.no-code-comments/1 : policy {
+    title "Code carries no human-facing comments; the why lives in the ledger"
+    state active
+    scope [ all ]
+    topic code-comments
+    rule """
+        Do not write comments in source, tests or manifests. Record a non-obvious why (decision, benchmark result, rejected alternative, wire-format rationale) as an AKR decision, observation or trace. Keep only licence and attribution notices, SAFETY notes, doctests and tool directives.
+        """
+    rationale """
+        User ruling, 2026-12-26: this code is read only by agents, so comments cost tokens and drift, while the ledger is queried on demand.
+        """
+    author "dk"
+}

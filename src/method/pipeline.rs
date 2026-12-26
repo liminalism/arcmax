@@ -10,32 +10,31 @@ use crate::error::{ArcError, Result};
 use crate::method::planner::{self, PipelineContext};
 use crate::method::Method;
 
-/// Magic bytes for the ArcMax Frame Block stream format.
 const FRAME_MAGIC: &[u8; 4] = b"AMFB";
 const FRAME_VERSION: u8 = 2;
-/// Default block size: 8 MiB. All chunks fed to compressor stages are at most this large.
-const DEFAULT_BLOCK_SIZE: usize = 8 * 1024 * 1024;
+const MIN_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
-/// Executes a compression/decompression pipeline described by a [`Method`].
-///
-/// ## Wire format (block-framed stream)
-///
-/// ```text
-/// [magic: b"AMFB"][version: u8 = 2][block_size_hint: u32 LE]
-/// [method_len: u16 LE][method_utf8: method_len bytes]
-/// ([compressed_len: u32 LE][compressed_bytes: compressed_len bytes])*
-/// [terminator: u32 LE = 0]
-/// ```
-///
-/// Each record holds one independently compressed block of at most `block_size`
-/// uncompressed bytes. The terminator signals end-of-stream.
-///
-/// ## SREP carve-out
-///
-/// SREP's dedup value depends on cross-chunk context. When the pipeline
-/// contains a `Method::Srep` stage, all stages up to and including SREP
-/// are applied to the full input as a single pass; only the downstream
-/// stages are chunked.
+fn history_size(method: &Method) -> usize {
+    match method {
+        Method::Lzma(o) => o.dict_size as usize,
+        Method::Zstd(o) if o.level >= 20 => 128 << 20,
+        Method::Zstd(o) if o.level >= 10 => 8 << 20,
+        Method::Brotli(o) => 1 << o.lgwin.min(30),
+        Method::Ppmd(o) => o.memory_size,
+        Method::Bwt(o) => o.block_size,
+        Method::Pipeline(stages) => stages.iter().map(history_size).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub(crate) fn chunk_size_for(method: &Method, limit: usize) -> usize {
+    history_size(method)
+        .saturating_mul(4)
+        .clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
+        .min(limit)
+}
+
 #[derive(Debug, Clone)]
 pub struct CodecPipeline {
     method: Method,
@@ -46,41 +45,31 @@ pub struct CodecPipeline {
 impl CodecPipeline {
     pub fn new(method: Method) -> Self {
         Self {
+            block_size: chunk_size_for(&method, usize::MAX),
             method,
             context: PipelineContext::default(),
-            block_size: DEFAULT_BLOCK_SIZE,
         }
     }
 
-    /// Construct a pipeline with a password for encrypted methods.
     pub fn with_password(method: Method, password: Vec<u8>) -> Self {
         Self {
+            block_size: chunk_size_for(&method, usize::MAX),
             method,
             context: PipelineContext {
                 password: Some(password),
             },
-            block_size: DEFAULT_BLOCK_SIZE,
         }
     }
 
-    /// Override the block size used during compression (default: 8 MiB).
     pub fn with_block_size(mut self, block_size: usize) -> Self {
         self.block_size = block_size;
         self
     }
 
-    /// The method this pipeline was constructed from.
     pub fn method(&self) -> &Method {
         &self.method
     }
 
-    /// Compress a file at `path` into `output`.
-    ///
-    /// When the `mmap` feature is enabled, the file is memory-mapped for
-    /// zero-copy reads; this is particularly beneficial for large inputs fed
-    /// into SREP, which otherwise allocates the entire file into a `Vec`.
-    /// Falls back to ordinary `File` streaming if `mmap` fails (e.g. on pipes
-    /// or network filesystems).
     pub fn compress_path<W: Write>(&mut self, path: &Path, output: W) -> Result<()> {
         #[cfg(feature = "mmap")]
         if let Ok(bytes) = mmap_file(path) {
@@ -114,7 +103,6 @@ impl CodecPipeline {
             populate_encryption_params(&mut effective_method, password)?;
         }
 
-        // Write frame header (method string includes populated salt/IV/check metadata).
         output.write_all(FRAME_MAGIC)?;
         output.write_all(&[FRAME_VERSION])?;
         output.write_all(&(self.block_size as u32).to_le_bytes())?;
@@ -124,14 +112,12 @@ impl CodecPipeline {
             let mut all_input = Vec::new();
             input.read_to_end(&mut all_input)?;
 
-            // Run the SREP-and-predecessor stages on the full input.
             let mut whole_stages = planner::plan_with_context(&whole_method, &self.context);
             let mut buf = all_input;
             for stage in &mut whole_stages {
                 buf = stage.compress(&buf)?;
             }
 
-            // Chunk the SREP output through the remaining stages.
             let chunk_has_enc = method_contains_encryption(&chunk_method);
             let mut reusable_stages = if chunk_has_enc {
                 Vec::new()
@@ -150,8 +136,6 @@ impl CodecPipeline {
                 write_block(compressed.as_ref(), &mut output)?;
             }
         } else {
-            // Constant-memory streaming: read one `block_size` chunk at a time,
-            // growing the scratch buffer lazily so small inputs never allocate 8 MiB.
             let mut chunk_buf = Vec::new();
             let mut reusable_stages = if has_encryption {
                 Vec::new()
@@ -180,13 +164,11 @@ impl CodecPipeline {
             }
         }
 
-        // Terminator.
         output.write_all(&0u32.to_le_bytes())?;
         Ok(())
     }
 
     pub fn decompress<R: Read, W: Write>(&mut self, mut input: R, mut output: W) -> Result<()> {
-        // Verify frame header.
         let mut magic = [0u8; 4];
         input.read_exact(&mut magic)?;
         if &magic != FRAME_MAGIC {
@@ -208,7 +190,6 @@ impl CodecPipeline {
         }
         let mut hint = [0u8; 4];
         input.read_exact(&mut hint)?;
-        // block_size_hint is informational; we don't use it during decompression.
 
         let method = read_method_header(&mut input)?;
         let has_encryption = method_contains_encryption(&method);
@@ -222,7 +203,6 @@ impl CodecPipeline {
         }
 
         if let Some((whole_method, chunk_method)) = split_srep(&method) {
-            // Decompress each chunk through the post-SREP stages.
             let chunk_has_enc = method_contains_encryption(&chunk_method);
             let mut reusable_stages = if chunk_has_enc {
                 Vec::new()
@@ -246,7 +226,6 @@ impl CodecPipeline {
             }
             drop(block_buf);
 
-            // Decompress the SREP-and-predecessor stages in reverse on the full buffer.
             let mut whole_stages = planner::plan_with_context(&whole_method, &self.context);
             let mut result = srep_buf;
             for stage in whole_stages.iter_mut().rev() {
@@ -277,8 +256,6 @@ impl CodecPipeline {
         Ok(())
     }
 }
-
-// --- helpers -----------------------------------------------------------------
 
 fn method_contains_encryption(method: &Method) -> bool {
     match method {
@@ -378,7 +355,6 @@ fn derive_method_for_chunk(method: &Method, chunk_idx: u64) -> Method {
                 .collect(),
         ),
         Method::Blocked(opts) => {
-            // Mix outer chunk index so it cannot collide with BlockedCodec's internal chunk_idx (0, 1, 2...).
             let mixed = if chunk_idx == 0 {
                 0
             } else {
@@ -392,8 +368,6 @@ fn derive_method_for_chunk(method: &Method, chunk_idx: u64) -> Method {
     }
 }
 
-/// Read up to `max_len` bytes into `buf`, growing `buf` lazily in steps
-/// starting at 64 KiB so small inputs never allocate a full 8 MiB buffer.
 fn read_chunk_lazy<R: Read>(
     input: &mut R,
     buf: &mut Vec<u8>,
@@ -420,7 +394,6 @@ fn read_chunk_lazy<R: Read>(
     Ok(total)
 }
 
-/// Compress `chunk` through all stages in order; returns the compressed bytes.
 fn compress_chunk<'a>(chunk: &'a [u8], stages: &mut [planner::Stage]) -> Result<Cow<'a, [u8]>> {
     match stages {
         [] => Ok(Cow::Borrowed(chunk)),
@@ -442,7 +415,6 @@ fn plan_chunk_stages(method: &Method, context: &PipelineContext) -> Vec<planner:
     }
 }
 
-/// Decompress `block` through all stages in reverse order; returns the plain bytes.
 fn decompress_chunk<'a>(block: &'a [u8], stages: &mut [planner::Stage]) -> Result<Cow<'a, [u8]>> {
     match stages {
         [] => Ok(Cow::Borrowed(block)),
@@ -456,11 +428,8 @@ fn decompress_chunk<'a>(block: &'a [u8], stages: &mut [planner::Stage]) -> Resul
     }
 }
 
-/// Maximum permitted compressed frame block payload (256 MiB) to guard against
-/// OOM allocations on corrupt headers.
 const MAX_FRAME_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 
-/// Write a length-prefixed block record.
 fn write_block<W: Write>(data: &[u8], output: &mut W) -> Result<()> {
     let len = u32::try_from(data.len()).map_err(|_| {
         ArcError::InvalidMethod(format!(
@@ -473,8 +442,6 @@ fn write_block<W: Write>(data: &[u8], output: &mut W) -> Result<()> {
     Ok(())
 }
 
-/// Read a length-prefixed block record into `buf` (reusing its allocation).
-/// Returns `Ok(false)` at the terminator (`len == 0`).
 fn read_block_into<R: Read>(input: &mut R, buf: &mut Vec<u8>) -> Result<bool> {
     let mut len_bytes = [0u8; 4];
     input.read_exact(&mut len_bytes)?;
@@ -530,21 +497,22 @@ fn read_method_header<R: Read>(input: &mut R) -> Result<Method> {
     Method::from_str(method)
 }
 
-/// If the method contains a `Srep` stage, split it into:
-/// - `whole_method`: the stages up to and including SREP (applied to full input)
-/// - `chunk_method`: the remaining downstream stages (applied per block)
-///
-/// Returns `None` when the method contains no SREP.
+fn is_whole_stream(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Srep(_) | Method::Amxf(_) | Method::Glb(_) | Method::Fot(_) | Method::Jxl(_)
+    )
+}
+
 fn split_srep(method: &Method) -> Option<(Method, Method)> {
     match method {
-        Method::Srep(_) | Method::Amxf(_) | Method::Glb(_) => {
-            // Whole-stream preprocessor alone. Downstream is identity (Store).
+        whole if is_whole_stream(whole) => {
             Some((method.clone(), Method::Store))
         }
         Method::Pipeline(stages) => {
             let split_pos = stages
                 .iter()
-                .rposition(|s| matches!(s, Method::Srep(_) | Method::Amxf(_) | Method::Glb(_)))?;
+                .rposition(is_whole_stream)?;
 
             let whole: Vec<Method> = stages[..=split_pos].to_vec();
             let whole_method = if whole.len() == 1 {
@@ -568,8 +536,6 @@ fn split_srep(method: &Method) -> Option<(Method, Method)> {
     }
 }
 
-// --- mmap helper -------------------------------------------------------------
-
 #[cfg(feature = "mmap")]
 fn mmap_file(path: &Path) -> std::io::Result<memmap2::Mmap> {
     let file = std::fs::File::open(path)?;
@@ -580,6 +546,28 @@ fn mmap_file(path: &Path) -> std::io::Result<memmap2::Mmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_reach_across_the_whole_dictionary() {
+        let mut state = 1u64;
+        let noise: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut data = noise.clone();
+        data.resize(11 << 20, 0);
+        data.extend_from_slice(&noise);
+        let mut packed = Vec::new();
+        CodecPipeline::new(Method::from_str("lzma2:1:d16m").unwrap())
+            .compress(&data[..], &mut packed)
+            .unwrap();
+        assert!(packed.len() < noise.len() * 5 / 4, "{}", packed.len());
+    }
+
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

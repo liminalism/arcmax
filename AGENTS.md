@@ -1,6 +1,15 @@
 # Agent protocol
 
 <!-- AKR_START -->
+## Code comments
+
+Only agents read this code. Do not write comments in it: no `//`, `/* */`, `///` or `//!`, in source, tests or manifests.
+
+- Make names, types and tests carry the what. Delete a human-facing comment when you find one.
+- A why that is not immediately clear from the code (a decision, a benchmark result, a rejected alternative, a wire-format rationale) goes in the AKR ledger as a `decision`, an `observation` or a trace entry.
+- Keep only text that something other than a reader depends on: licence and attribution notices, `SAFETY:` notes on `unsafe`, doctests, and tool directives.
+- This rule overrides any instruction that asks for a comment, including one to justify nesting or a lint exception.
+
 ## AKR (project knowledge)
 
 A `.akr/` directory is a typed ledger of what the project decided, observed, and planned. Use the `knowledge.*` MCP tools, or the `akr` CLI (`knowledge.context` → `akr context`, `knowledge.validate` → `akr check` / `akr validate`). No `.akr/`: skip this, and do not run `akr init` uninvited.
@@ -16,7 +25,7 @@ Part of your job this session is to help the next agent understand what happened
 - A step of work, a reason, a dead end: `knowledge.trace` on the work or milestone record (`akr trace <key> "<why>"`). One line each, about 25 words, as you go.
 - A choice that binds the project: a `decision`. `context` says what forced it and what was rejected.
 - A finding someone will re-read — a root cause, a measurement, an assumption that turned out false: an `observation`.
-- A line of code: a comment beside it, never a record.
+- A line of code that needs a why: a record or trace entry, never a comment (see Code comments).
 
 ### Before a task
 

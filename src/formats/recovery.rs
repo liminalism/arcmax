@@ -1,10 +1,3 @@
-//! GF(2^8) Reed-Solomon recovery records and in-place ArcMax archive repair.
-//!
-//! Uses a systematic Cauchy Reed-Solomon code over GF(2^8) with primitive
-//! polynomial `0x11D` (`x^8 + x^4 + x^3 + x^2 + 1`) and generator `0x02`,
-//! supporting up to `n <= 255` shards per codeword and interleaved striping
-//! across codewords for arbitrarily large archives.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -22,10 +15,6 @@ pub const RECOVERY_HEADER_SIZE: usize = 48;
 pub const RECOVERY_TRAILER_SIZE: usize = 16;
 
 const GF_POLY: u16 = 0x11D;
-
-// ---------------------------------------------------------------------------
-// GF(2^8) arithmetic tables (primitive polynomial 0x11D, generator 0x02)
-// ---------------------------------------------------------------------------
 
 struct GfTables {
     exp: [u8; 512],
@@ -216,18 +205,10 @@ fn gf_mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Systematic Cauchy Reed-Solomon codec over GF(2^8)
-// ---------------------------------------------------------------------------
-
-/// Systematic Reed-Solomon erasure/corruption-repair codec over GF(2^8).
 #[derive(Debug, Clone)]
 pub struct ReedSolomon {
     data_shards: usize,
     parity_shards: usize,
-    /// `parity_shards` rows, each of length `data_shards`.
-    /// Cauchy matrix `P[i][j] = 1 / ((k + i) ^ j)` guarantees every square
-    /// submatrix of `[I_k; P]` is invertible over GF(2^8) for `k + m <= 255`.
     parity_rows: Vec<Vec<u8>>,
 }
 
@@ -277,7 +258,6 @@ impl ReedSolomon {
         self.data_shards + self.parity_shards
     }
 
-    /// Encode `parity` shards from `data` shards. All slices must share one length.
     pub fn encode_parity(&self, data: &[&[u8]], parity: &mut [&mut [u8]]) -> Result<()> {
         if data.len() != self.data_shards || parity.len() != self.parity_shards {
             return Err(ArcError::InvalidArchive("shard count mismatch for RS encode"));
@@ -289,7 +269,6 @@ impl ReedSolomon {
             return Err(ArcError::InvalidArchive("shard length mismatch for RS encode"));
         }
 
-        // Ensure GF tables are initialized once before spawning parallel tasks.
         let _ = gf_tables();
         let work_bytes = shard_len.saturating_mul(self.data_shards);
         if self.parity_shards > 1 && work_bytes >= 32 * 1024 {
@@ -315,8 +294,6 @@ impl ReedSolomon {
         Ok(())
     }
 
-    /// Reconstruct any `None` shards in `shards` (length `data_shards + parity_shards`)
-    /// using at least `data_shards` surviving `Some` shards.
     pub fn reconstruct(&self, shards: &mut [Option<Vec<u8>>]) -> Result<()> {
         if shards.len() != self.total_shards() {
             return Err(ArcError::InvalidArchive(
@@ -350,13 +327,11 @@ impl ReedSolomon {
             ));
         }
 
-        // Fast path: all data shards are already present.
         let missing_data: Vec<usize> = (0..self.data_shards)
             .filter(|&j| shards[j].is_none())
             .collect();
 
         if !missing_data.is_empty() {
-            // Take the first `data_shards` surviving shards (preferring data shards, which come first).
             let chosen = &present_indices[..self.data_shards];
             let mut submatrix = vec![vec![0u8; self.data_shards]; self.data_shards];
             for (r, &shard_idx) in chosen.iter().enumerate() {
@@ -369,7 +344,6 @@ impl ReedSolomon {
 
             let inv = invert_gf_matrix(&mut submatrix)?;
 
-            // Collect immutable references to chosen surviving shard buffers.
             let sources: Vec<&[u8]> = chosen
                 .iter()
                 .map(|&idx| shards[idx].as_deref().unwrap())
@@ -405,7 +379,6 @@ impl ReedSolomon {
             }
         }
 
-        // Recompute any missing parity shards from the now-complete data shards.
         let missing_parity: Vec<usize> = (0..self.parity_shards)
             .filter(|&p| shards[self.data_shards + p].is_none())
             .collect();
@@ -483,11 +456,6 @@ fn invert_gf_matrix(mat: &mut [Vec<u8>]) -> Result<Vec<Vec<u8>>> {
     Ok(inv)
 }
 
-// ---------------------------------------------------------------------------
-// ArcMax Recovery Record (`AMXR`) + Repair
-// ---------------------------------------------------------------------------
-
-/// Summary of an archive verification and repair pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecoveryReport {
     pub shards_checked: usize,
@@ -654,7 +622,6 @@ struct RecoveryLayout {
 impl RecoveryLayout {
     fn compute(protected_len: u64, footer_offset: u64, recovery_percent: u8) -> Result<Self> {
         let pct = recovery_percent.clamp(1, 100);
-        // Reserve room for ceil rounding of parity shards so k + m <= 255 always holds.
         let max_k = ((254usize * 100) / (100 + pct as usize)).clamp(1, 223);
         let shard_size: usize = if protected_len <= 64 * 1024 {
             ((protected_len as usize + 15) / 16).max(1)
@@ -746,8 +713,6 @@ fn read_padded_data_shard<R: Read + Seek>(
     Ok(buf)
 }
 
-/// Write an `AMXR` recovery record (plus its 16-byte backup trailer) for the
-/// protected span `[0 .. protected_len]` at the current position of `out`.
 pub(crate) fn write_arcmax_recovery<R: Read + Seek, W: Write + Seek>(
     protected_reader: &mut R,
     protected_len: u64,
@@ -806,7 +771,6 @@ pub(crate) fn write_arcmax_recovery<R: Read + Seek, W: Write + Seek>(
 
     let trailer_pos = out.stream_position()?;
 
-    // Serialize CRC table + table CRC and patch in place.
     let mut crc_raw = Vec::with_capacity(crc_table_bytes + 4);
     for c in data_crcs.iter().chain(parity_crcs.iter()) {
         crc_raw.extend_from_slice(&c.to_le_bytes());
@@ -840,7 +804,6 @@ fn try_read_recovery_header<S: Read + Seek>(
     if hdr.footer_offset + FOOTER_SIZE as u64 != hdr.protected_len {
         return None;
     }
-    // Ensure parity payload + trailer fit inside the file (Locator may be truncated/damaged).
     let trailer_off = hdr.trailer_offset(amxr_offset)?;
     let min_end = trailer_off.checked_add(RECOVERY_TRAILER_SIZE as u64)?;
     if min_end > file_len {
@@ -853,7 +816,6 @@ fn locate_recovery_header<S: Read + Seek>(
     stream: &mut S,
     file_len: u64,
 ) -> Result<(u64, RecoveryHeader)> {
-    // 1. Fast path via Locator -> Footer -> AMXR.
     if file_len >= LOCATOR_SIZE as u64 {
         stream.seek(SeekFrom::End(-(LOCATOR_SIZE as i64)))?;
         let mut loc_buf = [0u8; LOCATOR_SIZE];
@@ -879,7 +841,6 @@ fn locate_recovery_header<S: Read + Seek>(
         }
     }
 
-    // 2. Normal trailer path immediately before Locator (EOF - 32).
     if file_len >= (LOCATOR_SIZE + RECOVERY_TRAILER_SIZE) as u64 {
         let pos = file_len - (LOCATOR_SIZE + RECOVERY_TRAILER_SIZE) as u64;
         stream.seek(SeekFrom::Start(pos))?;
@@ -893,7 +854,6 @@ fn locate_recovery_header<S: Read + Seek>(
         }
     }
 
-    // 3. Backward scan from EOF for checksummed 16-byte AMXR backup trailer or 48-byte AMXR header.
     const SCAN_CHUNK: usize = 64 * 1024;
     let mut end = file_len;
     while end >= RECOVERY_TRAILER_SIZE as u64 {
@@ -931,7 +891,6 @@ fn locate_recovery_header<S: Read + Seek>(
         if start == 0 {
             break;
         }
-        // Overlap by RECOVERY_HEADER_SIZE so magic/header split across chunks isn't missed.
         end = start + RECOVERY_HEADER_SIZE as u64;
     }
 
@@ -940,8 +899,6 @@ fn locate_recovery_header<S: Read + Seek>(
     ))
 }
 
-/// Verify and repair an ArcMax archive file in place using its Reed-Solomon
-/// `AMXR` recovery record.
 pub fn repair_arcmax_archive(path: &Path) -> Result<RecoveryReport> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -950,8 +907,6 @@ pub fn repair_arcmax_archive(path: &Path) -> Result<RecoveryReport> {
     repair_arcmax_stream(&mut file)
 }
 
-/// Verify and repair an ArcMax stream (`Read + Write + Seek`) in place using
-/// its Reed-Solomon `AMXR` recovery record.
 pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<RecoveryReport> {
     let file_len = stream.seek(SeekFrom::End(0))?;
     let (amxr_offset, hdr) = locate_recovery_header(stream, file_len)?;
@@ -970,7 +925,6 @@ pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<Re
         ));
     }
 
-    // Read & verify the per-shard CRC-32 table.
     let crc_table_pos = amxr_offset
         .checked_add(RECOVERY_HEADER_SIZE as u64)
         .ok_or(ArcError::InvalidArchive("recovery CRC table offset overflow"))?;
@@ -1003,7 +957,6 @@ pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<Re
         parity_crcs.push(u32::from_le_bytes(crc_raw[off..off + 4].try_into().unwrap()));
     }
 
-    // Snapshot current Footer bytes before repair to detect whether Footer actually changed.
     let mut old_footer_bytes = [0u8; FOOTER_SIZE];
     stream.seek(SeekFrom::Start(hdr.footer_offset))?;
     stream.read_exact(&mut old_footer_bytes)?;
@@ -1037,7 +990,6 @@ pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<Re
                     stripe_shards.push(None);
                 }
             } else {
-                // Implicit zero-padded shard beyond total_data_shards.
                 stripe_shards.push(Some(vec![0u8; shard_size]));
             }
         }
@@ -1092,7 +1044,6 @@ pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<Re
         }
     }
 
-    // Check if Footer bytes were repaired.
     let mut new_footer_bytes = [0u8; FOOTER_SIZE];
     stream.seek(SeekFrom::Start(hdr.footer_offset))?;
     stream.read_exact(&mut new_footer_bytes)?;
@@ -1100,7 +1051,6 @@ pub fn repair_arcmax_stream<S: Read + Write + Seek>(stream: &mut S) -> Result<Re
         report.footer_repaired = true;
     }
 
-    // Verify and deterministically reconstruct the 16-byte Locator after AMXR trailer.
     let locator_offset = amxr_offset + hdr.total_record_len();
     let expected_loc = Locator {
         footer_offset: hdr.footer_offset,
@@ -1136,7 +1086,6 @@ mod tests {
     #[test]
     fn gf256_tables_and_arithmetic_valid() {
         let t = gf_tables();
-        // Primitive element 0x02 generates all 255 non-zero elements.
         let mut seen = [false; 256];
         for i in 0..255 {
             let v = t.exp[i];
@@ -1169,7 +1118,6 @@ mod tests {
             parity.iter_mut().map(|v| v.as_mut_slice()).collect();
         rs.encode_parity(&data_refs, &mut parity_refs).unwrap();
 
-        // Erase 3 data shards + 1 parity shard (= m = 4 total erasures)
         let mut shards: Vec<Option<Vec<u8>>> = data
             .iter()
             .cloned()
@@ -1189,7 +1137,6 @@ mod tests {
             assert_eq!(shards[k + p].as_deref().unwrap(), parity[p].as_slice());
         }
 
-        // Erase 5 shards (> m): must fail cleanly
         shards[1] = None;
         shards[2] = None;
         shards[3] = None;
@@ -1202,7 +1149,6 @@ mod tests {
     fn multi_stripe_interleaved_recovery_repairs_contiguous_burst() {
         use std::io::Cursor;
 
-        // 1.1 MiB -> >260 4 KiB shards -> forces multiple interleaved RS stripes (n <= 255 each).
         let protected_len = 1_100_000u64;
         let footer_offset = protected_len - FOOTER_SIZE as u64;
         let mut protected = vec![0u8; protected_len as usize];
@@ -1234,7 +1180,6 @@ mod tests {
         };
         locator.serialize(&mut archive).unwrap();
 
-        // Corrupt a contiguous 32 KiB burst (8 consecutive 4 KiB shards!) + wipe Locator
         for b in &mut archive[4096..4096 + 32_768] {
             *b ^= 0xA5;
         }
@@ -1265,7 +1210,7 @@ mod tests {
             data_shards: 4,
             parity_shards: 1,
             num_stripes: 1,
-            total_data_shards: 3, // ceil(1024 / 512) == 2 < 3
+            total_data_shards: 3,
         };
         let bytes = bad_count.serialize();
         assert!(RecoveryHeader::deserialize(&bytes).is_err());

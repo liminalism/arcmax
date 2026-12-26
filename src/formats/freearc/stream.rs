@@ -1,6 +1,3 @@
-//! Constant-memory streaming decompression pipeline for large FreeArc solid blocks
-//! (e.g. multi-GB `rep:512mb+exe+delta+lzma:64mb+aes-256/ctr` blocks).
-
 use crate::core::crypto::{derive_cipher_params, CipherAlgorithm};
 use crate::formats::arcmax::ExtractProgress;
 use crate::formats::freearc::reader::{
@@ -14,7 +11,7 @@ use cfb_mode::BufDecryptor;
 use crypto_common::generic_array::GenericArray;
 use ctr::cipher::{InnerIvInit, KeyInit, KeyIvInit, StreamCipher};
 use ctr::CtrCore;
-use lzma_rust2::{LZMA2Reader, LZMAReader};
+use lzma_rust2::{Lzma2Reader, LzmaReader};
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
@@ -22,10 +19,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Safety cap for framed chunk/block headers (`4x4`, `lz4`, `grzip`, `dict`, `lzp`, `delta`, `tta`).
 const MAX_STREAM_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 
-/// One file slice inside a solid FreeArc block, ordered by `offset_in_block`.
 #[derive(Debug, Clone)]
 pub struct BlockFileSlice {
     pub path: String,
@@ -34,17 +29,11 @@ pub struct BlockFileSlice {
     pub crc: u32,
 }
 
-/// Destination mode for [`FileSplitterSink`].
 pub enum SplitTarget {
-    /// Stream each file directly to disk under `dest_dir` while checking CRC-32.
     ExtractToDir(PathBuf),
-    /// Verify CRC-32 of every file in-flight without writing to disk.
     VerifyOnly,
 }
 
-/// Streaming sink that receives decompressed bytes of a solid FreeArc block,
-/// splits them across the block's files, verifies CRC-32 per file, and writes
-/// directly to disk (or discards in verify mode).
 pub struct FileSplitterSink<F>
 where
     F: FnMut(ExtractProgress),
@@ -56,7 +45,6 @@ where
     current_hasher: crc32fast::Hasher,
     current_written: u64,
     target: SplitTarget,
-    // Progress tracking across the whole archive
     global_file_index: usize,
     total_files: usize,
     total_bytes_done: u64,
@@ -162,8 +150,6 @@ where
         Ok(())
     }
 
-    /// Ensure all files in this block (including any trailing zero-byte files)
-    /// were completely written and verified.
     pub fn finish(&mut self) -> Result<()> {
         while self.next_file_idx < self.files.len() {
             let entry = &self.files[self.next_file_idx];
@@ -194,7 +180,6 @@ where
             let file_start = self.files[self.next_file_idx].offset_in_block;
             let file_size = self.files[self.next_file_idx].size;
 
-            // Handle any gap before the next file.
             if self.block_offset < file_start {
                 let skip = (file_start - self.block_offset).min(buf.len() as u64) as usize;
                 self.block_offset += skip as u64;
@@ -202,7 +187,6 @@ where
                 continue;
             }
 
-            // Open file if we just entered it.
             if self.current_written == 0 && self.current_writer.is_none() {
                 self.open_current_file()?;
             }
@@ -230,7 +214,6 @@ where
             }
         }
 
-        // Flush any zero-byte files sitting exactly at current offset.
         while self.next_file_idx < self.files.len() {
             let entry = &self.files[self.next_file_idx];
             if entry.size == 0 && entry.offset_in_block <= self.block_offset {
@@ -262,10 +245,6 @@ where
         Ok(())
     }
 }
-
-// ============================================================================
-// Streaming decryptor Read adapter (CTR + CFB across AES, Blowfish, Twofish, Serpent)
-// ============================================================================
 
 enum StreamCipherState {
     Aes128Ctr(Box<ctr::Ctr128LE<aes::Aes128>>),
@@ -411,10 +390,6 @@ impl<R: Read> Read for StreamDecryptReader<R> {
     }
 }
 
-// ============================================================================
-// RAII temp spool file (for multi-stage push decoders like tor+rep if needed)
-// ============================================================================
-
 static TEMP_SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempSpoolFile {
@@ -474,10 +449,6 @@ impl Drop for TempSpoolFile {
     }
 }
 
-// ============================================================================
-// Streaming FreeArc Delta Read adapter (block-by-block, ~8 MiB RAM)
-// ============================================================================
-
 struct DeltaStreamReader<R: Read> {
     inner: R,
     buf: Vec<u8>,
@@ -499,7 +470,6 @@ impl<R: Read> DeltaStreamReader<R> {
 
     fn refill(&mut self) -> io::Result<()> {
         let mut hdr = [0u8; 8];
-        // Read first byte to detect clean EOF between delta blocks.
         match self.inner.read(&mut hdr[..1])? {
             0 => {
                 self.eof = true;
@@ -595,10 +565,6 @@ impl<R: Read> Read for DeltaStreamReader<R> {
         Ok(take)
     }
 }
-
-// ============================================================================
-// Streaming FreeArc BCJ x86 (`exe`) Read adapter (exact Bra86.c + C_BCJ.cpp)
-// ============================================================================
 
 const BCJ_MASK_TO_ALLOWED: [u8; 8] = [1, 1, 1, 0, 1, 0, 0, 0];
 const BCJ_MASK_TO_BIT: [u8; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
@@ -767,10 +733,6 @@ impl<R: Read> Read for BcjX86StreamReader<R> {
     }
 }
 
-// ============================================================================
-// Streaming GRZip Read adapter (block-by-block, <= 8 MiB per block)
-// ============================================================================
-
 struct GrzipStreamReader<R: Read> {
     inner: R,
     out_buf: Vec<u8>,
@@ -841,10 +803,6 @@ impl<R: Read> Read for GrzipStreamReader<R> {
         Ok(take)
     }
 }
-
-// ============================================================================
-// Streaming Dict Read adapter (block-by-block)
-// ============================================================================
 
 struct DictStreamReader<R: Read> {
     inner: R,
@@ -942,10 +900,6 @@ impl<R: Read> Read for DictStreamReader<R> {
         }
     }
 }
-
-// ============================================================================
-// Streaming LZP Read adapter (block-by-block)
-// ============================================================================
 
 struct LzpStreamReader<R: Read> {
     inner: R,
@@ -1058,10 +1012,6 @@ impl<R: Read> Read for LzpStreamReader<R> {
         }
     }
 }
-
-// ============================================================================
-// Streaming MM Read adapter (header + sample-aligned 64 KiB chunks)
-// ============================================================================
 
 fn mm_round_down(value: usize, factor: usize) -> usize {
     if factor <= 1 {
@@ -1302,10 +1252,6 @@ impl<R: Read> Read for MmStreamReader<R> {
     }
 }
 
-// ============================================================================
-// Streaming TTA Read adapter (header + frame-by-frame)
-// ============================================================================
-
 struct TtaStreamReader<R: Read> {
     inner: R,
     initialized: bool,
@@ -1409,7 +1355,7 @@ impl<R: Read> TtaStreamReader<R> {
 
         let mut framed = Vec::new();
         framed.extend_from_slice(&self.header);
-        framed.extend_from_slice(&0u32.to_le_bytes()); // offset = 0 (already emitted)
+        framed.extend_from_slice(&0u32.to_le_bytes());
         framed.extend_from_slice(&size_buf);
 
         if self.raw_data == 0 {
@@ -1512,10 +1458,6 @@ impl<R: Read> Read for TtaStreamReader<R> {
         }
     }
 }
-
-// ============================================================================
-// Streaming 4x4 Read adapter (chunk-by-chunk, capping in_size/out_size <= 256 MiB)
-// ============================================================================
 
 struct Blocked4x4StreamReader<R: Read> {
     inner: R,
@@ -1628,10 +1570,6 @@ impl<R: Read> Read for Blocked4x4StreamReader<R> {
     }
 }
 
-// ============================================================================
-// Streaming Zstd Read adapter (`mzstd::DecoderSessionOwned`, bounded 64 KiB)
-// ============================================================================
-
 #[cfg(feature = "zstd-decode")]
 struct ZstdStreamReader<R: Read> {
     inner: R,
@@ -1698,10 +1636,6 @@ impl<R: Read> Read for ZstdStreamReader<R> {
         }
     }
 }
-
-// ============================================================================
-// Streaming LZ4 Read adapter (caps size prefix <= 256 MiB)
-// ============================================================================
 
 #[cfg(feature = "lz4")]
 struct Lz4StreamReader<R: Read> {
@@ -1778,10 +1712,6 @@ impl<R: Read> Read for Lz4StreamReader<R> {
     }
 }
 
-// ============================================================================
-// Streaming XZ Read adapter (constant-memory LZMA2 + CRC32 verification)
-// ============================================================================
-
 struct SharedTakeReader<R: Read> {
     inner: Rc<RefCell<R>>,
     remaining: u64,
@@ -1801,7 +1731,7 @@ impl<R: Read> Read for SharedTakeReader<R> {
 
 struct XzStreamReader<R: Read> {
     inner: Rc<RefCell<R>>,
-    lzma2: Option<LZMA2Reader<SharedTakeReader<R>>>,
+    lzma2: Option<Lzma2Reader<SharedTakeReader<R>>>,
     check_type: u16,
     compressed_size: u64,
     hasher: crc32fast::Hasher,
@@ -1917,7 +1847,7 @@ impl<R: Read> XzStreamReader<R> {
             inner: Rc::clone(&self.inner),
             remaining: compressed_size,
         };
-        self.lzma2 = Some(LZMA2Reader::new(take_reader, dict_size, None));
+        self.lzma2 = Some(Lzma2Reader::new(take_reader, dict_size, None));
         Ok(())
     }
 
@@ -1967,16 +1897,6 @@ impl<R: Read> Read for XzStreamReader<R> {
     }
 }
 
-// ============================================================================
-// Pipeline eligibility & execution
-// ============================================================================
-
-/// Returns true if the entire FreeArc codec + encryption chain can execute
-/// purely in streaming mode (zero multi-GB intermediate buffers).
-///
-/// Honest architectural exceptions (`can_stream_pipeline == false`):
-/// - `dispack`: unchunked 19-substream block format (`[len0..len18][s0]..[s18]`).
-/// - `srep`: `INDEX_LZ` / `IO_LZ` requires `Read + Seek` input and `Read + Write + Seek` output.
 pub fn can_stream_pipeline(compressors: &[CodecSpec], encryption: &[CodecSpec]) -> bool {
     for enc in encryption {
         let lower = enc.name.to_ascii_lowercase();
@@ -2034,13 +1954,13 @@ fn wrap_read_stage<'a>(
         "" | "store" | "storing" => Ok(reader),
         "lzma" => {
             let (dict_size, lc, lp, pb) = parse_freearc_lzma_params(&spec.params);
-            let lzma_reader = LZMAReader::new(reader, u64::MAX, lc, lp, pb, dict_size, None)
+            let lzma_reader = LzmaReader::new(reader, u64::MAX, lc, lp, pb, dict_size, None)
                 .map_err(|e| anyhow!("Streaming LZMA init failed: {e}"))?;
             Ok(Box::new(lzma_reader))
         }
         "lzma2" => {
             let dict_size = parse_freearc_lzma2_params(&spec.params);
-            Ok(Box::new(LZMA2Reader::new(reader, dict_size, None)))
+            Ok(Box::new(Lzma2Reader::new(reader, dict_size, None)))
         }
         "ppmd" => {
             let (order, mem_u32, mr_method) = parse_freearc_ppmd_params(&spec.params);
@@ -2143,8 +2063,6 @@ fn is_push_only_codec(name: &str) -> bool {
     matches!(name, "rep" | "tor" | "tornado")
 }
 
-/// Stream a solid block directly from `source` (already positioned and bounded
-/// to `compressed_size`) through decryptors and decompressors into `sink`.
 pub fn stream_block_to_sink<'a, R, W>(
     source: R,
     compressors: &[CodecSpec],
@@ -2158,7 +2076,6 @@ where
 {
     let mut reader: Box<dyn Read + 'a> = Box::new(io::BufReader::with_capacity(256 * 1024, source));
 
-    // 1. Wrap streaming decryptors (reverse order for cascaded ciphers).
     if !encryption.is_empty() {
         let pwd = password.ok_or_else(|| {
             anyhow!("Archive block is encrypted — supply a password with --password / -p")
@@ -2177,11 +2094,6 @@ where
         }
     }
 
-    // 2. Decode stages in reverse order of encoding (`compressors.len()-1` down to `0`).
-    // Push-only codecs (`rep`, `tor`/`tornado`) take `(Read, Write)`:
-    // - If at stage index 0 (the final stage), pump directly into `sink`.
-    // - If at stage index > 0 (followed by further inner stages), decode into a
-    //   constant-RAM RAII temp spool file and continue wrapping inner stages as `Read`.
     let mut idx = compressors.len();
     while idx > 0 {
         idx -= 1;
@@ -2226,7 +2138,6 @@ where
         }
     }
 
-    // 3. Pump final Read stage directly into sink.
     let mut copy_buf = vec![0u8; 256 * 1024];
     loop {
         let n = reader.read(&mut copy_buf)?;
@@ -2239,7 +2150,6 @@ where
     Ok(())
 }
 
-/// Helper to create a directory safely inside `dest_dir`.
 pub fn create_safe_dir(dest_dir: &Path, archive_path: &str) -> Result<()> {
     let safe_rel = sanitize_relative_path(archive_path)?;
     let full = dest_dir.join(safe_rel);

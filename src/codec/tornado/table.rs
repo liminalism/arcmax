@@ -1,30 +1,10 @@
-// Table preprocessing for Tornado: numeric-sequence delta coding.
-//
-// The encoder detects monotone numeric sequences (N=2 or N=4 bytes per element)
-// and applies a delta transform so the LZ77 coder sees smaller values.
-// The decoder inverts the transform after full decompression.
-//
-// Wire protocol: the encoder emits a table command (special match with
-// len = IMPOSSIBLE_LEN + N, dist = items - 1) just before the LZ-encoded
-// delta-transformed table data.  The decoder records the output position,
-// decompresses the table data normally, then applies undiff_table.
-
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-/// A detected numeric table region in the encoder's input buffer.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TableRegion {
-    /// Byte offset of element 0 in the buffer.
     pub start: usize,
-    /// Bytes per element (2 or 4).
     pub n: usize,
-    /// Number of elements.
     pub items: usize,
 }
 
-// ── diff / undiff ─────────────────────────────────────────────────────────────
-
-/// In-place LE delta forward transform: element[i] -= element[i-1] for i > 0.
 pub(super) fn diff_table(buf: &mut [u8], start: usize, n: usize, items: usize) {
     if items <= 1 {
         return;
@@ -56,7 +36,6 @@ pub(super) fn diff_table(buf: &mut [u8], start: usize, n: usize, items: usize) {
             }
         }
         _ => {
-            // General case: iterate backwards so we don't clobber inputs.
             let mut r = end;
             while r > start + n {
                 r -= n;
@@ -73,7 +52,6 @@ pub(super) fn diff_table(buf: &mut [u8], start: usize, n: usize, items: usize) {
     }
 }
 
-/// In-place LE delta inverse: element[i] += element[i-1] for i > 0.
 pub(super) fn undiff_table(buf: &mut [u8], start: usize, n: usize, items: usize) {
     if items <= 1 {
         return;
@@ -119,9 +97,6 @@ pub(super) fn undiff_table(buf: &mut [u8], start: usize, n: usize, items: usize)
     }
 }
 
-// ── Table detection (encoder only) ────────────────────────────────────────────
-
-/// floor(log2(x)), returns 0 for x == 0.
 fn lb(x: u32) -> u32 {
     if x == 0 {
         0
@@ -131,10 +106,6 @@ fn lb(x: u32) -> u32 {
 }
 
 /// Port of FreeArc `check_for_data_table`.
-///
-/// Scans `buf[start..]` with stride `n` using signed-16-bit heuristics to
-/// detect a monotone numeric sequence.  Returns the element count if a table
-/// of at least 40 elements is found, otherwise `None`.
 fn find_table_n(buf: &[u8], start: usize, n: usize) -> Option<usize> {
     if n < 2 || buf.len() < start + n * 42 {
         return None;
@@ -142,14 +113,13 @@ fn find_table_n(buf: &[u8], start: usize, n: usize) -> Option<usize> {
 
     let read_i16 = |pos: usize| -> i32 { i16::from_le_bytes([buf[pos], buf[pos + 1]]) as i32 };
 
-    // Direction: sign of the first differential (element 1 vs element 0).
     let init_diff = read_i16(start + n) - read_i16(start);
     let mut dir: i32 = if init_diff < 0 { -1 } else { 1 };
 
     let mut lensum: i32 = 600;
     let mut len: i32 = 0;
     let mut lenminus: i32 = 0;
-    let mut lastpoint = start + n; // last position where a "good" run ended
+    let mut lastpoint = start + n;
 
     let mut t = start + n;
 
@@ -200,10 +170,6 @@ fn find_table_n(buf: &[u8], start: usize, n: usize) -> Option<usize> {
     }
 }
 
-/// Scan `buf` for numeric table regions, apply `diff_table` in-place, and
-/// return all detected regions sorted by start position.
-///
-/// Called by the encoder before the LZ parsing pass.
 pub(super) fn detect_and_apply_tables(buf: &mut [u8]) -> Vec<TableRegion> {
     let mut regions: Vec<TableRegion> = Vec::new();
 
@@ -212,7 +178,6 @@ pub(super) fn detect_and_apply_tables(buf: &mut [u8]) -> Vec<TableRegion> {
         let mut pos = 0usize;
 
         while pos + min_bytes <= buf.len() {
-            // Skip positions already covered by a previously detected region.
             if regions
                 .iter()
                 .any(|r| pos >= r.start && pos < r.start + r.n * r.items)
@@ -238,5 +203,3 @@ pub(super) fn detect_and_apply_tables(buf: &mut [u8]) -> Vec<TableRegion> {
     regions.sort_by_key(|r| r.start);
     regions
 }
-
-// ── Unit tests ─────────────────────────────────────────────────────────────────

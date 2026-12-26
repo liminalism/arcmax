@@ -1,11 +1,3 @@
-//! Real-corpus benchmark & bit-exact round-trip verifier for the `.glb` filter
-//! across the 17 reference `.glb` files (871.25 MB).
-//!
-//! Run in release mode:
-//! ```powershell
-//! cargo test --release --test glb_corpus_bench -- --ignored --nocapture
-//! ```
-
 #![cfg(feature = "glb")]
 
 use std::io::Cursor;
@@ -215,7 +207,6 @@ fn benchmark_sfx_end_to_end_real_glb() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 
-    // 1. ArcMax SFX (`glb+zstd:3`)
     let amx_arc = root.join("servant_amx.arc");
     {
         let f = std::fs::File::create(&amx_arc).unwrap();
@@ -236,7 +227,6 @@ fn benchmark_sfx_end_to_end_real_glb() {
     let extracted_amx = std::fs::read(amx_out.join("servant.glb")).unwrap();
     assert_eq!(blake3::hash(&extracted_amx), raw_hash);
 
-    // 2. FreeArc SFX (`glb+lzma`)
     let fa_arc = root.join("servant_fa.arc");
     {
         let f = std::fs::File::create(&fa_arc).unwrap();
@@ -403,7 +393,6 @@ fn benchmark_4_rep_lzma5() {
         (arc_len, enc_s, out, dec_s)
     };
 
-    // Benchmark real FreeArc LZMA:5:d16m (BT4) on 4 representative files
     let rep_indices = [0usize, 12, 6, 14];
     println!(
         "{:<42} {:>7} | {:>7} {:>7} {:>7} | {:>7} {:>7} | {:>5} {:>5}",

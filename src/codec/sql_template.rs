@@ -1,38 +1,3 @@
-//! SQL row-template pre-compressor.
-//!
-//! `pg_dump` / `mysqldump` output is dominated by millions of lines like:
-//!
-//! ```text
-//! INSERT INTO users (id, name, email) VALUES (1, 'alice', 'alice@example.com');
-//! INSERT INTO users (id, name, email) VALUES (2, 'bob', 'bob@example.com');
-//! ```
-//!
-//! The `INSERT INTO … VALUES` prefix repeats verbatim for every row. This
-//! filter extracts those prefixes into a per-table template dictionary and
-//! replaces each prefix with a 2-byte `ESCAPE TABLE_ID` code, leaving only
-//! the VALUES tuple for the downstream compressor.
-//!
-//! ## Detection
-//!
-//! A template is any line prefix up to and including `VALUES (` (case-insensitive)
-//! that appears at least twice. Templates are scoped per dump table: two different
-//! `INSERT INTO` targets never share a template ID.
-//!
-//! ## Wire format (output of `compress`)
-//!
-//! ```text
-//! [magic: b"SQLT"][version: u8 = 1]
-//! [dict_len: u8]  — number of template entries (0..=254)
-//! For each template (index = position):
-//!   [tmpl_len: u16 LE][tmpl_bytes: tmpl_len bytes]
-//! [body: input bytes with template prefixes replaced]
-//! ```
-//!
-//! In the body:
-//! * `0xFD N` where `N < dict_len` → template[N] (expands to the prefix text)
-//! * `0xFD 0xFF`                   → literal `0xFD`
-//! * any other byte                → unchanged
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
@@ -127,24 +92,18 @@ impl Codec for SqlTemplateCodec {
     }
 }
 
-// --- helpers -----------------------------------------------------------------
-
-/// Find the `VALUES (` boundary in a line (case-insensitive), returning the
-/// byte offset just after the `(`. Returns `None` if not found.
 fn find_values_end(line: &[u8]) -> Option<usize> {
-    // Scan for "values" (case-insensitive) followed by optional whitespace and `(`
     let lower: Vec<u8> = line.iter().map(|b| b.to_ascii_lowercase()).collect();
     let needle = b"values";
     let mut i = 0;
     while i + needle.len() <= lower.len() {
         if &lower[i..i + needle.len()] == needle {
-            // Skip whitespace after "values"
             let mut j = i + needle.len();
             while j < lower.len() && lower[j] == b' ' {
                 j += 1;
             }
             if j < lower.len() && lower[j] == b'(' {
-                return Some(j + 1); // just after the '('
+                return Some(j + 1);
             }
         }
         i += 1;
@@ -152,8 +111,6 @@ fn find_values_end(line: &[u8]) -> Option<usize> {
     None
 }
 
-/// Extract per-line templates (the prefix up to and including `VALUES (`),
-/// count frequencies, and return the top-254 by bytes-saved.
 fn build_template_dict(input: &[u8]) -> Vec<Vec<u8>> {
     let mut freq: HashMap<&[u8], usize> = HashMap::new();
 
@@ -161,7 +118,6 @@ fn build_template_dict(input: &[u8]) -> Vec<Vec<u8>> {
         if line.is_empty() {
             continue;
         }
-        // Only process INSERT statements.
         let trimmed = line.strip_prefix(b"\r").unwrap_or(line);
         let lower_prefix: Vec<u8> = trimmed
             .iter()
@@ -183,7 +139,6 @@ fn build_template_dict(input: &[u8]) -> Vec<Vec<u8>> {
         .into_iter()
         .filter(|&(_, f)| f >= 2)
         .map(|(tmpl, f)| {
-            // Each substitution saves (tmpl_len - 2) bytes.
             let saving = (f - 1) * tmpl.len().saturating_sub(2);
             (tmpl, saving)
         })
@@ -201,7 +156,6 @@ fn build_template_dict(input: &[u8]) -> Vec<Vec<u8>> {
 
 fn encode_body(input: &[u8], dict: &[Vec<u8>]) -> Vec<u8> {
     if dict.is_empty() {
-        // Still need to escape any literal 0xFD bytes.
         let mut out = Vec::with_capacity(input.len());
         for &b in input {
             if b == ESCAPE {
@@ -214,8 +168,6 @@ fn encode_body(input: &[u8], dict: &[Vec<u8>]) -> Vec<u8> {
         return out;
     }
 
-    // Build a lookup: prefix bytes → template index.
-    // Sort templates longest-first so we match greedily.
     let mut indexed: Vec<(u8, &[u8])> = dict
         .iter()
         .enumerate()
@@ -235,7 +187,6 @@ fn encode_body(input: &[u8], dict: &[Vec<u8>]) -> Vec<u8> {
             continue;
         }
 
-        // Try to match a template at position i.
         let mut matched = false;
         for &(idx, tmpl) in &indexed {
             if input[i..].starts_with(tmpl) {

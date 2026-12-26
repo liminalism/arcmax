@@ -1,18 +1,3 @@
-//! Classic SEA ARC (`.arc`) reader — pure Rust, zero external dependencies.
-//!
-//! Supports all standard System Enhancement Associates (SEA) ARC and PKARC
-//! compression methods:
-//! - Method 1: Unpacked (old 25-byte header, no separate original size)
-//! - Method 2: Unpacked (stored verbatim)
-//! - Method 3: Packed (RLE90)
-//! - Method 4: Squeezed (static Huffman + RLE90)
-//! - Method 5: Crunched (old 12-bit static LZW, no RLE90)
-//! - Method 6: Crunched (old 12-bit static LZW + RLE90)
-//! - Method 7: Crunched (faster-hash 12-bit static LZW + RLE90)
-//! - Method 8: Crunched (dynamic 9..12-bit LZW with clear code + RLE90)
-//! - Method 9: Squashed (PKARC dynamic 9..13-bit LZW with clear code, no RLE90)
-//! - Informational subheaders (methods 20..=29) are skipped cleanly.
-
 use crate::error::{ArcError, Result as ArcResult};
 use crate::formats::arcmax::ExtractProgress;
 use anyhow::{anyhow, bail, Result};
@@ -56,7 +41,6 @@ pub struct SeaArcReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> SeaArcReader<R> {
-    /// Quickly probe whether `reader` looks like a classic SEA ARC file.
     pub fn probe(reader: &mut R) -> bool {
         let Ok(file_size) = reader.seek(SeekFrom::End(0)) else {
             return false;
@@ -82,7 +66,6 @@ impl<R: Read + Seek> SeaArcReader<R> {
         if !matches!(method, 1..=9 | 20..=29) {
             return false;
         }
-        // Validate filename is non-empty printable ASCII (before NUL terminator).
         let name_bytes = &hdr[2..15];
         let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(13);
         if method <= 9 {
@@ -128,17 +111,14 @@ impl<R: Read + Seek> SeaArcReader<R> {
                         prefix[0]
                     );
                 }
-                // Trailing padding after valid archive entries.
                 break;
             }
 
             let method = prefix[1] & 0x7F;
             if method == 0 {
-                // End-of-archive marker.
                 break;
             }
 
-            // Read rest of header: 23 bytes for method 1 (old), 27 bytes for method >= 2.
             let mut name_buf = [0u8; 13];
             reader.read_exact(&mut name_buf)?;
             let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(13);
@@ -169,13 +149,10 @@ impl<R: Read + Seek> SeaArcReader<R> {
                 );
             }
 
-            // Methods 20..=29 are ARC 6/7 informational or subdirectory markers.
             match method {
                 20 | 21 | 22 => {
-                    // Archive/file/OS informational subheaders: skip payload.
                 }
                 30 => {
-                    // Subdirectory entry marker in ARC 7 (push subdir).
                     let clean = raw_name.trim_matches(['/', '\\']);
                     if !clean.is_empty() {
                         if current_subdir.is_empty() {
@@ -186,7 +163,6 @@ impl<R: Read + Seek> SeaArcReader<R> {
                     }
                 }
                 31 => {
-                    // End of subdirectory in ARC 7 (pop subdir).
                     if let Some((parent, _)) = current_subdir.rsplit_once('/') {
                         current_subdir = parent.to_string();
                     } else {
@@ -211,7 +187,6 @@ impl<R: Read + Seek> SeaArcReader<R> {
                     });
                 }
                 other => {
-                    // Skip unrecognized extension record if within bounds.
                     if other < 20 {
                         bail!("Unsupported SEA ARC compression method: {other}");
                     }
@@ -313,7 +288,6 @@ impl<R: Read + Seek> SeaArcReader<R> {
     }
 }
 
-/// Standard CRC-16/ARC (IBM polynomial 0xA001 reflected, init 0x0000).
 pub fn crc16_arc(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
@@ -362,7 +336,6 @@ fn decompress_method(method: u8, data: &[u8], expected_len: usize) -> Result<Vec
     }
 }
 
-/// RLE90 unpacker (`0x90 0x00` -> literal `0x90`, `0x90 N` -> repeat previous byte `N - 1` times).
 fn decode_rle90(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(expected_len);
     let mut last_byte: u8 = 0;
@@ -393,7 +366,6 @@ fn decode_rle90(input: &[u8], expected_len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Method 4: Classic CP/M SQ / SEA ARC Huffman decoder (LSB-first bitstream, SPEOF=256).
 fn decode_squeezed(input: &[u8]) -> Result<Vec<u8>> {
     const SPEOF: i16 = 256;
 
@@ -461,7 +433,6 @@ fn decode_squeezed(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Methods 5, 6, 7: Static 12-bit hash-table LZW (MSB-first 12-bit codes, 4096-entry table).
 fn decode_lzw_static(input: &[u8], new_hash: bool, expected_len: usize) -> Result<Vec<u8>> {
     const TAB_SIZE: usize = 4096;
     const NO_PRED: u16 = 0xFFFF;
@@ -509,12 +480,10 @@ fn decode_lzw_static(input: &[u8], new_hash: bool, expected_len: usize) -> Resul
         *entry_count += 1;
     };
 
-    // Pre-populate single-byte strings 0..=255.
     for b in 0..=255u8 {
         insert(&mut used, &mut pred, &mut follower, &mut entry_count, NO_PRED, b);
     }
 
-    // MSB-first 12-bit code reader (2 codes per 3 bytes).
     let mut pos = 0usize;
     let mut have_half = false;
     let mut half_byte: u8 = 0;
@@ -592,10 +561,6 @@ fn decode_lzw_static(input: &[u8], new_hash: bool, expected_len: usize) -> Resul
     Ok(out)
 }
 
-/// Methods 8 and 9: Dynamic variable-width LSB-first LZW (Unix `compress` / `arclzw.c`).
-///
-/// Uses `n_bits`-byte input buffering (8 codes per chunk) so bit-width transitions
-/// and `CLEAR` (256) codes align identically to SEA ARC / PKARC.
 fn decode_lzw_dynamic(input: &[u8], max_bits: u8, expected_len: usize) -> Result<Vec<u8>> {
     const INIT_BITS: u8 = 9;
     const CLEAR: u16 = 256;
@@ -613,7 +578,6 @@ fn decode_lzw_dynamic(input: &[u8], max_bits: u8, expected_len: usize) -> Result
     let mut free_ent: u16 = FIRST;
     let mut clear_flg = false;
 
-    // Chunked LSB-first bit reader matching Unix compress / arclzw.c `getcode()`.
     let mut in_pos = 0usize;
     let mut chunk_buf = [0u8; 16];
     let mut chunk_bits_total = 0usize;
@@ -649,7 +613,6 @@ fn decode_lzw_dynamic(input: &[u8], max_bits: u8, expected_len: usize) -> Result
             chunk_buf[..to_read].copy_from_slice(&input[*in_pos..*in_pos + to_read]);
             *in_pos += to_read;
             *bit_offset = 0;
-            // Exact number of complete n_bits codes present in this chunk.
             *chunk_bits_total = (to_read * 8) - (*n_bits as usize - 1);
             if *chunk_bits_total == 0 {
                 return None;
@@ -773,8 +736,8 @@ mod tests {
         name_buf[..bytes.len().min(12)].copy_from_slice(&bytes[..bytes.len().min(12)]);
         out.extend_from_slice(&name_buf);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // date
-        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc16_arc(orig).to_le_bytes());
         if method >= 2 {
             out.extend_from_slice(&(orig.len() as u32).to_le_bytes());
@@ -785,14 +748,13 @@ mod tests {
 
     fn finish_sea_archive(mut data: Vec<u8>) -> Vec<u8> {
         data.push(ARC_MARKER);
-        data.push(0); // end of archive
+        data.push(0);
         data
     }
 
     #[test]
     fn sea_arc_stored_and_rle90_roundtrip() {
         let orig1 = b"Hello SEA ARC stored file!".to_vec();
-        // RLE90 encoded: 'A', DLE, 5 (4 more 'A's = 5 total), DLE, 0 (literal 0x90), 'Z'
         let orig2 = b"AAAAA\x90Z".to_vec();
         let packed2 = vec![b'A', DLE, 5, DLE, 0, b'Z'];
 
@@ -810,8 +772,6 @@ mod tests {
 
     #[test]
     fn sea_arc_squashed_method9_decodes_lzw() {
-        // Encode "ABABAB" as 9-bit LSB-first LZW codes:
-        // 'A' (65), 'B' (66), 257 ("AB"), 257 ("AB")
         let codes: [u16; 4] = [65, 66, 257, 257];
         let mut bits: u64 = 0;
         let mut bit_len = 0u32;
@@ -838,11 +798,10 @@ mod tests {
 
     #[test]
     fn sea_arc_crunched_method8_decodes_lzw_plus_rle90() {
-        // Pre-RLE90: "AAAAA" -> [b'A', DLE, 5]
         let codes: [u16; 3] = [b'A' as u16, DLE as u16, 5];
         let mut bits: u64 = 0;
         let mut bit_len = 0u32;
-        let mut payload = vec![12u8]; // max_bits = 12
+        let mut payload = vec![12u8];
         for &c in &codes {
             bits |= (c as u64) << bit_len;
             bit_len += 9;

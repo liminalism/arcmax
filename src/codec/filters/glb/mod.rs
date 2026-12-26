@@ -1,20 +1,3 @@
-//! Custom pure-Rust `.glb` (glTF 2.0 binary) pre-compression filter module.
-//!
-//! Designed for both **ArcMax** and **FreeArc** custom `.arc` archives and
-//! minimal standalone self-extractors (`arcmax-sfx`):
-//!
-//! - **100% bit-exact lossless by default** (`GlbOptions::default()`): preserves
-//!   GLB headers, JSON chunk bytes/padding, IEEE-754 float bit patterns
-//!   (`-0.0`, NaN payloads, subnormals), original vertex/index ordering, gaps,
-//!   and embedded PNG/JPEG streams so BLAKE3 and CRC-32 checks always pass.
-//! - **Optional semantic-lossless vertex canonicalization** (`glb:reorder`):
-//!   omits the vertex permutation stream (~1.8–2.0 MB saved per scrambled
-//!   high-poly Tripo mesh) while producing valid, identical-geometry glTF 2.0
-//!   files with improved GPU vertex-cache locality.
-//! - **Split decoder/encoder**: the `glb-decode` feature compiles only the
-//!   compact pure-Rust decoder (~400 LOC, zero JSON parser, zero external deps)
-//!   for small self-extractor binaries.
-
 #[cfg(feature = "glb-encode")]
 pub mod encode;
 #[cfg(feature = "glb-encode")]
@@ -35,8 +18,6 @@ use crate::error::Result;
 pub use encode::{canonicalize_glb, canonicalize_glb_with_opts};
 pub use wire::{GlbImageMode, GlbNormalMode, GlbOptions};
 
-/// Pre-compression filter for `.glb` (glTF 2.0) files and solid blocks
-/// containing `.glb` files.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GlbFilter {
     opts: GlbOptions,
@@ -76,7 +57,6 @@ impl Filter for GlbFilter {
     }
 }
 
-/// [`Codec`] wrapper around [`GlbFilter`] for stream-based pipeline execution.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GlbCodec {
     filter: GlbFilter,

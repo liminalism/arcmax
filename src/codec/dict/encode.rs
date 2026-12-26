@@ -166,8 +166,6 @@ fn dict_encode_block(block: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    // No 2-byte dictionary rows are emitted by this encoder, but the wire
-    // format still carries the row separator and the escape-prefix byte.
     out.push(0);
     out.push(prefix);
     out.extend_from_slice(&encode_text(block, prefix, &words));
@@ -175,11 +173,6 @@ fn dict_encode_block(block: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Dict encoder.
-///
-/// This emits fully compatible Dict streams. The current native encoder uses
-/// one-byte dictionary substitutions and relies on the original passthrough
-/// block form when the encoded block does not satisfy `min_compression`.
 pub fn dict_compress(
     input: &mut dyn Read,
     output: &mut dyn Write,

@@ -62,7 +62,6 @@ enum SeeTarget {
     Table(usize, usize),
 }
 
-/// Pure-Rust Shkarin PPMd Variant G model using `Vec<u8>` + `u32` offsets (`num_stats: u16`).
 pub(crate) struct PpmdGModel {
     ns2bs_indx: [u8; 256],
     ns2_indx: [u8; 256],
@@ -454,7 +453,7 @@ impl PpmdGModel {
             }
             ps[num_ps] = s;
             num_ps += 1;
-            s += 0; // silence unused mut lint
+            s += 0;
             let _ = s;
         }
 

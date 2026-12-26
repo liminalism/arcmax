@@ -1,18 +1,3 @@
-//! Heads-up tests for file-type detection and pipeline suggestion.
-//!
-//! These tests serve two purposes:
-//!
-//! 1. **Correctness guards** — verify that detection returns the right
-//!    [`FileTypeHint`] for known extensions and magic-byte signatures, and
-//!    that [`suggest_pipeline`] produces a method with the expected structure.
-//!
-//! 2. **Quality gates** — verify that the suggested pipeline actually improves
-//!    compression ratio versus a plain baseline on representative synthetic
-//!    fixtures. If a future change breaks a filter or swaps to a worse codec
-//!    for a file type, these tests will fail loudly.
-//!
-//! Run with: `cargo test --test filetype_headsup`
-
 use arcmax::codec::lz4::Lz4Options;
 use arcmax::filetype::{
     detect, detect_by_extension, detect_by_magic, sniff_tar_inner, suggest_pipeline,
@@ -21,11 +6,6 @@ use arcmax::filetype::{
 use arcmax::method::pipeline::CodecPipeline;
 use arcmax::method::Method;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Compress `data` with the given pipeline and return the compressed size.
 fn compressed_size(method: Method, data: &[u8]) -> usize {
     let mut out = Vec::new();
     CodecPipeline::new(method)
@@ -34,45 +14,32 @@ fn compressed_size(method: Method, data: &[u8]) -> usize {
     out.len()
 }
 
-/// Build a `SuggestionConfig` whose default codec is LZ4 (fast, so tests
-/// complete quickly) rather than LZMA.
 fn fast_cfg() -> SuggestionConfig {
     SuggestionConfig::default().with_default_codec(Method::Lz4(Lz4Options::default()))
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Synthetic fixtures
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// 128 KiB of x86-like code: lots of CALL (0xE8) instructions followed by
-/// plausible 32-bit signed offsets, padded with NOP sleds.
 fn make_exe_fixture() -> Vec<u8> {
     let mut buf = Vec::with_capacity(128 * 1024);
     let mut rng: u32 = 0xDEAD_BEEF;
     while buf.len() < 128 * 1024 {
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-        // Emit a NOP sled then a CALL near with a forward-biased offset.
         for _ in 0..((rng >> 24) & 0xF) {
-            buf.push(0x90); // NOP
+            buf.push(0x90);
         }
-        buf.push(0xE8); // CALL near
-                        // Offset biased toward small positive values (realistic for executable).
+        buf.push(0xE8);
         let offset = ((rng as i32) >> 16) & 0x0000_FFFF;
         buf.extend_from_slice(&offset.to_le_bytes());
-        // Occasional data bytes (push, mov, etc.)
         if rng & 0x3 == 0 {
-            buf.push(0x55); // PUSH RBP
+            buf.push(0x55);
             buf.push(0x48);
             buf.push(0x89);
-            buf.push(0xE5); // MOV RBP, RSP
+            buf.push(0xE5);
         }
     }
     buf.truncate(128 * 1024);
     buf
 }
 
-/// 128 KiB of English-like text: pangrams + repeated words, high character
-/// entropy, but strong high-order context — PPMd/BSC territory.
 fn make_text_fixture() -> Vec<u8> {
     const CORPUS: &[&str] = &[
         "The quick brown fox jumps over the lazy dog. ",
@@ -95,57 +62,43 @@ fn make_text_fixture() -> Vec<u8> {
     buf
 }
 
-/// 128 KiB of synthetic 16-bit Bayer sensor data: slowly varying smooth
-/// gradients per 2×2 RGGB quad, simulating a camera RAW frame.
 fn make_raw_image_fixture() -> Vec<u8> {
-    let n_pixels = 64 * 1024; // 64 K pixels × 2 bytes = 128 KiB
+    let n_pixels = 64 * 1024;
     let mut pixels: Vec<u16> = Vec::with_capacity(n_pixels);
     for i in 0..n_pixels {
         let x = (i % 256) as u16;
         let y = (i / 256) as u16;
-        // RGGB pattern with slow spatial variation
         let base: u16 = 512 + (x / 4) + (y / 4);
         let channel_offset: u16 = match i % 4 {
-            0 => 0,      // R
-            1 | 2 => 12, // G (slightly brighter)
-            _ => 8,      // B
+            0 => 0,
+            1 | 2 => 12,
+            _ => 8,
         };
         pixels.push(base.wrapping_add(channel_offset));
     }
     pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
 }
 
-/// 128 KiB of 16-bit PCM audio: Brownian (random-walk) noise, which models
-/// real audio at the sample level — highly correlated between adjacent samples
-/// but with wide-range byte values that defeat LZ4 without a delta filter.
-///
-/// A pure sine wave is a poor fixture here because LZ4 already exploits the
-/// strict periodicity without any filter. Brownian noise is more representative
-/// of real audio content and reliably demonstrates the delta-filter benefit.
 fn make_pcm_fixture() -> Vec<u8> {
     let n_samples = 64 * 1024;
     let mut buf = Vec::with_capacity(n_samples * 2);
     let mut state: u32 = 0xDEAD_BEEF;
     let mut sample: i16 = 0;
     for _ in 0..n_samples {
-        // xorshift32 for a small pseudo-random step
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        // Step is ±1..±8 (correlated noise, not pure white noise)
-        let step = ((state & 0xF) as i16) - 7; // -7..+8
+        let step = ((state & 0xF) as i16) - 7;
         sample = sample.saturating_add(step);
         buf.extend_from_slice(&sample.to_le_bytes());
     }
     buf
 }
 
-/// 128 KiB of pseudo-random bytes (simulating already-compressed data).
 fn make_random_fixture() -> Vec<u8> {
     let mut buf = Vec::with_capacity(128 * 1024);
     let mut state: u64 = 0x123456789ABCDEF0;
     while buf.len() < 128 * 1024 {
-        // xorshift64
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -154,10 +107,6 @@ fn make_random_fixture() -> Vec<u8> {
     buf.truncate(128 * 1024);
     buf
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Detection — extension
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn detect_ext_exe_is_executable() {
@@ -268,10 +217,6 @@ fn detect_ext_unknown_returns_unknown() {
     assert_eq!(detect_by_extension("no_extension"), FileTypeHint::Unknown);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Detection — magic bytes
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[test]
 fn detect_magic_mz_is_executable() {
     let header = b"MZ\x90\x00\x03\x00\x00\x00";
@@ -298,7 +243,6 @@ fn detect_magic_png_is_compressed_image() {
 
 #[test]
 fn detect_magic_wave_is_audio_pcm() {
-    // RIFF header (4) + size (4) + WAVE subtype (4) = 12 bytes minimum for RIFF sub-type detection.
     let header = b"RIFF\xdc\x3d\x00\x00WAVEfmt ";
     assert_eq!(detect_by_magic(header), FileTypeHint::AudioPcm);
 }
@@ -323,17 +267,11 @@ fn detect_magic_sqlite_is_database() {
 
 #[test]
 fn detect_magic_short_header_is_unknown() {
-    assert_eq!(detect_by_magic(b"\x4D\x5A"), FileTypeHint::Unknown); // only 2 bytes
+    assert_eq!(detect_by_magic(b"\x4D\x5A"), FileTypeHint::Unknown);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Combined detection (extension + magic)
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn detect_ext_wins_over_magic() {
-    // A DNG file might start with TIFF magic (0x49 0x49 0x2A 0x00), but the
-    // extension correctly identifies it as RawImage.
     let tiff_magic = b"\x49\x49\x2A\x00\x08\x00\x00\x00";
     assert_eq!(detect("capture.dng", tiff_magic), FileTypeHint::RawImage);
 }
@@ -355,18 +293,14 @@ fn detect_unknown_ext_and_no_magic_match() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Suggestion structure
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[test]
-fn suggest_executable_starts_with_dispack() {
+fn suggest_executable_starts_with_bcj2() {
     let m = suggest_pipeline(FileTypeHint::Executable, &fast_cfg());
     match m {
         Method::Pipeline(stages) => {
             assert!(
-                matches!(stages.first(), Some(Method::Dispack(_))),
-                "expected Dispack as first stage, got {:?}",
+                matches!(stages.first(), Some(Method::Bcj2)),
+                "expected Bcj2 as first stage, got {:?}",
                 stages.first()
             );
             assert_eq!(stages.len(), 2);
@@ -454,10 +388,6 @@ fn suggest_unknown_inherits_default_codec() {
     assert!(matches!(m, Method::Lz4(_)));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Roundtrip correctness
-// ─────────────────────────────────────────────────────────────────────────────
-
 fn roundtrip(method: Method, data: &[u8]) {
     let mut compressed = Vec::new();
     let mut pipeline = CodecPipeline::new(method);
@@ -505,7 +435,6 @@ fn roundtrip_pcm_pipeline() {
 
 #[test]
 fn roundtrip_text_ppmd() {
-    // Uses LZMA default_codec for PPMd path (text_codec = Ppmd, not Pipeline).
     roundtrip(
         suggest_pipeline(FileTypeHint::Text, &SuggestionConfig::with_ppmd_text()),
         &make_text_fixture(),
@@ -514,7 +443,6 @@ fn roundtrip_text_ppmd() {
 
 #[test]
 fn roundtrip_archive_is_store_identity() {
-    // Store pipeline is a lossless identity transform (compress → decompress = input).
     let data = make_random_fixture();
     let mut compressed = Vec::new();
     let mut pipeline = CodecPipeline::new(Method::Store);
@@ -528,15 +456,6 @@ fn roundtrip_archive_is_store_identity() {
         .unwrap();
     assert_eq!(decoded, data);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Quality gates — the filter must demonstrably reduce entropy
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Strategy: compare <filter> + store vs plain store.  The filter alone either
-// increases or decreases byte entropy; if it's beneficial, LZ4 on the filtered
-// data will be smaller than LZ4 on the raw data.  Store is used as the inner
-// codec so the test measures *only* the filter effect, not codec interactions.
 
 fn lz4_size(data: &[u8]) -> usize {
     compressed_size(Method::Lz4(Lz4Options::default()), data)
@@ -584,14 +503,10 @@ fn delta_filter_reduces_entropy_on_pcm() {
 
 #[test]
 fn store_is_optimal_for_random_data() {
-    // Verify that lz4 does not improve on Store for near-random data.
-    // (lz4 may produce slightly larger output due to the framing header.)
     let random = make_random_fixture();
     let lz4_sz = lz4_size(&random);
-    let store_sz = random.len(); // Store is identity
+    let store_sz = random.len();
 
-    // Allow up to 2 % overhead — the key property is that we don't get
-    // a meaningful win from LZ on truly random data, so Store is sensible.
     let margin = store_sz / 50 + 256;
     assert!(
         lz4_sz >= store_sz.saturating_sub(margin),
@@ -599,15 +514,9 @@ fn store_is_optimal_for_random_data() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SREP-friendly file types (VmImage, ColumnarData, TarBundle)
-// ─────────────────────────────────────────────────────────────────────────────
-
 mod srep_routing {
     use super::*;
     use arcmax::filetype::DEFAULT_SREP_THRESHOLD;
-
-    // ── Extension detection ──────────────────────────────────────────────────
 
     #[test]
     fn vm_image_extensions_detected() {
@@ -650,8 +559,6 @@ mod srep_routing {
         }
     }
 
-    // ── Magic-byte detection ──────────────────────────────────────────────────
-
     #[test]
     fn vhdx_magic_detected() {
         let mut header = b"vhdxfile".to_vec();
@@ -683,8 +590,6 @@ mod srep_routing {
         assert_eq!(detect_by_magic(header), FileTypeHint::ColumnarData);
     }
 
-    // ── benefits_from_srep() classification ──────────────────────────────────
-
     #[test]
     fn srep_friendly_hints_marked() {
         assert!(FileTypeHint::VmImage.benefits_from_srep());
@@ -710,8 +615,6 @@ mod srep_routing {
         }
     }
 
-    // ── Size-aware routing ────────────────────────────────────────────────────
-
     fn pipeline_starts_with_srep(m: &Method) -> bool {
         match m {
             Method::Pipeline(stages) => matches!(stages.first(), Some(Method::Srep(_))),
@@ -729,7 +632,7 @@ mod srep_routing {
 
     #[test]
     fn vm_image_below_threshold_skips_srep() {
-        let cfg = fast_cfg().with_input_size(100 * 1024 * 1024); // 100 MiB
+        let cfg = fast_cfg().with_input_size(100 * 1024 * 1024);
         let m = suggest_pipeline(FileTypeHint::VmImage, &cfg);
         assert!(
             !pipeline_contains_srep(&m),
@@ -740,14 +643,13 @@ mod srep_routing {
 
     #[test]
     fn vm_image_above_threshold_uses_srep() {
-        let cfg = fast_cfg().with_input_size(2 * 1024 * 1024 * 1024); // 2 GiB
+        let cfg = fast_cfg().with_input_size(2 * 1024 * 1024 * 1024);
         let m = suggest_pipeline(FileTypeHint::VmImage, &cfg);
         assert!(
             pipeline_starts_with_srep(&m),
             "VmImage at 2 GiB should start with SREP, got: {:?}",
             m
         );
-        // VmImage should pin LZMA as the back-end regardless of default_codec.
         if let Method::Pipeline(stages) = &m {
             assert!(
                 matches!(stages.last(), Some(Method::Lzma(_))),
@@ -791,9 +693,7 @@ mod srep_routing {
 
     #[test]
     fn text_never_uses_srep_even_at_huge_size() {
-        // Empirical finding: PPMd on 2 GiB CBETA XML = 0.143×; SREP+PPMd = 0.143×.
-        // SREP must NOT be inserted for text regardless of size.
-        let cfg = fast_cfg().with_input_size(10 * 1024 * 1024 * 1024); // 10 GiB
+        let cfg = fast_cfg().with_input_size(10 * 1024 * 1024 * 1024);
         let m = suggest_pipeline(FileTypeHint::Text, &cfg);
         assert!(
             !pipeline_contains_srep(&m),
@@ -804,8 +704,7 @@ mod srep_routing {
 
     #[test]
     fn unknown_size_skips_srep() {
-        // input_size_hint = None → never insert SREP.
-        let cfg = fast_cfg(); // no size hint
+        let cfg = fast_cfg();
         for h in [
             FileTypeHint::VmImage,
             FileTypeHint::ColumnarData,
@@ -824,25 +723,20 @@ mod srep_routing {
 
     #[test]
     fn executable_above_threshold_uses_srep() {
-        // Large executables (installers, single-binary games) benefit from SREP
-        // after dispack normalises call/jump offsets.
-        let cfg = fast_cfg().with_input_size(2 * 1024 * 1024 * 1024); // 2 GiB
+        let cfg = fast_cfg().with_input_size(2 * 1024 * 1024 * 1024);
         let m = suggest_pipeline(FileTypeHint::Executable, &cfg);
         assert!(
             pipeline_contains_srep(&m),
             "Large Executable should route through SREP, got: {:?}",
             m
         );
-        // Must still start with Dispack.
         if let Method::Pipeline(stages) = &m {
             assert!(
-                matches!(stages.first(), Some(Method::Dispack(_))),
-                "Executable pipeline must start with Dispack"
+                matches!(&stages[..], [Method::Srep(_), Method::Bcj2, _]),
+                "SREP must see the bytes before branch targets are rewritten"
             );
         }
     }
-
-    // ── ArcMax archive detection ─────────────────────────────────────────────
 
     #[test]
     fn amx_extension_detected_as_arcmax_archive() {
@@ -879,36 +773,21 @@ mod srep_routing {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Phase 6.1 — sniff_tar_inner and recursive bundle routing
-// ─────────────────────────────────────────────────────────────────────────────
-
 mod bundle_sniff_tests {
     use super::*;
 
-    /// Build a minimal POSIX ustar TAR with one file entry in memory.
-    ///
-    /// Each entry is a 512-byte header block.  File data is padded to
-    /// 512-byte multiples.  Two zero blocks terminate the archive.
     fn build_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         for (name, data) in entries {
             let mut header = [0u8; 512];
-            // Filename (bytes 0–99)
             let name_bytes = name.as_bytes();
             let name_len = name_bytes.len().min(99);
             header[..name_len].copy_from_slice(&name_bytes[..name_len]);
-            // File permissions: octal "0000644\0" (bytes 100–107)
             header[100..108].copy_from_slice(b"0000644\0");
-            // File size: octal, null-padded, 12 bytes (bytes 124–135)
             let size_str = format!("{:011o}\0", data.len());
             header[124..136].copy_from_slice(size_str.as_bytes());
-            // Type flag: '0' = regular file (byte 156)
             header[156] = b'0';
-            // ustar magic (bytes 257–262)
             header[257..263].copy_from_slice(b"ustar\0");
-            // Checksum field (bytes 148–155): sum of all header bytes
-            // with checksum field treated as 8 spaces.
             header[148..156].fill(b' ');
             let chksum: u32 = header.iter().map(|&b| b as u32).sum();
             let chk_str = format!("{:06o}\0 ", chksum);
@@ -916,11 +795,9 @@ mod bundle_sniff_tests {
 
             out.extend_from_slice(&header);
             out.extend_from_slice(data);
-            // Pad data to 512-byte boundary.
             let pad = (512 - data.len() % 512) % 512;
             out.extend(std::iter::repeat(0).take(pad));
         }
-        // Two zero-block end-of-archive marker.
         out.extend([0u8; 1024]);
         out
     }
@@ -942,7 +819,6 @@ mod bundle_sniff_tests {
             ("lib.dll", b"\x4d\x5a payload"),
             ("helper.obj", b"object data"),
         ]);
-        // All executables — hint should be Executable (not TarBundle).
         let hint = sniff_tar_inner(&tar);
         assert!(
             matches!(hint, FileTypeHint::Executable | FileTypeHint::Binary),
@@ -974,7 +850,6 @@ mod bundle_sniff_tests {
 
     #[test]
     fn tar_bundle_with_sample_routes_by_inner_type() {
-        // A TAR full of .rs source files → should route as Text.
         let tar = build_tar(&[
             ("src/main.rs", b"fn main() {}"),
             ("src/lib.rs", b"pub fn foo() {}"),
@@ -982,7 +857,6 @@ mod bundle_sniff_tests {
         ]);
         let cfg = fast_cfg().with_bundle_sample(&tar);
         let method = suggest_pipeline(FileTypeHint::TarBundle, &cfg);
-        // Text routing → PPMd (not LZ4, not Store).
         assert!(
             matches!(method, Method::Ppmd(_)),
             "TAR of source files should suggest PPMd, got {method:?}"
@@ -991,20 +865,14 @@ mod bundle_sniff_tests {
 
     #[test]
     fn tar_bundle_without_sample_uses_default_routing() {
-        // Without a sample, TarBundle falls through to with_srep(default_codec).
-        let cfg = fast_cfg(); // no bundle_sample
+        let cfg = fast_cfg();
         let method = suggest_pipeline(FileTypeHint::TarBundle, &cfg);
-        // Should be LZ4 (fast_cfg) or Pipeline(SREP, LZ4) — not PPMd.
         assert!(
             !matches!(method, Method::Ppmd(_)),
             "TarBundle without sample should not suggest PPMd, got {method:?}"
         );
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Phase 6.2 — CompressionTarget cost model
-// ─────────────────────────────────────────────────────────────────────────────
 
 mod target_tests {
     use super::*;
@@ -1041,7 +909,6 @@ mod target_tests {
 
     #[test]
     fn speed_target_text_uses_default_codec() {
-        // Speed target → TextCodec::Default → falls through to default_codec (LZ4).
         let cfg = SuggestionConfig::default().with_target(CompressionTarget::Speed);
         let m = suggest_pipeline(FileTypeHint::Text, &cfg);
         assert!(
@@ -1089,7 +956,6 @@ mod target_tests {
 
     #[test]
     fn with_target_then_override_codec_works() {
-        // with_target sets default_codec, but a later with_default_codec wins.
         let cfg = SuggestionConfig::default()
             .with_target(CompressionTarget::Speed)
             .with_default_codec(Method::Store);
@@ -1099,19 +965,6 @@ mod target_tests {
         );
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Exe compression benchmark — real file, ignored by default
-//
-// Verifies that:
-//   1. detect() routes sinorag.exe to FileTypeHint::Executable.
-//   2. suggest_pipeline inserts Dispack before the main compressor.
-//   3. The Dispack+LZMA pipeline beats plain LZMA (no filter) on a real exe.
-//   4. Roundtrip is lossless.
-//
-// Run with:
-//   cargo test --test filetype_headsup exe_compression -- --ignored --nocapture
-// ─────────────────────────────────────────────────────────────────────────────
 
 mod exe_benchmark {
     use super::*;
@@ -1124,7 +977,6 @@ mod exe_benchmark {
     use std::time::Instant;
 
     const EXE_PATH: &str = r"D:\Rust-projects\SinoRAG-runtime\sinorag.exe";
-    /// 7-zip maximum compression output on the same file (reference baseline).
     const SEVENZIP_REFERENCE_BYTES: usize = 17 * 1024 * 1024;
 
     fn compress_to_vec(method: Method, data: &[u8]) -> Vec<u8> {
@@ -1159,7 +1011,6 @@ mod exe_benchmark {
         })
     }
 
-    /// Compression pipeline struct for the benchmark table.
     struct Candidate {
         label: &'static str,
         method: Method,
@@ -1187,7 +1038,6 @@ mod exe_benchmark {
             ratio(SEVENZIP_REFERENCE_BYTES, original_len) * 100.0
         );
 
-        // ── Detection ────────────────────────────────────────────────────────
         let header = &data[..data.len().min(16)];
         let hint = detect("sinorag.exe", header);
         assert_eq!(
@@ -1196,7 +1046,6 @@ mod exe_benchmark {
             "detect() should classify sinorag.exe as Executable"
         );
 
-        // ── Pipeline structure ────────────────────────────────────────────────
         let ratio_cfg = SuggestionConfig::default()
             .with_target(CompressionTarget::Ratio)
             .with_default_codec(lzma_max(128));
@@ -1204,14 +1053,13 @@ mod exe_benchmark {
         match &suggested {
             Method::Pipeline(stages) => {
                 assert!(
-                    matches!(stages.first(), Some(Method::Dispack(_))),
-                    "suggest_pipeline(Executable) must start with Dispack, got: {suggested:?}"
+                    matches!(stages.first(), Some(Method::Bcj2)),
+                    "suggest_pipeline(Executable) must start with Bcj2, got: {suggested:?}"
                 );
             }
             other => panic!("expected Pipeline from suggest_pipeline(Executable), got {other:?}"),
         }
 
-        // ── Candidates ────────────────────────────────────────────────────────
         let candidates: Vec<Candidate> = vec![
             Candidate {
                 label: "plain lzma:9:d64m  (no filter, baseline)",
@@ -1258,7 +1106,6 @@ mod exe_benchmark {
             },
         ];
 
-        // ── Run and print table ───────────────────────────────────────────────
         println!(
             "\n  {:<45} {:>10}  {:>8}  {:>8}",
             "Pipeline", "Size (MiB)", "Ratio", "Time (s)"
@@ -1305,9 +1152,6 @@ mod exe_benchmark {
             ratio(SEVENZIP_REFERENCE_BYTES, original_len) * 100.0
         );
 
-        // ── Assertions ────────────────────────────────────────────────────────
-
-        // Dispack+LZMA must beat plain LZMA (the filter must help).
         if let (Some(filtered), Some(plain)) = (dispack_lzma64_size, baseline_size) {
             assert!(
                 filtered < plain,
@@ -1316,7 +1160,6 @@ mod exe_benchmark {
             );
         }
 
-        // ── Roundtrip correctness on a 1 MiB sample (full roundtrip would be slow) ──
         let sample = &data[..data.len().min(1024 * 1024)];
         let pipeline = Method::Pipeline(vec![
             Method::Dispack(arcmax::codec::filters::DispackOptions::default()),

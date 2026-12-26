@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "arcmax"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -22,6 +22,10 @@ include = [
     "/tests/amxf_and_sfx_test.rs",
     "/tests/cli_arc_formats_test.rs",
     "/tests/freearc_integration_test.rs",
+    "/src/codec/filters/fot/fot.deflate",
+    "/tests/fot_filter_test.rs",
+    "/tests/fot_bench.rs",
+    "/tests/fot/**",
     "/tests/glb_filter_test.rs",
     "/tests/glb_lossless_v2_test.rs",
     "/tests/glb_sfx_test.rs",
@@ -33,6 +37,7 @@ include = [
 default = [
     "cli",
     "glb",
+    "fot",
     "filters-encode",
     "ooxml",
     "mmap",
@@ -44,12 +49,15 @@ default = [
     "deflate",
     "tar-zst",
 ]
-cli = ["dep:walkdir", "filters-encode", "glb"]
+cli = ["dep:walkdir", "filters-encode", "glb", "fot"]
+fot-decode = ["deflate"]
+fot-encode = ["fot-decode"]
+fot = ["fot-encode"]
 glb-decode = []
 glb-encode = ["glb-decode"]
 glb = ["glb-encode"]
 filters-encode = []
-sfx-stub = ["glb-decode", "zstd-decode", "argon2", "deflate"]
+sfx-stub = ["fot-decode", "glb-decode", "zstd-decode", "argon2", "deflate"]
 ooxml = ["dep:zip"]
 mmap = ["dep:memmap2"]
 argon2 = ["dep:argon2"]
@@ -60,6 +68,7 @@ snappy = ["dep:snap"]
 lz4 = ["dep:lz4_flex"]
 deflate = ["dep:flate2"]
 tar-zst = ["dep:tar", "zstd"]
+jxl = ["dep:jpxl", "dep:preflate-rs"]
 unstable-tagged-offsets = []
 
 [dependencies]
@@ -82,7 +91,7 @@ flate2 = { version = "1", optional = true, default-features = false, features = 
 lz4_flex = { version = "0.11", optional = true }
 ppmd-rust = "1.6"
 mzstd = { version = "0.2", optional = true, default-features = false, features = ["decompression", "std"] }
-lzma-rust2 = "0.1"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder", "optimization"] }
 brotli = { version = "8", optional = true, default-features = false, features = ["std"] }
 snap = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
@@ -92,6 +101,8 @@ blake3 = { version = "1", features = ["pure"] }
 argon2 = { version = "0.5", optional = true }
 memmap2 = { version = "0.9", optional = true }
 walkdir = { version = "2", optional = true }
+jpxl = { version = "0.5", optional = true }
+preflate-rs = { version = "0.7", optional = true }
 
 [lib]
 name = "arcmax"
@@ -112,12 +123,6 @@ name = "cli_arc_formats_test"
 path = "tests/cli_arc_formats_test.rs"
 required-features = ["cli"]
 
-# The `raw_analyze`, `compression-bench`, `profile-all`, `profile-ppmd-h` and
-# `dispack-file` bin targets were declared here but their sources under
-# `src/bin/` do not exist in this vendored copy. Cargo resolves every declared
-# target before it compiles anything, so those five stanzas broke
-# `cargo check --workspace` outright — not just `-p arcmax`. Restore a stanza
-# only together with its source file.
 
 [profile.release]
 lto = "thin"

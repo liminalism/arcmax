@@ -159,8 +159,6 @@ impl<R: Read> PPMd7<RangeDecoder<R>> {
 
                 self.rc.decode(hi_cnt, freq_sum - hi_cnt);
 
-                // We increase see.summ for sum of freqs of all non_masked symbols.
-                // New see.summ value can overflow over 16-bits in some rare cases.
                 let see = self.get_see(see_source);
                 see.summ = see.summ.wrapping_add(freq_sum as u16);
 

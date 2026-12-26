@@ -1,23 +1,14 @@
-//! Multi-volume split archive I/O (`VolumeWriter` and `VolumeReader`).
-//!
-//! Supports numbered split volumes such as `archive.arc.001`, `archive.arc.002`, ...
-//! and `archive.part001.arc`, `archive.part002.arc`, ... while presenting a single
-//! contiguous `Write + Seek` or `Read + Seek` stream to archive writers and readers.
-
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{ArcError, Result};
 
-/// Minimum permitted volume size (4 KiB).
 pub const MIN_VOLUME_SIZE: u64 = 4096;
 
 #[derive(Debug, Clone)]
 enum VolumeNaming {
-    /// `<base>.001`, `<base>.002`, ... (width >= 3)
     DotNumber { base: PathBuf, width: usize },
-    /// `<dir>/<stem>.part001.<ext>`, ...
     PartNumber {
         dir: PathBuf,
         stem_with_part: String,
@@ -67,7 +58,6 @@ fn parse_first_volume_naming(path: &Path) -> Option<VolumeNaming> {
     let file_name = path.file_name()?.to_str()?;
     let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
 
-    // Pattern 1: `<base>.001` (any 3+ digits all representing 1, e.g. `001`, `0001`).
     if let Some((stem, ext)) = file_name.rsplit_once('.') {
         if ext.len() >= 3 && ext.bytes().all(|b| b.is_ascii_digit()) && ext.parse::<u64>().ok() == Some(1) {
             let base = if dir.as_os_str().is_empty() {
@@ -82,7 +72,6 @@ fn parse_first_volume_naming(path: &Path) -> Option<VolumeNaming> {
         }
     }
 
-    // Pattern 2: `<stem>.part001.<ext>` (case-insensitive `part`).
     let lower = file_name.to_ascii_lowercase();
     if let Some(part_pos) = lower.rfind(".part") {
         let after_part = &file_name[part_pos + 5..];
@@ -107,12 +96,6 @@ fn parse_first_volume_naming(path: &Path) -> Option<VolumeNaming> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// VolumeWriter
-// ---------------------------------------------------------------------------
-
-/// A `Write + Seek` sink that transparently spans fixed-size split volume files
-/// (e.g. `archive.arc.001`, `archive.arc.002`, ...).
 pub struct VolumeWriter {
     naming: VolumeNaming,
     volume_size: u64,
@@ -123,11 +106,8 @@ pub struct VolumeWriter {
 }
 
 impl VolumeWriter {
-    /// Minimum permitted volume size (`4096` bytes).
     pub const MIN_VOLUME_SIZE: u64 = MIN_VOLUME_SIZE;
 
-    /// Create a multi-volume writer starting at volume 1 (`<base_path>.001`
-    /// unless `base_path` already uses `.001` or `.part001.<ext>`).
     pub fn new(base_path: impl AsRef<Path>, volume_size: u64) -> Result<Self> {
         if volume_size < MIN_VOLUME_SIZE {
             return Err(ArcError::InvalidMethod(format!(
@@ -144,34 +124,28 @@ impl VolumeWriter {
             initialized_vols: 0,
             active: None,
         };
-        // Create volume 1 immediately so even an empty archive produces `.001`.
         writer.ensure_volume_initialized(0)?;
         Ok(writer)
     }
 
-    /// Configured maximum size per volume in bytes.
     pub fn volume_size(&self) -> u64 {
         self.volume_size
     }
 
-    /// Total logical bytes written across all volumes.
     pub fn total_len(&self) -> u64 {
         self.total_len
     }
 
-    /// Number of volumes created so far.
     pub fn volume_count(&self) -> usize {
         self.initialized_vols.max(1)
     }
 
-    /// Paths of all volume files created so far, in order.
     pub fn volume_paths(&self) -> Vec<PathBuf> {
         (0..self.volume_count())
             .map(|idx| self.naming.path_for_index(idx))
             .collect()
     }
 
-    /// Flush the active volume handle and return all created volume paths.
     pub fn finish_volumes(mut self) -> io::Result<Vec<PathBuf>> {
         self.flush()?;
         Ok(self.volume_paths())
@@ -181,7 +155,6 @@ impl VolumeWriter {
         while self.initialized_vols <= target_idx {
             let idx = self.initialized_vols;
             if idx > 0 {
-                // Ensure the previous volume is padded to full `volume_size` before moving on.
                 let prev_path = self.naming.path_for_index(idx - 1);
                 let prev_len = std::fs::metadata(&prev_path)?.len();
                 if prev_len < self.volume_size {
@@ -279,10 +252,6 @@ impl Seek for VolumeWriter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// VolumeReader
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct VolumeExtent {
     path: PathBuf,
@@ -290,8 +259,6 @@ struct VolumeExtent {
     end: u64,
 }
 
-/// A `Read + Seek` source spanning consecutive split archive volumes
-/// (`archive.arc.001`, `archive.arc.002`, ... or `archive.part001.arc`, ...).
 pub struct VolumeReader {
     volumes: Vec<VolumeExtent>,
     total_len: u64,
@@ -300,15 +267,10 @@ pub struct VolumeReader {
 }
 
 impl VolumeReader {
-    /// Returns `true` if `path` looks like the first volume of a split set
-    /// (`.001` or `.part001.<ext>`).
     pub fn is_volume_path(path: &Path) -> bool {
         parse_first_volume_naming(path).is_some()
     }
 
-    /// Resolve a path to the first volume of a multi-volume set if applicable:
-    /// - If `path` matches `.001` / `.part001.<ext>` and exists, returns `Some(path)`.
-    /// - If `path` does not exist, checks `<path>.001` and returns it if it exists.
     pub fn resolve_first_volume(path: &Path) -> Option<PathBuf> {
         if Self::is_volume_path(path) && path.exists() {
             return Some(path.to_path_buf());
@@ -322,7 +284,6 @@ impl VolumeReader {
         None
     }
 
-    /// Open a multi-volume split archive starting at `first_volume`.
     pub fn open(first_volume: impl AsRef<Path>) -> Result<Self> {
         let first = first_volume.as_ref();
         if !first.exists() {
@@ -365,17 +326,14 @@ impl VolumeReader {
         })
     }
 
-    /// Ordered paths of all discovered volume files.
     pub fn volume_paths(&self) -> Vec<&Path> {
         self.volumes.iter().map(|v| v.path.as_path()).collect()
     }
 
-    /// Number of discovered volume files.
     pub fn volume_count(&self) -> usize {
         self.volumes.len()
     }
 
-    /// Total byte length across all volumes.
     pub fn total_len(&self) -> u64 {
         self.total_len
     }
@@ -472,13 +430,11 @@ mod tests {
         let root = temp_dir("rw_seek");
         let base = root.join("split.arc");
 
-        // Write 11,000 bytes across 4096-byte volumes (.001, .002, .003)
         let mut data: Vec<u8> = (0..11_000).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
         let paths = {
             let mut vw = VolumeWriter::new(&base, 4096).unwrap();
             vw.write_all(&data).unwrap();
 
-            // Seek across volume boundary (from vol 2 back into vol 0..1 boundary) and patch
             vw.seek(SeekFrom::Start(4090)).unwrap();
             let patch = [0xAAu8; 16];
             vw.write_all(&patch).unwrap();
@@ -505,7 +461,6 @@ mod tests {
         vr.read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, data);
 
-        // Seek into middle of volume 2 and read across boundary
         vr.seek(SeekFrom::Start(4090)).unwrap();
         let mut cross = [0u8; 32];
         vr.read_exact(&mut cross).unwrap();

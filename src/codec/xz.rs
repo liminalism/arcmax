@@ -1,8 +1,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XzOptions {
-    /// LZMA2 preset level (1–9). None = 5.
     pub level: Option<u8>,
-    /// LZMA2 dictionary size in bytes. 0 = derive from preset.
     pub dict_size: u32,
 }
 

@@ -45,8 +45,6 @@ pub enum ArcError {
 }
 
 impl ArcError {
-    /// Convert an internal `anyhow::Error` into a typed public [`ArcError`]
-    /// without exposing `anyhow` in the public API.
     pub(crate) fn from_anyhow(err: anyhow::Error) -> Self {
         match err.downcast::<ArcError>() {
             Ok(arc_err) => arc_err,

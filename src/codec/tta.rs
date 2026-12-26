@@ -1,5 +1,3 @@
-//! Codec wrapper for FreeArc's True Audio (`tta`) lossless audio compressor.
-
 use std::io::{Read, Write};
 
 use crate::codec::traits::{Codec, CodecCapabilities, CodecReport, Direction, MemoryUsage};
@@ -39,7 +37,6 @@ impl Write for CountingWriter<'_> {
     }
 }
 
-/// `Codec` trait implementation for FreeArc's `tta` lossless audio codec.
 pub struct TtaCodec {
     options: TtaOptions,
 }

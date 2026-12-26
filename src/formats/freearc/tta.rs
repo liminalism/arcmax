@@ -46,7 +46,6 @@ const TTA_CHANNELS: [u8; 2] = [1, 2];
 #[allow(dead_code)]
 const TTA_BITVALUES: [u8; 2] = [8, 16];
 
-/// Options for FreeArc True Audio (`tta`) compression.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TtaOptions {
@@ -72,10 +71,6 @@ impl Default for TtaOptions {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Shared MM / TTA WAV header + entropy autodetection (`mmdet.cpp`)
-// ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
 pub(crate) fn autodetect_wav_header(buf: &[u8]) -> Option<(bool, u8, u8, u32)> {
@@ -347,10 +342,6 @@ pub(crate) fn autodetect_by_entropy(
         None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bitstream Reader & Writer (`entropy.cpp`)
-// ---------------------------------------------------------------------------
 
 struct BitReader {
     words: Vec<u32>,
@@ -626,10 +617,6 @@ fn decode_frame(br: &mut BitReader, out: &mut [i32]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3-Stage Adaptive LMS Filter (`filters.cpp`)
-// ---------------------------------------------------------------------------
-
 const BUF_SIZE: usize = 256;
 
 struct FilterState {
@@ -834,10 +821,6 @@ fn filters_decompress(data: &mut [i32], level: usize, byte_size: usize) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Channel decorrelation (`tta.cpp`)
-// ---------------------------------------------------------------------------
-
 #[allow(dead_code)]
 fn split_int(data: &[i32], frame_len: usize, num_chan: usize, buffer: &mut [Vec<i32>]) {
     for i in 0..frame_len {
@@ -895,10 +878,6 @@ fn combine_float(frame_len: usize, num_chan: usize, buffer: &mut [Vec<i32>]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// I/O helpers
-// ---------------------------------------------------------------------------
-
 fn read_up_to<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0usize;
     while total < buf.len() {
@@ -945,12 +924,7 @@ impl<'a, R: Read + ?Sized> Read for PrefixedReader<'a, R> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Streaming Compressor & Decompressor
-// ---------------------------------------------------------------------------
-
 #[allow(dead_code)]
-/// Compress a raw stream into FreeArc `tta` wire format.
 pub fn compress_tta_native<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -1148,7 +1122,6 @@ pub fn compress_tta_native<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(())
 }
 
-/// Streaming FreeArc `tta` decompressor.
 pub fn decompress_tta_native_stream<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -1312,7 +1285,6 @@ pub fn decompress_tta_native_stream<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(())
 }
 
-/// Decompress a FreeArc `tta` block stream from an in-memory slice.
 pub fn decompress_tta_native(data: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
     let cap = expected_size
         .unwrap_or_else(|| data.len().saturating_mul(2))
@@ -1354,7 +1326,6 @@ mod tests {
 
     #[test]
     fn tta_roundtrips_pcm_8_16_24_and_wav_autodetect() {
-        // 16-bit stereo sine-like wave inside WAV
         let mut pcm16 = Vec::new();
         for i in 0..2000 {
             let l = ((i as f64 * 0.05).sin() * 12000.0) as i16;
@@ -1362,7 +1333,6 @@ mod tests {
             pcm16.extend_from_slice(&l.to_le_bytes());
             pcm16.extend_from_slice(&r.to_le_bytes());
         }
-        // Add trailing partial sample to test rest_len
         pcm16.push(0x42);
 
         let wav = make_wav(2, 16, false, &pcm16);
@@ -1382,7 +1352,6 @@ mod tests {
             assert_eq!(decoded, wav);
         }
 
-        // 8-bit mono explicit
         let pcm8: Vec<u8> = (0..1500).map(|i| (128 + ((i * 3) % 40) - 20) as u8).collect();
         let mut c8 = Vec::new();
         compress_tta_native(
@@ -1397,7 +1366,6 @@ mod tests {
         .unwrap();
         assert_eq!(decompress_tta_native(&c8, Some(pcm8.len())).unwrap(), pcm8);
 
-        // 24-bit stereo explicit
         let mut pcm24 = Vec::new();
         for i in 0..1000i32 {
             let v1 = (i * 512) & 0x00FF_FFFF;
@@ -1428,7 +1396,6 @@ mod tests {
             flt.extend_from_slice(&l.to_le_bytes());
             flt.extend_from_slice(&r.to_le_bytes());
         }
-        // Include special IEEE754 patterns: +0.0, -0.0, 1.0, -1.25
         flt.extend_from_slice(&0.0f32.to_le_bytes());
         flt.extend_from_slice(&(-0.0f32).to_le_bytes());
         flt.extend_from_slice(&1.0f32.to_le_bytes());
@@ -1441,7 +1408,6 @@ mod tests {
         assert!(compressed.len() < wav.len());
         assert_eq!(decompress_tta_native(&compressed, Some(wav.len())).unwrap(), wav);
 
-        // raw_data = 1
         let mut raw_comp = Vec::new();
         compress_tta_native(
             &mut Cursor::new(&wav),
@@ -1454,7 +1420,6 @@ mod tests {
         .unwrap();
         assert_eq!(decompress_tta_native(&raw_comp, Some(wav.len())).unwrap(), wav);
 
-        // Incompressible random data -> stored fallback
         let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
         let mut noise = vec![0u8; 2048];
         for b in &mut noise {
@@ -1472,7 +1437,6 @@ mod tests {
         .unwrap();
         assert_eq!(decompress_tta_native(&c_noise, Some(noise.len())).unwrap(), noise);
 
-        // Empty input
         let mut c_empty = Vec::new();
         compress_tta_native(&mut Cursor::new(&[]), &mut c_empty, &TtaOptions::default()).unwrap();
         assert_eq!(decompress_tta_native(&c_empty, Some(0)).unwrap(), Vec::<u8>::new());
@@ -1480,18 +1444,16 @@ mod tests {
 
     #[test]
     fn corrupt_tta_frame_headers_return_err_without_oom() {
-        // 4-byte header: level=3, int, 2 chan, 16-bit; offset=0; bogus huge bytes_read
         let mut bad_bytes_read = vec![3, 0, 2, 16];
-        bad_bytes_read.extend_from_slice(&0u32.to_le_bytes()); // offset = 0
-        bad_bytes_read.extend_from_slice(&(100u32 * 1024 * 1024).to_le_bytes()); // > max_frame_bytes
+        bad_bytes_read.extend_from_slice(&0u32.to_le_bytes());
+        bad_bytes_read.extend_from_slice(&(100u32 * 1024 * 1024).to_le_bytes());
         bad_bytes_read.extend_from_slice(&0u32.to_le_bytes());
         assert!(decompress_tta_native(&bad_bytes_read, None).is_err());
 
-        // Valid bytes_read, bogus huge bit_array_size (256 MiB)
         let mut bad_bit_array = vec![3, 0, 2, 16];
-        bad_bit_array.extend_from_slice(&0u32.to_le_bytes()); // offset = 0
-        bad_bit_array.extend_from_slice(&1024u32.to_le_bytes()); // bytes_read = 1024
-        bad_bit_array.extend_from_slice(&(256u32 * 1024 * 1024).to_le_bytes()); // bit_array_size = 256 MiB
+        bad_bit_array.extend_from_slice(&0u32.to_le_bytes());
+        bad_bit_array.extend_from_slice(&1024u32.to_le_bytes());
+        bad_bit_array.extend_from_slice(&(256u32 * 1024 * 1024).to_le_bytes());
         assert!(decompress_tta_native(&bad_bit_array, None).is_err());
     }
 }

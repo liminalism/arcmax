@@ -17,7 +17,6 @@ fn validate_g_options(options: PpmdOptions) -> Result<()> {
     Ok(())
 }
 
-/// Pure-Rust Shkarin PPMd Variant G encoder (orders `2..=128`, `r0`/`r1`).
 pub struct PpmdGEncoder<W: Write> {
     model: PpmdGModel,
     rc: RangeEncoder<W>,
@@ -74,7 +73,6 @@ impl<W: Write> Write for PpmdGEncoder<W> {
     }
 }
 
-/// Pure-Rust Shkarin PPMd Variant G decoder (orders `2..=128`, `r0`/`r1`).
 pub struct PpmdGDecoder<R: Read> {
     model: PpmdGModel,
     rc: RangeDecoder<R>,

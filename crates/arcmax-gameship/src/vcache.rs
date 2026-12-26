@@ -1,10 +1,5 @@
-//! GPU post-transform vertex-cache optimizer (Tipsify), canonical vertex-fetch
-//! ordering, and 64K-vertex `u16` meshlet splitting.
-
 use std::collections::HashMap;
 
-/// Compute the Average Cache Miss Ratio (ACMR) for an indexed triangle list
-/// using an LRU post-transform vertex cache of `cache_size` entries.
 pub fn compute_acmr(indices: &[u32], cache_size: usize) -> f64 {
     let ntris = indices.len() / 3;
     if ntris == 0 || cache_size == 0 {
@@ -23,11 +18,6 @@ pub fn compute_acmr(indices: &[u32], cache_size: usize) -> f64 {
     misses as f64 / ntris as f64
 }
 
-/// Reorder triangle indices using the linear-time Tipsify algorithm (Sander et al. 2007)
-/// for a FIFO/LRU GPU vertex cache of `cache_size` entries (typically 16 or 32).
-///
-/// Improves both GPU shading throughput (lower ACMR) and downstream index +
-/// parallelogram compression ratio.
 pub fn optimize_vertex_cache_tipsify(
     indices: &[u32],
     num_verts: usize,
@@ -38,7 +28,6 @@ pub fn optimize_vertex_cache_tipsify(
         return indices.to_vec();
     }
 
-    // Build vertex -> adjacent triangle CSR adjacency list.
     let mut live_tri_count = vec![0u32; num_verts];
     for &v in indices {
         if (v as usize) < num_verts {
@@ -104,7 +93,6 @@ pub fn optimize_vertex_cache_tipsify(
             }
         }
 
-        // Pick the best next fanning vertex from the 1-ring neighborhood.
         let mut best_vert: Option<usize> = None;
         let mut best_prio: i64 = -1;
         for &v in &one_ring {
@@ -140,7 +128,6 @@ pub fn optimize_vertex_cache_tipsify(
         });
     }
 
-    // Append any degenerate/unvisited triangles safely.
     if out.len() < indices.len() {
         for t in 0..ntris {
             if !emitted[t] {
@@ -154,9 +141,6 @@ pub fn optimize_vertex_cache_tipsify(
     out
 }
 
-/// Build canonical first-visit vertex order from triangle indices.
-///
-/// Returns `(remapped_indices, new_to_old_perm)` where `new_to_old_perm[new_v] = old_v`.
 pub fn canonical_vertex_order(indices: &[u32], num_verts: usize) -> (Vec<u32>, Vec<u32>) {
     let mut old_to_new = vec![u32::MAX; num_verts];
     let mut perm = Vec::with_capacity(num_verts);
@@ -190,18 +174,12 @@ pub fn canonical_vertex_order(indices: &[u32], num_verts: usize) -> (Vec<u32>, V
     (remapped, perm)
 }
 
-/// A localized GPU sub-mesh / meshlet guaranteed to fit within `u16` indices.
 #[derive(Debug, Clone)]
 pub struct U16Meshlet {
-    /// Local `u16` triangle indices (`0..local_to_global.len()`).
     pub indices: Vec<u16>,
-    /// Mapping from local vertex index `0..N` to original global vertex index.
     pub local_to_global: Vec<u32>,
 }
 
-/// Split an optimized triangle index buffer into localized meshlets whose
-/// vertex counts never exceed `max_verts` (clamped to `<= 65535`), enabling
-/// 2-byte `u16` GPU index buffers even for multi-million-triangle meshes.
 pub fn split_into_u16_meshlets(indices: &[u32], max_verts: usize) -> Vec<U16Meshlet> {
     let cap = max_verts.clamp(3, u16::MAX as usize);
     let ntris = indices.len() / 3;

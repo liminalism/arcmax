@@ -1,13 +1,3 @@
-//! Block digest computation and verification.
-//!
-//! SREP stores a hash of each block's **decoded** (uncompressed) bytes in the
-//! block header immediately after the three u32 fields. On the compress side,
-//! the encoder hashes the raw input chunk before writing the header; on the
-//! decompress side, the decoder hashes the reconstructed block and compares it
-//! against the stored value.
-//!
-//! Reference: `srep.cpp` lines 1896 (compress) and 3096-3102 (decompress).
-
 use sha2::Digest as Sha2Digest;
 use siphasher::sip::SipHasher24;
 use std::hash::Hasher;
@@ -15,10 +5,6 @@ use std::hash::Hasher;
 use crate::srep::config::HashKind;
 use crate::srep::error::SrepError;
 
-/// Compute the block integrity digest over `data` using the given hash and seed.
-///
-/// Returns an empty `Vec` when `hash == HashKind::None`.
-/// Returns `Err(SrepError::Unsupported(_))` for hashes not yet implemented.
 pub fn compute_block_digest(
     hash: HashKind,
     seed: &[u8],
@@ -61,10 +47,6 @@ pub fn compute_block_digest(
     }
 }
 
-/// Verify `stored` digest against a freshly-computed digest for `data`.
-///
-/// Returns `Ok(())` if the digests match or if `hash == HashKind::None`.
-/// Returns `Err(SrepError::Format("block digest mismatch"))` on mismatch.
 pub fn verify_block_digest(
     hash: HashKind,
     seed: &[u8],

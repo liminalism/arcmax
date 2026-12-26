@@ -1,20 +1,3 @@
-//! FreeArc `4x4` parallel blocked codec (`Method::Blocked`).
-//!
-//! Splits the input stream into `block_size`-byte chunks, runs the inner
-//! `Method` pipeline across chunks in parallel with `rayon`, and frames the
-//! output using the exact FreeArc `4x4` wire format:
-//!
-//! ```text
-//! [version: u32 LE = 0]
-//! ([out_size: i32 LE][in_size: u32 LE][payload: in_size bytes])*
-//! ```
-//!
-//! When `out_size == -1`, the chunk payload is stored uncompressed (used when
-//! `min_compress_ratio` triggers or compression expands an unencrypted chunk).
-//! If the inner `Method` contains `Method::Encryption`, per-chunk IVs are
-//! derived via `chunk_iv[..8] ^= (chunk_idx as u64).to_le_bytes()` so parallel
-//! chunks never reuse the same CTR/CFB keystream.
-
 use std::io::{self, Read, Write};
 
 use rand::RngCore;
@@ -26,31 +9,24 @@ use crate::error::{ArcError, Result};
 use crate::method::ast::{BlockedOptions, Method};
 use crate::method::planner::{self, PipelineContext};
 
-/// FreeArc `4x4` stream version.
 const FORMAT_VERSION: u32 = 0;
 
-/// Default block size if `BlockedOptions::block_size == 0` (16 MiB).
 const DEFAULT_BLOCK_SIZE: usize = 16 * 1024 * 1024;
 
-/// Maximum permitted chunk size on encode/decode (256 MiB) to prevent OOM on corrupt headers.
 const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024;
 
-/// Maximum buffered payload bytes per parallel batch.
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
-/// Codec implementing FreeArc's `4x4` parallel blocked wrapper (`Method::Blocked`).
 pub struct BlockedCodec {
     options: BlockedOptions,
     context: PipelineContext,
 }
 
 impl BlockedCodec {
-    /// Construct a `BlockedCodec` from `BlockedOptions` and `PipelineContext`.
     pub fn new(options: BlockedOptions, context: PipelineContext) -> Self {
         Self { options, context }
     }
 
-    /// Borrow the underlying `BlockedOptions` (including any populated salt/IV).
     pub fn options(&self) -> &BlockedOptions {
         &self.options
     }
@@ -339,7 +315,6 @@ impl Codec for BlockedCodec {
         let batch_limit = self.batch_chunk_limit();
         let pool = build_optional_pool(self.options.threads)?;
 
-        // Write FreeArc 4x4 version header (= 0).
         output.write_all(&FORMAT_VERSION.to_le_bytes())?;
 
         let mut bytes_in = 0u64;
@@ -581,7 +556,6 @@ mod tests {
 
     #[test]
     fn blocked_min_compress_ratio_stores_incompressible_chunk_raw() {
-        // High-entropy pseudo-random bytes (>95% order-0 entropy)
         let mut data = Vec::with_capacity(4096);
         let mut state: u64 = 0x1234_5678_9ABC_DEF0;
         for _ in 0..4096 {
@@ -602,7 +576,6 @@ mod tests {
         enc.compress(&mut Cursor::new(&data), &mut compressed)
             .unwrap();
 
-        // Version 0 + chunk 0 header out_size == -1
         assert_eq!(&compressed[0..4], &0u32.to_le_bytes());
         assert_eq!(
             i32::from_le_bytes(compressed[4..8].try_into().unwrap()),
@@ -640,7 +613,6 @@ mod tests {
 
     #[test]
     fn blocked_with_encryption_derives_distinct_per_chunk_ivs() {
-        // Two identical 1024-byte chunks: if IVs were reused, ciphertexts would be identical!
         let chunk = [0x5Au8; 1024];
         let mut payload = Vec::new();
         payload.extend_from_slice(&chunk);
@@ -659,7 +631,7 @@ mod tests {
             inner: Box::new(Method::Encryption(enc_opts)),
             block_size: 1024,
             threads: 2,
-            min_compress_ratio: Some(50), // must NOT bypass encryption
+            min_compress_ratio: Some(50),
         };
         let ctx = PipelineContext {
             password: Some(b"secret".to_vec()),
@@ -670,7 +642,6 @@ mod tests {
         enc.compress(&mut Cursor::new(&payload), &mut compressed)
             .unwrap();
 
-        // Parse the two 1024-byte chunk payloads and ensure they differ
         let out0 = i32::from_le_bytes(compressed[4..8].try_into().unwrap());
         let in0 = u32::from_le_bytes(compressed[8..12].try_into().unwrap()) as usize;
         assert_eq!(out0, 1024);
@@ -703,12 +674,10 @@ mod tests {
         let mut dec = BlockedCodec::new(opts, PipelineContext::default());
         let mut out = Vec::new();
 
-        // Bad version
         let mut bad_ver = Vec::new();
         bad_ver.extend_from_slice(&1u32.to_le_bytes());
         assert!(dec.decompress(&mut Cursor::new(&bad_ver), &mut out).is_err());
 
-        // Oversized in_size (> 256 MiB)
         let mut oversized_in = Vec::new();
         oversized_in.extend_from_slice(&0u32.to_le_bytes());
         oversized_in.extend_from_slice(&(-1i32).to_le_bytes());
@@ -717,7 +686,6 @@ mod tests {
             .decompress(&mut Cursor::new(&oversized_in), &mut out)
             .is_err());
 
-        // Oversized out_size (> 256 MiB)
         let mut oversized_out = Vec::new();
         oversized_out.extend_from_slice(&0u32.to_le_bytes());
         oversized_out.extend_from_slice(&((257 * 1024 * 1024) as i32).to_le_bytes());
@@ -726,7 +694,6 @@ mod tests {
             .decompress(&mut Cursor::new(&oversized_out), &mut out)
             .is_err());
 
-        // Truncated chunk header
         let mut trunc = Vec::new();
         trunc.extend_from_slice(&0u32.to_le_bytes());
         trunc.extend_from_slice(&[1, 2, 3]);

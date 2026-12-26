@@ -1,9 +1,3 @@
-//! Minimal zero-dependency GLB 2.0 container + glTF JSON metadata parser.
-//!
-//! Only compiled when encoding (`glb-encode`). The decoder never parses JSON —
-//! all region offsets and attribute descriptors are carried in the compact
-//! binary region table inside `GlbPayload`.
-
 use crate::codec::filters::glb::wire::component_size;
 
 pub const GLB_MAGIC: &[u8; 4] = b"glTF";
@@ -108,7 +102,7 @@ impl Default for Primitive {
     fn default() -> Self {
         Self {
             indices: None,
-            mode: 4, // TRIANGLES default per glTF 2.0 spec
+            mode: 4,
             attributes: Vec::new(),
         }
     }
@@ -119,8 +113,6 @@ pub struct Image {
     pub buffer_view: Option<usize>,
 }
 
-/// Probe and parse a GLB 2.0 container starting at `data[0..]`.
-/// Returns `None` if `data` does not start with a valid, complete GLB 2.0 file.
 pub fn parse_glb(data: &[u8]) -> Option<ParsedGlb<'_>> {
     if data.len() < 20 {
         return None;
@@ -137,7 +129,6 @@ pub fn parse_glb(data: &[u8]) -> Option<ParsedGlb<'_>> {
         return None;
     }
 
-    // Chunk 0 must be JSON.
     let json_len = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
     if &data[16..20] != CHUNK_JSON {
         return None;
@@ -166,7 +157,6 @@ pub fn parse_glb(data: &[u8]) -> Option<ParsedGlb<'_>> {
         }
     }
 
-    // Validate any trailing extra chunks fit cleanly inside total_len.
     let extra_start = pos;
     while pos < total_len {
         if pos + 8 > total_len {
@@ -193,8 +183,6 @@ pub fn parse_glb(data: &[u8]) -> Option<ParsedGlb<'_>> {
         meta,
     })
 }
-
-// ── Minimal Recursive-Descent glTF JSON Scanner ───────────────────────────────
 
 struct JsonParser<'a> {
     bytes: &'a [u8],
@@ -271,7 +259,6 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
-                    // Copy UTF-8 span directly for ASCII & multibyte characters.
                     let start = self.pos - 1;
                     while self.pos < self.bytes.len()
                         && self.bytes[self.pos] != b'"'

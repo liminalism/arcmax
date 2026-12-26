@@ -2,9 +2,6 @@ use std::io::{Read, Write};
 
 use crate::error::{ArcError, Result};
 
-/// On-disk entropy coding identifier stored in the Tornado stream header.
-///
-/// Numeric values match the C++ constants `STORING=0 .. ARICODER=4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EncodingMethod {
@@ -31,25 +28,16 @@ impl EncodingMethod {
     }
 }
 
-/// The 6-byte header that precedes every Tornado compressed stream.
-///
-/// Written by `coder.put8(encoding_method) + coder.put8(minlen) + coder.put32(buffer)`.
-/// Parsed by the decompressor before choosing the decoder variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TornadoHeader {
-    /// Entropy coder used for this stream.
     pub encoding: EncodingMethod,
-    /// Minimum match length the compressor searched for.
     pub min_match_len: u8,
-    /// Dictionary/buffer size in bytes.
     pub buf_size: u32,
 }
 
 impl TornadoHeader {
-    /// Wire size: 1 + 1 + 4 bytes.
     pub const SIZE: usize = 6;
 
-    /// Parse from the first 6 bytes of a compressed Tornado stream.
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < Self::SIZE {
             return Err(ArcError::Codec {
@@ -71,20 +59,17 @@ impl TornadoHeader {
         })
     }
 
-    /// Parse by consuming exactly [`SIZE`] bytes from a reader.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
         let mut buf = [0u8; Self::SIZE];
         reader.read_exact(&mut buf)?;
         Self::parse(&buf)
     }
 
-    /// Serialize to the canonical 6-byte wire encoding.
     pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let [b2, b3, b4, b5] = self.buf_size.to_le_bytes();
         [self.encoding as u8, self.min_match_len, b2, b3, b4, b5]
     }
 
-    /// Write the 6-byte header to a writer.
     pub fn write_to<W: Write>(self, writer: &mut W) -> Result<()> {
         writer.write_all(&self.to_bytes())?;
         Ok(())

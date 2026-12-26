@@ -1,4 +1,3 @@
-/// Key-derivation function selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KdfAlgorithm {
     #[default]
@@ -6,10 +5,6 @@ pub enum KdfAlgorithm {
     Argon2id,
 }
 
-/// Derive a key from `password` using the selected KDF.
-///
-/// Returns `key_len` bytes. `salt` should be at least 16 bytes of random data.
-/// `iterations` maps to PBKDF2 iterations or Argon2id time_cost.
 pub fn derive_key(
     kdf: KdfAlgorithm,
     password: &[u8],
@@ -31,9 +26,9 @@ pub fn derive_key(
             {
                 use argon2::{Argon2, Params, Version};
                 let params = Params::new(
-                    64 * 1024,  // m_cost: 64 MiB
-                    iterations, // t_cost
-                    1,          // p_cost
+                    64 * 1024,
+                    iterations,
+                    1,
                     Some(key_len),
                 )
                 .map_err(|e| ArcError::InvalidMethod(e.to_string()))?;
@@ -70,7 +65,6 @@ pub enum CipherAlgorithm {
 }
 
 impl CipherAlgorithm {
-    /// Key length in bytes required by this cipher variant.
     pub fn key_len(self) -> usize {
         match self {
             CipherAlgorithm::Aes128
@@ -86,7 +80,6 @@ impl CipherAlgorithm {
         }
     }
 
-    /// IV / block length in bytes required by this cipher variant.
     pub fn iv_len(self) -> usize {
         match self {
             CipherAlgorithm::Blowfish448 => 8,
@@ -94,7 +87,6 @@ impl CipherAlgorithm {
         }
     }
 
-    /// Canonical FreeArc-style cipher identifier (e.g. `"aes-256"`, `"twofish-256"`).
     pub fn canonical_name(self) -> &'static str {
         match self {
             CipherAlgorithm::Aes128 => "aes-128",
@@ -130,18 +122,13 @@ pub struct EncryptionOptions {
     pub fixed_hex: bool,
 }
 
-/// Default Argon2id time cost (passes) with 64 MiB memory cost for new ArcMax encryption.
 pub const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 
-/// Default PBKDF2-HMAC-SHA512 iteration count when Argon2id is unavailable or PBKDF2 is chosen
-/// for new ArcMax encryption (aligned with OWASP guidance).
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 210_000;
 
-/// Legacy FreeArc 0.67 PBKDF2-HMAC-SHA512 iteration count preserved for backwards compatibility.
 pub const LEGACY_FREEARC_PBKDF2_ITERATIONS: u32 = 1000;
 
 impl EncryptionOptions {
-    /// Legacy FreeArc-compatible defaults (`PBKDF2-HMAC-SHA512`, 1000 iterations).
     pub fn legacy_freearc() -> Self {
         Self {
             cipher: CipherAlgorithm::Aes256,

@@ -101,7 +101,6 @@ fn ppmd_i1_orders_2_through_128_and_restore_modes_roundtrip() {
             (PpmdRestoreMethod::CutOff, "r1"),
             (PpmdRestoreMethod::Freeze, "r2"),
         ] {
-            // Direct PpmdCodec roundtrip with 512 KiB sub-allocator
             let opts = PpmdOptions {
                 order,
                 memory_size: 512 * 1024,
@@ -119,7 +118,6 @@ fn ppmd_i1_orders_2_through_128_and_restore_modes_roundtrip() {
                 "PPMd I.1 order={order} {tag} failed to compress"
             );
 
-            // Via Method::from_str + CodecPipeline
             let spec = format!("ppmd:o{order}:mem512k:{tag}");
             let method = Method::from_str(&spec).unwrap();
             let mut pipe = CodecPipeline::new(method);
@@ -133,7 +131,6 @@ fn ppmd_i1_orders_2_through_128_and_restore_modes_roundtrip() {
         }
     }
 
-    // Small-memory stress test to force model exhaustion & restoration across r0/r1/r2
     let mut noisy_text = sample_text(300);
     for (idx, b) in noisy_text.iter_mut().enumerate() {
         *b = b.wrapping_add(((idx * 17) & 0x0F) as u8);
@@ -198,7 +195,6 @@ fn ppmd_all_variants_7_h_8_j_rar3_g_and_zip98_roundtrip() {
         assert!(enc.len() < payload.len(), "{spec} did not compress");
     }
 
-    // ZIP method 98 2-byte header pack/unpack roundtrip
     for (order, mem_mib, restore) in [
         (2u8, 1usize, PpmdRestoreMethod::Restart),
         (8, 16, PpmdRestoreMethod::CutOff),
@@ -230,7 +226,6 @@ fn symmetric_pure_rust_grzip_mm_tta_table_delta_and_4x4_roundtrip() {
     let wav = sample_wav();
     let table = sample_table(1000);
 
-    // 1. GRZip
     let grz = codec_roundtrip(
         &mut GrzipCodec::new(GrzipOptions::default()),
         &mut GrzipCodec::new(GrzipOptions::default()),
@@ -239,7 +234,6 @@ fn symmetric_pure_rust_grzip_mm_tta_table_delta_and_4x4_roundtrip() {
     );
     assert!(grz.len() < text.len());
 
-    // 2. MM (multimedia filter)
     codec_roundtrip(
         &mut MmCodec::new(MmOptions::default()),
         &mut MmCodec::new(MmOptions::default()),
@@ -247,7 +241,6 @@ fn symmetric_pure_rust_grzip_mm_tta_table_delta_and_4x4_roundtrip() {
         "MmCodec",
     );
 
-    // 3. TTA (True Audio lossless)
     let tta_comp = codec_roundtrip(
         &mut TtaCodec::new(TtaOptions::default()),
         &mut TtaCodec::new(TtaOptions::default()),
@@ -256,14 +249,12 @@ fn symmetric_pure_rust_grzip_mm_tta_table_delta_and_4x4_roundtrip() {
     );
     assert!(tta_comp.len() < wav.len());
 
-    // 4. FreeArc table-detecting delta stream
     let mut delta_enc = Vec::new();
     compress_freearc_delta_stream(&mut Cursor::new(&table), &mut delta_enc, 64 * 1024).unwrap();
     let mut delta_dec = Vec::new();
     decompress_freearc_delta_stream(&mut Cursor::new(&delta_enc), &mut delta_dec).unwrap();
     assert_eq!(delta_dec, table);
 
-    // 5. 4x4 (Method::Blocked) via Method::from_str + planner::plan + CodecPipeline
     for spec in [
         "4x4:b4k:t2:lzma",
         "4x4:b4k:t2:tor:3",
@@ -293,7 +284,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
     payload.extend_from_slice(&block);
     payload.extend_from_slice(b"trailing-bytes-after-two-identical-4k-blocks");
 
-    // 1. Direct EncryptionCodec roundtrips for Twofish & Serpent (128/192/256, CTR & CFB)
     for cipher in [
         CipherAlgorithm::Twofish128,
         CipherAlgorithm::Twofish192,
@@ -321,7 +311,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
         }
     }
 
-    // 2. Self-describing src/api.rs (`compress_with` / `decompress_with` & `compress_stream` / `decompress_stream`)
     for (cipher, mode) in [
         (CipherAlgorithm::Aes256, CipherMode::Ctr),
         (CipherAlgorithm::Blowfish448, CipherMode::Cfb),
@@ -345,7 +334,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
         )
         .unwrap();
 
-        // Adjacent identical 4 KiB chunks must have distinct ciphertext (unique per-chunk IVs)
         let method_len = u16::from_le_bytes(frame[9..11].try_into().unwrap()) as usize;
         let p0 = 11 + method_len;
         let l0 = u32::from_le_bytes(frame[p0..p0 + 4].try_into().unwrap()) as usize;
@@ -364,7 +352,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
         .unwrap();
         assert_eq!(recovered, payload);
 
-        // Stream variants
         let mut stream_out = Vec::new();
         decompress_stream(
             Cursor::new(&frame),
@@ -375,7 +362,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
         assert_eq!(stream_out, payload);
     }
 
-    // 3. Pipeline & 4x4 blocked encrypted streaming API + error checks
     let enc_opts = EncryptionOptions {
         cipher: CipherAlgorithm::Serpent256,
         mode: CipherMode::Cfb,
@@ -408,7 +394,6 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
     .unwrap();
     assert_eq!(plain, payload);
 
-    // Missing password on compress
     let err = compress_with(
         b"data",
         CompressionOptions::default().with_method(Method::Encryption(enc_opts)),
@@ -416,11 +401,9 @@ fn twofish_serpent_and_encrypted_self_describing_api_roundtrips() {
     .unwrap_err();
     assert!(matches!(err, ArcError::PasswordRequired), "{err:?}");
 
-    // Missing password on decompress
     let err = decompress_with(&streamed_frame, DecompressionOptions::default()).unwrap_err();
     assert!(matches!(err, ArcError::PasswordRequired), "{err:?}");
 
-    // Wrong password on decompress
     let err = decompress_with(
         &streamed_frame,
         DecompressionOptions::default().with_password(b"wrong-pw".to_vec()),
@@ -530,7 +513,6 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
         .collect();
     let file_b = sample_text(180);
 
-    // 1. ArcMax (`AMXR`) recovery with corrupted data block + Footer + wiped Locator
     let amx_path = work.join("protected_amx.arc");
     {
         let f = File::create(&amx_path).unwrap();
@@ -547,11 +529,9 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
     let orig_amx = fs::read(&amx_path).unwrap();
     let mut damaged_amx = orig_amx.clone();
 
-    // Corrupt a 1024-byte span in data region + corrupt Footer bytes + wipe 16-byte Locator
     for b in &mut damaged_amx[2048..3072] {
         *b ^= 0xFF;
     }
-    // Corrupt inside the protected Footer region (just before AMXR magic; locate AMXR first)
     let amxr_pos = damaged_amx
         .windows(4)
         .position(|w| w == b"AMXR")
@@ -566,7 +546,6 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
     }
     fs::write(&amx_path, &damaged_amx).unwrap();
 
-    // Archive cannot be opened before repair
     assert!(AnyArchiveReader::open_file(&amx_path, None).is_err());
 
     let amx_report = repair_archive(&amx_path).unwrap();
@@ -582,7 +561,6 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
     assert_eq!(fs::read(out_amx.join("a.bin")).unwrap(), file_a);
     assert_eq!(fs::read(out_amx.join("sub/b.txt")).unwrap(), file_b);
 
-    // 2. FreeArc (`BlockType::Recovery`) with corrupted data + damaged FooterBlock
     let fa_path = work.join("protected_freearc.arc");
     {
         let f = File::create(&fa_path).unwrap();
@@ -606,7 +584,6 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
     }
     let orig_fa = fs::read(&fa_path).unwrap();
     let mut damaged_fa = orig_fa.clone();
-    // Corrupt 512 bytes in data region AND damage the trailing FooterBlock / Footer descriptor
     for b in &mut damaged_fa[512..1024] {
         *b ^= 0xA5;
     }
@@ -621,7 +598,6 @@ fn recovery_records_repair_arcmax_and_freearc_after_multi_sector_corruption() {
     let fa_report = repair_archive(&fa_path).unwrap();
     assert!(fa_report.repaired_shards >= 1);
     assert!(fa_report.footer_repaired);
-    // Protected region [0..recovery_start] (data + directory) must match bit-for-bit
     let repaired_fa = fs::read(&fa_path).unwrap();
     assert!(repaired_fa.len() > 2048);
     assert_eq!(&repaired_fa[..1024], &orig_fa[..1024]);
@@ -640,7 +616,6 @@ fn multi_volume_arcmax_and_freearc_create_and_extract_dot_001_002_003() {
     let part1: Vec<u8> = (0..10_000).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
     let part2 = sample_text(120);
 
-    // 1. ArcMax multi-volume (.001 / .002 / .003)
     let amx_base = work.join("amx_vol.arc");
     let amx_vols = {
         let mut w = ArchiveWriter::create_volumes(&amx_base, 4096)
@@ -669,7 +644,6 @@ fn multi_volume_arcmax_and_freearc_create_and_extract_dot_001_002_003() {
     let mut r_amx_auto = AnyArchiveReader::open_file(&amx_base, None).unwrap();
     assert_eq!(r_amx_auto.verify_all().unwrap().0, 2);
 
-    // 2. FreeArc multi-volume (.001 / .002 / .003)
     let fa_base = work.join("fa_vol.arc");
     let fa_vols = {
         let mut w = FreeArcWriter::create_volumes(

@@ -1,0 +1,36 @@
+akr 0.1
+project arcmax
+
+record arcmax.milestone.density-codecs/1 : milestone {
+    title "Beat LZMA2 on text, executables and images"
+    state completed
+    intent """
+        The 2026-12-09 benchmark showed arcmax losing to 7z on x86-64 executables, giving up decode speed to win on text, and storing images untouched. The user wants better text compression, a replacement for grzip outside FreeArc archives, a binary path that beats LZMA2, and an optional lossless JPEG XL image filter.
+        """
+    trace [
+        "Astra 6.3 wrote fot in a separate worktree; merged after reviewing its decoder bounds and held-out method. Its GPT-2 comparison justified the custom vocabulary.",
+        "Header slice in select_for_block was 64 bytes, too short for the PE machine field, so architecture routing needed 4096.",
+        "BWT did not replace PPMd everywhere: it loses on small blocks and source code, so routing splits at 8 MiB.",
+        "Auto routed a mixed solid block by its first file; blocks now split on type change when either side is 64 KiB or more.",
+        "The documented auto method was rejected by the parser, so nobody could reach automatic routing from the command line.",
+        "A second benchmark changed the picture: pure source trees gain only 2 percent, so the adaptive default earns its place through executables."
+    ]
+    acceptance {
+        check bench {
+            statement """
+                Measured, roundtrip-verified sizes against lzma2-ultra and 7z -mx=9 are recorded for text, executables and images.
+                """
+            method manual
+            verified_by [ @arcmax.evidence.signoff-arcmax-milestone-density-codecs-bench/1 ]
+        }
+        check suite {
+            statement """
+                The library and integration tests pass with all new codecs merged.
+                """
+            method command
+            command "cargo test --release"
+            passed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+        }
+    }
+    author "dk"
+}

@@ -1,15 +1,9 @@
-//! XZ container format codec.
-//!
-//! Produces standards-compliant `.xz` files using a single-block stream with
-//! LZMA2 compression and CRC32 integrity check, streaming via bounded 64 KiB
-//! buffers (with RAII temp spill above 1 MiB on compression).
-
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lzma_rust2::{CountingWriter, LZMA2Options, LZMA2Reader, LZMA2Writer};
+use lzma_rust2::{LzmaOptions as LZMA2Options, Lzma2Reader, Lzma2Writer, Lzma2Options};
 
 use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
 use crate::codec::xz::XzOptions;
@@ -20,18 +14,10 @@ const SPILL_INLINE_LIMIT: usize = 1024 * 1024;
 
 static XZ_SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-// ── Format constants ──────────────────────────────────────────────────────────
-
-/// XZ stream header magic: `\xfd7zXZ\x00`
 const STREAM_HEADER_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
-/// XZ stream footer magic: `YZ`
 const STREAM_FOOTER_MAGIC: [u8; 2] = [0x59, 0x5A];
-/// Stream flags: CRC32 block check.
 const CHECK_CRC32: u16 = 0x0001;
-/// LZMA2 filter identifier.
 const FILTER_LZMA2: u64 = 0x21;
-
-// ── Bounded SpillBuffer ───────────────────────────────────────────────────────
 
 struct SpillBuffer {
     inline: Vec<u8>,
@@ -160,8 +146,6 @@ fn read_chunk(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-// ── VLI helpers ───────────────────────────────────────────────────────────────
-
 fn write_vli(buf: &mut Vec<u8>, mut n: u64) {
     loop {
         let byte = (n & 0x7F) as u8;
@@ -191,16 +175,12 @@ fn read_vli(data: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
-// ── CRC32 helper ──────────────────────────────────────────────────────────────
-
 fn crc32(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
 
-// ── LZMA2 dict-size encoding ──────────────────────────────────────────────────
-
 fn dict_size_to_prop(dict_size: u32) -> u8 {
-    if dict_size >= u32::MAX {
+    if dict_size == u32::MAX {
         return 40;
     }
     for d in 0u8..40 {
@@ -219,8 +199,6 @@ fn prop_to_dict_size(prop: u8) -> u32 {
         (2u32 | (prop as u32 & 1)) << (prop as u32 / 2 + 11)
     }
 }
-
-// ── XzCodec ───────────────────────────────────────────────────────────────────
 
 pub struct XzCodec {
     options: XzOptions,
@@ -256,8 +234,8 @@ impl Codec for XzCodec {
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
 
         {
-            let cw = CountingWriter::new(&mut spill);
-            let mut writer = LZMA2Writer::new(cw, &opts);
+            let cw = &mut spill;
+            let mut writer = Lzma2Writer::new(cw, Lzma2Options { lzma_options: opts.clone(), ..Default::default() });
             loop {
                 let n = read_chunk(input, &mut buf)?;
                 if n == 0 {
@@ -278,7 +256,6 @@ impl Codec for XzCodec {
         let compressed_len = spill.written;
         let block_check = hasher.finalize();
 
-        // ── Stream Header (12 bytes) ──────────────────────────────────────────
         let stream_flags: u16 = CHECK_CRC32;
         let flags_bytes = stream_flags.to_le_bytes();
         let header_crc = crc32(&flags_bytes);
@@ -286,7 +263,6 @@ impl Codec for XzCodec {
         output.write_all(&flags_bytes)?;
         output.write_all(&header_crc.to_le_bytes())?;
 
-        // ── Block Header ─────────────────────────────────────────────────────
         let block_flags: u8 = 0b1100_0000;
         let dict_prop = dict_size_to_prop(dict_size);
 
@@ -314,18 +290,14 @@ impl Codec for XzCodec {
         output.write_all(&header_for_crc)?;
         output.write_all(&block_header_crc.to_le_bytes())?;
 
-        // ── Compressed Data ───────────────────────────────────────────────────
         spill.copy_to(output)?;
 
-        // ── Block Padding (align compressed data to 4 bytes) ─────────────────
         let data_padding = (4 - (compressed_len as usize % 4)) % 4;
         let zeros = [0u8; 3];
         output.write_all(&zeros[..data_padding])?;
 
-        // ── Block Check (CRC32 of uncompressed data) ──────────────────────────
         output.write_all(&block_check.to_le_bytes())?;
 
-        // ── Index ─────────────────────────────────────────────────────────────
         let unpadded_size = total_header_size as u64 + compressed_len;
 
         let mut index_body = Vec::new();
@@ -343,7 +315,6 @@ impl Codec for XzCodec {
         output.write_all(&index_body)?;
         output.write_all(&index_crc.to_le_bytes())?;
 
-        // ── Stream Footer (12 bytes) ──────────────────────────────────────────
         let backward_size = (index_total / 4 - 1) as u32;
         let mut footer_data = Vec::with_capacity(8);
         footer_data.extend_from_slice(&backward_size.to_le_bytes());
@@ -375,7 +346,6 @@ impl Codec for XzCodec {
             bytes: 0,
         };
 
-        // ── Stream Header ─────────────────────────────────────────────────────
         let mut shdr = [0u8; 12];
         cr.read_exact(&mut shdr)
             .map_err(|_| bad("stream header truncated"))?;
@@ -389,7 +359,6 @@ impl Codec for XzCodec {
         }
         let check_type = stream_flags & 0x0F;
 
-        // ── Block Header ─────────────────────────────────────────────────────
         let mut hsz = [0u8; 1];
         cr.read_exact(&mut hsz)
             .map_err(|_| bad("missing block header"))?;
@@ -446,14 +415,13 @@ impl Codec for XzCodec {
         };
         let dict_size = prop_to_dict_size(dict_prop.min(40));
 
-        // ── Compressed Data (streamed bounded by compressed_size) ────────────
         let mut buf = vec![0u8; STREAM_BUF_SIZE];
         let mut hasher = crc32fast::Hasher::new();
         let mut bytes_out = 0u64;
 
         {
             let mut limited = (&mut cr).take(compressed_size);
-            let mut reader = LZMA2Reader::new(&mut limited, dict_size, None);
+            let mut reader = Lzma2Reader::new(&mut limited, dict_size, None);
             loop {
                 let n = read_chunk(&mut reader, &mut buf).map_err(|e| ArcError::Codec {
                     codec: "xz",
@@ -466,7 +434,6 @@ impl Codec for XzCodec {
                 output.write_all(&buf[..n])?;
                 bytes_out += n as u64;
             }
-            // Drain any unconsumed trailing bytes of the compressed payload
             while limited.limit() > 0 {
                 let n = read_chunk(&mut limited, &mut buf)?;
                 if n == 0 {
@@ -475,7 +442,6 @@ impl Codec for XzCodec {
             }
         }
 
-        // ── Block Check ───────────────────────────────────────────────────────
         if check_type == 1 {
             let data_padding = (4 - (compressed_size as usize % 4)) % 4;
             if data_padding > 0 {
@@ -491,7 +457,6 @@ impl Codec for XzCodec {
             }
         }
 
-        // Drain any remaining Index / Stream Footer bytes cleanly.
         while read_chunk(&mut cr, &mut buf)? > 0 {}
 
         Ok(CodecReport {

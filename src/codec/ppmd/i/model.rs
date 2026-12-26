@@ -116,7 +116,6 @@ impl PpmdIModel {
             }
         }
 
-        // PPMdSignature = 0x84ACAF8F LE: summ=0xAF8F, shift=0xAC, count=0x84
         let dummy_see2_cont = See2Context {
             summ: 0xAF8F,
             shift: 0xAC,

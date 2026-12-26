@@ -1,5 +1,3 @@
-//! Database (`SQLite 3`, `.bdb`) and structured binary log (`OFL2` `.ofb`, fixed-stride records) framers.
-
 use crate::codec::filters::amxf::ops::{
     encode_columnar_delta, encode_page_map, ColPred, ColumnSpec,
 };
@@ -18,13 +16,6 @@ pub fn looks_like_ofl2(data: &[u8]) -> bool {
     data.len() >= 32 && &data[0..4] == b"OFL2"
 }
 
-/// Frame a SQLite 3 database file:
-/// Parses the 100-byte header for exact `page_size`, groups pages by B-tree
-/// page type (`0x0d` leaf table, `0x05` interior table, `0x0a` leaf index,
-/// `0x02` interior index, overflow/other) in `PageMap` order so homogeneous
-/// page structures sit adjacently for downstream LZMA/Zstd, and strips zero /
-/// duplicate pages. When `canonical = true`, unallocated freelist trunk/leaf
-/// pages are zeroed.
 pub fn frame_sqlite(data: &[u8], canonical: bool, window_bytes: usize) -> Result<Vec<SegmentOut>> {
     if !looks_like_sqlite(data) {
         return Ok(vec![SegmentOut::raw(data)]);
@@ -41,13 +32,10 @@ pub fn frame_sqlite(data: &[u8], canonical: bool, window_bytes: usize) -> Result
         return Ok(vec![SegmentOut::raw(data)]);
     }
 
-    // If the DB fits within `window_bytes`, reorder across the entire file!
-    // Otherwise process in `window_bytes` super-windows.
     let step_pages = (window_bytes / ps).max(16);
     let mut segs = Vec::new();
     let mut start_page = 0usize;
 
-    // Collect freelist pages only for whole-file canonical mode
     let mut free_pages = if canonical && total_pages <= step_pages {
         collect_sqlite_freelist(data, ps)
     } else {
@@ -66,7 +54,6 @@ pub fn frame_sqlite(data: &[u8], canonical: bool, window_bytes: usize) -> Result
         let slice = &data[byte_start..byte_end];
         let local_pages = end_page - start_page;
 
-        // Bucket pages by SQLite B-tree page type byte
         let mut leaf_tbl = Vec::new();
         let mut int_tbl = Vec::new();
         let mut leaf_idx = Vec::new();
@@ -140,9 +127,6 @@ fn collect_sqlite_freelist(data: &[u8], ps: usize) -> Vec<usize> {
     free
 }
 
-/// Auto-detect fixed-stride binary record structure (such as `OFL2` `.ofb` market
-/// event logs or tabular binary dumps) and emit `ColumnarDelta` when it measurably
-/// improves byte-level entropy over raw data.
 pub fn frame_records(
     data: &[u8],
     explicit_stride: Option<u16>,
@@ -152,7 +136,6 @@ pub fn frame_records(
         return Ok(vec![SegmentOut::raw(data)]);
     }
 
-    // If OFL2 header is present, keep the 16-byte header raw and scan the body
     let header_len = if looks_like_ofl2(data) { 16 } else { 0 };
     let body = &data[header_len..];
 
@@ -205,7 +188,6 @@ fn detect_best_stride(body: &[u8]) -> Option<(u16, Vec<ColumnSpec>)> {
         let cols = choose_columns(sample, st);
         if let Ok((_, enc)) = encode_columnar_delta(sample, st as u16, &cols) {
             let score = zero_and_small_score(&enc);
-            // Must beat raw baseline by at least 15%
             if score < base_score * 0.85 {
                 if best.as_ref().map_or(true, |b| score < b.0) {
                     best = Some((score, st as u16, cols));
@@ -310,7 +292,6 @@ fn raw_diff_score(s: &[u8]) -> f64 {
     zero_and_small_score(s)
 }
 
-/// First-order Shannon entropy estimate (bits/byte) for quick stride selection.
 fn zero_and_small_score(s: &[u8]) -> f64 {
     if s.is_empty() {
         return 8.0;

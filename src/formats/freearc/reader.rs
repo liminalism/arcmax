@@ -18,16 +18,13 @@ use crate::formats::freearc::stream::{
 use crate::formats::freearc::utils::{parse_codec_chain, CodecSpec};
 use crate::formats::recovery::{ReedSolomon, RecoveryReport};
 use anyhow::{anyhow, bail, Context, Result};
-use lzma_rust2::{LZMA2Reader, LZMAReader};
+use lzma_rust2::{Lzma2Reader, LzmaReader};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Scan window from the end of a FreeArc file when locating the footer
-/// descriptor. FreeArc's default is 4 KiB; scanning 64 KiB also accommodates
-/// archives with long comments or trailing recovery descriptors.
 const FOOTER_SCAN_MAX: u64 = 65536;
 
 pub struct FreeArcReader<R: Read + Seek> {
@@ -38,7 +35,6 @@ pub struct FreeArcReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> FreeArcReader<R> {
-    /// Quickly probe whether `reader` appears to be a FreeArc archive (`ArC\x01`).
     pub fn probe(reader: &mut R) -> bool {
         let Ok(file_size) = reader.seek(SeekFrom::End(0)) else {
             return false;
@@ -46,7 +42,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         if file_size < 16 {
             return false;
         }
-        // Check for a valid Footer BlockDescriptor near EOF.
         let found_footer = Self::find_footer_descriptor(reader, file_size).is_ok();
         let _ = reader.seek(SeekFrom::Start(0));
         found_footer
@@ -59,25 +54,18 @@ impl<R: Read + Seek> FreeArcReader<R> {
     fn new_inner(mut reader: R, password: Option<String>) -> Result<Self> {
         let file_size = reader.seek(SeekFrom::End(0))?;
 
-        // 1. Find Footer Descriptor (and set its payload position immediately before it).
         let (footer_desc, _footer_desc_pos) = Self::find_footer_descriptor(&mut reader, file_size)?;
 
-        // 2. Read and decompress Footer Block.
         let footer_block =
             Self::read_control_block(&mut reader, &footer_desc, password.as_deref())
                 .context("reading FreeArc footer block")?;
 
-        // 3. Parse Footer.
-        // In real FreeArc, control block relative offsets inside the footer are
-        // relative to the START of the footer block (`footer_block_pos`), NOT
-        // `footer_desc_pos`.
         let footer_block_pos = footer_desc
             .pos
             .ok_or_else(|| anyhow!("Footer block position missing"))?;
         let mut cursor = Cursor::new(footer_block);
         let footer = FooterBlock::read(&mut cursor, footer_block_pos)?;
 
-        // 4. Read and merge all Directory Blocks listed in the Footer.
         let dir_descs: Vec<BlockDescriptor> = footer
             .control_blocks
             .iter()
@@ -127,7 +115,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         })
     }
 
-    /// Return the normalized full archive path for a file entry.
     pub fn file_path(&self, file: &FileInfo) -> String {
         file.full_path(&self.directory.directories)
     }
@@ -139,7 +126,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         let mut buffer = vec![0u8; scan_size as usize];
         reader.read_exact(&mut buffer)?;
 
-        // Search backwards for signature + valid Footer BlockDescriptor (with valid CRC).
         for i in (0..buffer.len().saturating_sub(4)).rev() {
             if buffer[i..i + 4] == ARC_SIGNATURE {
                 let pos = (file_size - scan_size) + i as u64;
@@ -191,7 +177,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         Ok(decompressed)
     }
 
-    /// Decompress a single FreeArc data/control block using the full codec chain.
     pub fn decompress_data(
         method: &str,
         data: &[u8],
@@ -215,8 +200,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             .unwrap_or(chain.len());
         let (compressors, encryption) = chain.split_at(first_encryption);
 
-        // 1. Decrypt if needed (in reverse order for cascaded ciphers, each with
-        // its own salt/code/iv parameters).
         let mut processed_data = data.to_vec();
         if !encryption.is_empty() {
             let pwd = password.ok_or_else(|| {
@@ -235,9 +218,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             }
         }
 
-        // 2. Decompress stages in reverse order of encoding.
-        // Only the final stage (index 0 in `compressors`) is guaranteed to
-        // output `orig_size` bytes; earlier stages may expand/contract.
         for (rev_idx, codec) in compressors.iter().rev().enumerate() {
             let is_final_stage = rev_idx + 1 == compressors.len();
             let stage_expected = if is_final_stage {
@@ -358,8 +338,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         Ok(slice)
     }
 
-    /// Extract every file in the archive, decompressing each solid block only
-    /// ONCE (instead of once per file) and invoking `on_file` for each file.
     pub fn extract_all_with_callback<F>(&self, mut on_file: F) -> ArcResult<()>
     where
         F: FnMut(ExtractProgress, bool, Vec<u8>) -> ArcResult<()>,
@@ -384,7 +362,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             .sum();
         let total_blocks = self.directory.data_blocks.len() as u32;
 
-        // Group file indices by solid block so each block is decompressed once.
         let mut dirs: Vec<usize> = Vec::new();
         let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut empty_files: Vec<usize> = Vec::new();
@@ -404,7 +381,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         let mut file_index = 0usize;
         let mut bytes_done = 0u64;
 
-        // Emit directories first.
         for idx in dirs {
             let file = &self.directory.files[idx];
             let path = self.file_path(file);
@@ -422,7 +398,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             file_index += 1;
         }
 
-        // Emit zero-byte files.
         for idx in empty_files {
             let file = &self.directory.files[idx];
             let path = self.file_path(file);
@@ -440,7 +415,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             file_index += 1;
         }
 
-        // Process each solid block once.
         for (block_idx, file_indices) in by_block {
             let decompressed = self.read_and_decompress_block(block_idx)?;
             for idx in file_indices {
@@ -484,10 +458,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         Ok(())
     }
 
-    /// Stream-extract every file directly to `dest_dir` (or verify-only when
-    /// `dest_dir` is `None`), decompressing each solid block once and using
-    /// constant-memory streaming pipelines for large blocks (like multi-GB
-    /// `rep+exe+delta+lzma+aes` solid blocks).
     pub fn process_all_streaming<F>(
         &self,
         dest_dir: Option<&Path>,
@@ -538,7 +508,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
         let mut bytes_done = 0u64;
         let mut files_processed = 0usize;
 
-        // 1. Directories.
         for idx in dirs {
             let file = &self.directory.files[idx];
             let path = self.file_path(file);
@@ -558,7 +527,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             file_index += 1;
         }
 
-        // 2. Zero-byte files.
         for idx in empty_files {
             let file = &self.directory.files[idx];
             let path = self.file_path(file);
@@ -584,7 +552,6 @@ impl<R: Read + Seek> FreeArcReader<R> {
             file_index += 1;
         }
 
-        // 3. Solid blocks — stream when supported, else whole-block decode into sink.
         for (block_idx, file_indices) in by_block {
             let block_info = self
                 .directory
@@ -673,18 +640,12 @@ impl<R: Read + Seek> FreeArcReader<R> {
         Ok((files_processed, bytes_done))
     }
 
-    /// Verify every solid block and file CRC-32 without writing to disk.
     pub fn verify_all(&self) -> ArcResult<(usize, u64)> {
         self.process_all_streaming(None, |_| {})
     }
 }
 
 impl FreeArcReader<std::fs::File> {
-    /// Locate the `BlockType::Recovery` (`FRCR`) recovery block (via
-    /// `FooterBlock` or EOF backward scan if `FooterBlock` is damaged), verify
-    /// per-shard CRC-32s, repair corrupted data, header, directory, or
-    /// descriptor bytes in place using Reed-Solomon reconstruction, and
-    /// re-verify the repaired archive.
     pub fn repair_file(path: &Path) -> ArcResult<RecoveryReport> {
         Self::repair_file_inner(path).map_err(ArcError::from_anyhow)
     }
@@ -707,7 +668,6 @@ impl FreeArcReader<std::fs::File> {
             (report, hdr)
         };
 
-        // Re-verify the repaired archive from scratch.
         let mut check_file = std::fs::File::open(path)?;
         if hdr.control_encrypted() {
             if !FreeArcReader::probe(&mut check_file) {
@@ -724,10 +684,6 @@ impl FreeArcReader<std::fs::File> {
         Ok(report)
     }
 }
-
-// ---------------------------------------------------------------------------
-// FreeArc Recovery Record (`BlockType::Recovery`) format & RS repair
-// ---------------------------------------------------------------------------
 
 pub(crate) const FREEARC_REC_MAGIC: &[u8; 4] = b"FRCR";
 pub(crate) const FREEARC_REC_TRAILER_MAGIC: &[u8; 4] = b"FRCT";
@@ -1062,7 +1018,6 @@ fn locate_freearc_recovery<S: Read + Seek>(
     stream: &mut S,
     file_len: u64,
 ) -> Result<(u64, FreeArcRecoveryHeader)> {
-    // 1. Fast path via Footer BlockDescriptor -> FooterBlock -> BlockType::Recovery.
     if let Ok((footer_desc, _)) = FreeArcReader::<S>::find_footer_descriptor(stream, file_len) {
         if !is_encrypted_method(&footer_desc.compressor) {
             if let Ok(footer_bytes) =
@@ -1092,7 +1047,6 @@ fn locate_freearc_recovery<S: Read + Seek>(
         }
     }
 
-    // 2. Backward scan from EOF for FRCT trailer, BlockType::Recovery descriptor, or FRCR header.
     const SCAN_CHUNK: usize = 64 * 1024;
     let mut end = file_len;
     while end >= FREEARC_REC_TRAILER_SIZE as u64 {
@@ -1102,7 +1056,6 @@ fn locate_freearc_recovery<S: Read + Seek>(
         let mut window = vec![0u8; read_len];
         stream.read_exact(&mut window)?;
 
-        // 2a. Checksummed FRCT trailer.
         if window.len() >= FREEARC_REC_TRAILER_SIZE {
             for rel in (0..=window.len() - FREEARC_REC_TRAILER_SIZE).rev() {
                 if &window[rel..rel + 4] == FREEARC_REC_TRAILER_MAGIC {
@@ -1124,7 +1077,6 @@ fn locate_freearc_recovery<S: Read + Seek>(
             }
         }
 
-        // 2b. BlockType::Recovery BlockDescriptor.
         if window.len() >= 16 {
             for rel in (0..=window.len() - 4).rev() {
                 if window[rel..rel + 4] == ARC_SIGNATURE {
@@ -1149,7 +1101,6 @@ fn locate_freearc_recovery<S: Read + Seek>(
             }
         }
 
-        // 2c. Direct FRCR header scan.
         if window.len() >= FREEARC_REC_HEADER_SIZE {
             for rel in (0..=window.len() - FREEARC_REC_HEADER_SIZE).rev() {
                 if &window[rel..rel + 4] == FREEARC_REC_MAGIC {
@@ -1195,7 +1146,6 @@ pub(crate) fn repair_freearc_stream<S: Read + Write + Seek>(
         .checked_total_parity_shards()
         .ok_or_else(|| anyhow!("FreeArc recovery parity shard count overflow"))?;
 
-    // 1. Read & verify per-shard CRC-32 table.
     let crc_table_pos = recovery_start
         .checked_add(FREEARC_REC_HEADER_SIZE as u64)
         .ok_or_else(|| anyhow!("FreeArc recovery CRC table offset overflow"))?;
@@ -1232,7 +1182,6 @@ pub(crate) fn repair_freearc_stream<S: Read + Write + Seek>(
         parity_crcs.push(u32::from_le_bytes(crc_raw[off..off + 4].try_into().unwrap()));
     }
 
-    // 2. Verify and reconstruct every RS stripe over [0 .. recovery_start].
     let rs = ReedSolomon::new(k, m).map_err(|e| anyhow!("{e}"))?;
     let parity_base = hdr
         .checked_parity_offset(recovery_start)
@@ -1320,7 +1269,6 @@ pub(crate) fn repair_freearc_stream<S: Read + Write + Seek>(
         }
     }
 
-    // 3. Verify/repair the FRCT backup trailer and Recovery BlockDescriptor.
     let payload_len = hdr
         .checked_total_payload_len()
         .ok_or_else(|| anyhow!("FreeArc recovery payload length overflow"))?;
@@ -1337,7 +1285,6 @@ pub(crate) fn repair_freearc_stream<S: Read + Write + Seek>(
         report.bytes_repaired += FREEARC_REC_TRAILER_SIZE as u64;
     }
 
-    // Hash the verified/repaired recovery payload in chunks.
     stream.seek(SeekFrom::Start(recovery_start))?;
     let mut payload_hasher = crc32fast::Hasher::new();
     let mut rem = payload_len;
@@ -1381,7 +1328,6 @@ pub(crate) fn repair_freearc_stream<S: Read + Write + Seek>(
         report.bytes_repaired += expected_rec_desc_bytes.len() as u64;
     }
 
-    // 4. Verify/reconstruct FooterBlock + Footer BlockDescriptor if damaged.
     let footer_start_pos = recovery_desc_pos + expected_rec_desc_bytes.len() as u64;
     let cur_file_len = stream.seek(SeekFrom::End(0))?;
     let mut footer_intact = false;
@@ -1534,6 +1480,11 @@ fn decompress_stage(
                 .map_err(|e| anyhow!("ARM64 BCJ decode failed: {e}"))?;
             Ok(out)
         }
+        "fot" => {
+            let mut out = Vec::new();
+            crate::codec::FotFilter::default().decode(data, &mut out)?;
+            Ok(out)
+        }
         "glb" | "gltf" => {
             let mut filter = GlbFilter::new(GlbOptions::default());
             let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len() * 2));
@@ -1650,7 +1601,6 @@ fn decompress_stage(
     }
 }
 
-/// Parse FreeArc memory size strings like `64m`, `16mb`, `512k`, `256kb`, `1g`, `4096b`.
 pub(crate) fn parse_freearc_mem(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -1704,8 +1654,6 @@ pub(crate) fn parse_freearc_lzma_params(params: &[String]) -> (u32, u32, u32, u3
     (dict_size, lc, lp, pb)
 }
 
-/// Decode a raw FreeArc LZMA1 stream (no 5-byte props header; parameters come
-/// from the FreeArc method string and FreeArc always writes the LZMA EOS marker).
 fn decompress_freearc_lzma(
     data: &[u8],
     params: &[String],
@@ -1713,11 +1661,8 @@ fn decompress_freearc_lzma(
 ) -> Result<Vec<u8>> {
     let (dict_size, lc, lp, pb) = parse_freearc_lzma_params(params);
 
-    // FreeArc's LZMA encoder always sets writeEndMark = 1, so decoding with
-    // u64::MAX works both for final blocks and for intermediate pipeline stages
-    // whose exact output size is not known upfront.
     let try_decode = |uncomp_limit: u64| -> Result<Vec<u8>> {
-        let mut reader = LZMAReader::new(
+        let mut reader = LzmaReader::new(
             Cursor::new(data),
             uncomp_limit,
             lc,
@@ -1737,8 +1682,6 @@ fn decompress_freearc_lzma(
     match try_decode(u64::MAX) {
         Ok(out) => Ok(out),
         Err(eos_err) => {
-            // Fallback: if the stream had no EOS marker and we know expected_size,
-            // retry with explicit uncompressed size.
             if let Some(exp) = expected_size {
                 if let Ok(out) = try_decode(exp as u64) {
                     return Ok(out);
@@ -1770,7 +1713,7 @@ fn decompress_freearc_lzma2(
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>> {
     let dict_size = parse_freearc_lzma2_params(params);
-    let mut reader = LZMA2Reader::new(Cursor::new(data), dict_size, None);
+    let mut reader = Lzma2Reader::new(Cursor::new(data), dict_size, None);
     let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len() * 2));
     reader
         .read_to_end(&mut out)
@@ -1778,8 +1721,6 @@ fn decompress_freearc_lzma2(
     Ok(out)
 }
 
-/// Parse FreeArc PPMd Variant I.1 parameters:
-/// `ppmd:<order>:<mem>[:r<0|1|2>]`, defaults order=10, mem=48m, mr_method=0.
 pub(crate) fn parse_freearc_ppmd_params(params: &[String]) -> (u8, u32, u8) {
     let mut order: u8 = 10;
     let mut memory_size: u64 = 48 * 1024 * 1024;
@@ -1805,7 +1746,6 @@ pub(crate) fn parse_freearc_ppmd_params(params: &[String]) -> (u8, u32, u8) {
                 memory_size = sz;
             }
         } else if p.starts_with('c') {
-            // chunk hint
         } else if let Ok(n) = p.parse::<u8>() {
             order = n;
         } else if let Some(sz) = parse_freearc_mem(&p) {
@@ -1817,8 +1757,6 @@ pub(crate) fn parse_freearc_ppmd_params(params: &[String]) -> (u8, u32, u8) {
     (order, mem_u32, mr_method)
 }
 
-/// Decode a raw FreeArc PPMd Variant I.1 stream (parameters from method string:
-/// `ppmd:<order>:<mem>[:r<0|1|2>]`, defaults order=10, mem=48m, mr_method=0).
 fn decompress_freearc_ppmd(
     data: &[u8],
     params: &[String],
@@ -1840,15 +1778,6 @@ fn decompress_freearc_ppmd(
 const MAX_4X4_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Native port of FreeArc's `4x4` multithreaded chunked wrapper (`C_4x4.cpp`).
-///
-/// Format:
-///   - `version: u32 LE` (must be `0`)
-///   - Repeated chunks until EOF:
-///       - `out_size: i32 LE` (`-1` means raw stored chunk)
-///       - `in_size: u32 LE`
-///       - `payload: [u8; in_size]`
-///
-/// Parameter syntax in FreeArc: `4x4[:b<mem>][:t<n>][:i<n>][:c<n>][:r<n>]:<inner_method>`
 fn decompress_4x4_native(
     data: &[u8],
     params: &[String],
@@ -1862,14 +1791,12 @@ fn decompress_4x4_native(
         bail!("Unsupported 4x4 stream version: {version}");
     }
 
-    // Split leading 4x4 options (b..., t..., i..., c..., r...) from the inner method.
     let inner_start = params
         .iter()
         .position(|p| !is_4x4_own_option(p))
         .ok_or_else(|| anyhow!("4x4 method missing inner compressor specification"))?;
     let inner_method = params[inner_start..].join(":");
 
-    // Parse chunk headers into a Vec so chunks can be decompressed in parallel.
     let mut chunks: Vec<(i32, &[u8])> = Vec::new();
     let mut pos = 4usize;
     while pos < data.len() {
@@ -2094,7 +2021,6 @@ pub(crate) fn parse_freearc_lzp_params(
                 smallest_len = n;
             }
         } else if p.ends_with('%') {
-            // min compression ratio hint (encoder-only)
         } else if let Ok(n) = p.parse::<usize>() {
             min_match_len = n;
         } else if let Some(sz) = parse_freearc_mem(&p) {
@@ -2273,16 +2199,6 @@ pub(crate) fn lzp_decode_block(
 }
 
 /// Native port of FreeArc's `C_DisPack.cpp` chunked executable filter.
-///
-/// Format:
-/// - `[chunk_size: u32 LE]` (written once at start of non-empty stream)
-/// - Repeated chunks:
-///   - `tag == 0xC71B3AE1` (`TAG_DATA`): `[len: u32 LE][raw bytes; len]`
-///   - `tag == 0xC71B3AE2` (`TAG_EXE`): `[out_size: u32 LE][in_size: u32 LE][dis_filter payload; in_size]`
-///   - Any other 32-bit word (`(tag ^ TAG_DATA) >= 0x10`): untagged `chunk_size`-byte raw chunk
-///     whose first 4 bytes are `tag.to_le_bytes()`.
-///
-/// Falls back to raw unframed `DispackFilter` if `data` is not `C_DisPack`-framed.
 fn decompress_dispack_native(
     data: &[u8],
     params: &[String],
@@ -2396,7 +2312,6 @@ fn decompress_dispack_native(
     match try_framed() {
         Ok(out) => Ok(out),
         Err(framed_err) => {
-            // Fallback for raw unframed 19-stream DispackFilter payloads.
             if data.len() >= 76 {
                 let mut filter = DispackFilter::new(DispackOptions::default());
                 let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len()));
@@ -2421,7 +2336,6 @@ fn decompress_mm_native(data: &[u8], orig_size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Sanitize an archive entry path to prevent directory traversal (`..` / rooted paths).
 pub(crate) fn sanitize_relative_path(raw: &str) -> Result<std::path::PathBuf> {
     use std::path::{Component, PathBuf};
 
@@ -2465,7 +2379,7 @@ mod tests {
         let mut encoded = vec![1, 2, 8];
         encoded.extend_from_slice(&4u32.to_le_bytes());
         encoded.extend_from_slice(b"RIFF");
-        encoded.push(0); // alignment to 2-byte sample size
+        encoded.push(0);
         encoded.extend_from_slice(&[10, 20, 3, 5, 255, 5]);
 
         let decoded = decompress_mm_native(&encoded, 10).unwrap();
@@ -2538,7 +2452,7 @@ mod tests {
 
     #[test]
     fn freearc_4x4_decodes_stored_and_lzma_chunks() {
-        use lzma_rust2::{CountingWriter, LZMA2Options, LZMAWriter};
+        use lzma_rust2::{LzmaOptions as LZMA2Options, LzmaWriter};
 
         let chunk1 = b"First 4x4 chunk repeated text ".repeat(100);
         let chunk2 = b"Second 4x4 raw stored chunk!";
@@ -2547,19 +2461,17 @@ mod tests {
         {
             let opts = LZMA2Options::with_preset(3);
             let mut w =
-                LZMAWriter::new_no_header(CountingWriter::new(&mut lzma_chunk1), &opts, true)
+                LzmaWriter::new_no_header(&mut lzma_chunk1, &opts, true)
                     .unwrap();
             std::io::Write::write_all(&mut w, &chunk1).unwrap();
             w.finish().unwrap();
         }
 
         let mut stream = Vec::new();
-        stream.extend_from_slice(&0u32.to_le_bytes()); // version 0
-        // Chunk 1: LZMA compressed
+        stream.extend_from_slice(&0u32.to_le_bytes());
         stream.extend_from_slice(&(chunk1.len() as i32).to_le_bytes());
         stream.extend_from_slice(&(lzma_chunk1.len() as u32).to_le_bytes());
         stream.extend_from_slice(&lzma_chunk1);
-        // Chunk 2: stored (-1)
         stream.extend_from_slice(&(-1i32).to_le_bytes());
         stream.extend_from_slice(&(chunk2.len() as u32).to_le_bytes());
         stream.extend_from_slice(chunk2);
@@ -2623,13 +2535,11 @@ mod tests {
             data_shards: 8,
             parity_shards: 2,
             num_stripes: 1,
-            total_data_shards: 5, // ceil(4096 / 1024) == 4
+            total_data_shards: 5,
         };
         let raw = too_many_shards.serialize();
         assert!(FreeArcRecoveryHeader::deserialize(&raw).is_err());
 
-        // Also test repair_freearc_stream rejects a stream whose recovery header has
-        // total_data_shards > ceil(protected_len / shard_size) via FRCT trailer fallback.
         let mut stream_buf = vec![0u8; 4096];
         stream_buf.extend_from_slice(&raw);
         let crc_len = too_many_shards.crc_table_bytes_len();

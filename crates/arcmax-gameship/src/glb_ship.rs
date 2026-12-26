@@ -1,13 +1,3 @@
-//! Lossy Game-Ship `.glb` cooker and compact `GLBS` quantized wire codec.
-//!
-//! Supports two standard glTF 2.0 `.glb` outputs:
-//! 1. **Clean-grid `f32` `.glb`** (`emit_khr_quantization = false`): universal
-//!    glTF 2.0 compatible with every viewer/engine; inside `GLBS` archives only
-//!    the quantized integer residuals are stored (4x–8x smaller than raw LZMA2!).
-//! 2. **`KHR_mesh_quantization` `.glb`** (`emit_khr_quantization = true`): emits
-//!    compact `u16`/`i16`/`i8` quantized buffers directly into the `.glb` with
-//!    `KHR_mesh_quantization` declared and node scale/translation transforms baked.
-
 use arcmax::codec::filters::glb::jpeg_lossless::{decode_jpeg_lossless, encode_jpeg_lossless};
 use arcmax::codec::filters::glb::parse_glb::{parse_glb, AccType, ParsedGlb};
 use arcmax::codec::filters::glb::png_lossless::{decode_png_lossless, encode_png_lossless};
@@ -34,18 +24,12 @@ const IMG_RAW: u8 = 0;
 const IMG_JPEG_LOSSLESS: u8 = 1;
 const IMG_PNG_LOSSLESS: u8 = 2;
 
-/// Summary report returned by [`cook_glb`] and [`pack_glb_ship`].
 #[derive(Debug, Clone)]
 pub struct CookedGlbReport {
-    /// Cooked glTF 2.0 `.glb` bytes (either clean-grid `f32` or `KHR_mesh_quantization`).
     pub glb_bytes: Vec<u8>,
-    /// Compact quantized `GLBS` pre-compression stream (feed to Zstd/LZMA2).
     pub glbs_bytes: Vec<u8>,
-    /// Average Cache Miss Ratio (LRU-32) before Tipsify optimization.
     pub acmr_before: f64,
-    /// Average Cache Miss Ratio (LRU-32) after Tipsify optimization.
     pub acmr_after: f64,
-    /// Quantitative geometric distortion metrics across primary mesh primitive.
     pub metrics: MeshErrorMetrics,
 }
 
@@ -61,11 +45,9 @@ struct ExtractedPrim {
     nrm_f32: Option<Vec<[f32; 3]>>,
     uv_offset: Option<usize>,
     uv_f32: Option<Vec<[f32; 2]>>,
-    other_attrs: Vec<(usize, usize, usize)>, // (bin_offset, bin_len, elem_bytes)
+    other_attrs: Vec<(usize, usize, usize)>,
 }
 
-/// Cook a raw `.glb` file using `opts`, returning BOTH the valid cooked `.glb`
-/// AND the compact `GLBS` quantized wire stream ready for LZMA2/Zstd compression.
 pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport> {
     opts.validate()?;
     let glb = parse_glb(raw_glb)
@@ -81,9 +63,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
     let mut claimed: Vec<(usize, usize)> = Vec::new();
     let prims = extract_primitives(&glb, bin, &mut claimed);
 
-    // Optional texture cooking (when max_texture_dim or texture_quality is set).
-    // For clean-grid mode without resizing, we preserve original bufferViews; when
-    // resizing/re-encoding produces a smaller image, we pad PNGs or rebuild a compact GLB.
     let mut cooked_images: Vec<(usize, usize, Vec<u8>, &'static str)> = Vec::new();
     let mut image_spans: Vec<(usize, usize)> = Vec::new();
     for im in &glb.meta.images {
@@ -112,7 +91,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         }
     }
 
-    // Build GLBS quantized wire payload AND write cooked clean-grid buffers into `out_glb`.
     let mut glbs = Vec::with_capacity(bin.len() / 4 + glb.json_bytes.len() + 256);
     glbs.extend_from_slice(GLBS_MAGIC);
     glbs.push(GLBS_VERSION);
@@ -122,7 +100,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
     let glbs_flags: u8 = if opts.emit_khr_quantization { 0x01 } else { 0x00 };
     glbs.push(glbs_flags);
 
-    // Shell metadata
     glbs.extend_from_slice(&glb.version.to_le_bytes());
     write_varint(&mut glbs, glb.json_bytes.len() as u64);
     glbs.extend_from_slice(glb.json_bytes);
@@ -155,7 +132,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         let (canon_idxs, perm) = canonical_vertex_order(&opt_indices, pr.nverts);
         let nverts = pr.nverts;
 
-        // Reorder attributes into canonical order.
         let pos_orig_canon: Vec<[f32; 3]> = perm.iter().map(|&v| pr.pos_f32[v as usize]).collect();
         let nrm_orig_canon: Option<Vec<[f32; 3]>> = pr
             .nrm_f32
@@ -166,11 +142,9 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             .as_ref()
             .map(|u| perm.iter().map(|&v| u[v as usize]).collect());
 
-        // Quantize POSITION + integer parallelogram prediction.
         let (pos_min, pos_span, pos_q) = quantize_aabb_vec3(&pos_orig_canon, opts.pos_bits);
         let pos_deq = dequantize_aabb_vec3(pos_min, pos_span, opts.pos_bits, &pos_q);
 
-        // Quantize / Recompute NORMAL.
         let (nrm_deq, nrm_payload) = match (&nrm_orig_canon, opts.normal_mode) {
             (Some(orig_n), GlbShipNormalMode::Oct8) => {
                 let q: Vec<[i16; 2]> = orig_n.iter().map(|&n| oct_encode_normal(n, 8)).collect();
@@ -195,11 +169,11 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             }
             (Some(_), GlbShipNormalMode::RecomputeArea) => {
                 let deq = recompute_vertex_normals(&pos_deq, &canon_idxs, false);
-                (Some(deq), Vec::new()) // 0 bytes stored!
+                (Some(deq), Vec::new())
             }
             (Some(_), GlbShipNormalMode::RecomputeAngle) => {
                 let deq = recompute_vertex_normals(&pos_deq, &canon_idxs, true);
-                (Some(deq), Vec::new()) // 0 bytes stored!
+                (Some(deq), Vec::new())
             }
             (Some(orig_n), GlbShipNormalMode::KeepExact) => {
                 let mut raw = Vec::with_capacity(nverts * 12);
@@ -213,7 +187,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             (None, _) => (None, Vec::new()),
         };
 
-        // Quantize TEXCOORD_0.
         let (uv_min, uv_span, uv_deq, uv_payload) = if let Some(ref orig_uv) = uv_orig_canon {
             let (umin, uspan, uq) = quantize_aabb_vec2(orig_uv, opts.uv_bits);
             let deq = dequantize_aabb_vec2(umin, uspan, opts.uv_bits, &uq);
@@ -237,7 +210,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             recorded_metrics = true;
         }
 
-        // Write cooked clean-grid buffers into `out_glb`.
         let idx_dst = &mut bin_mut[pr.idx_offset..pr.idx_offset + pr.idx_len];
         if pr.idx_is_u32 {
             for (k, &ci) in canon_idxs.iter().enumerate() {
@@ -270,7 +242,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
                 }
             }
         }
-        // Reorder any additional primitive attributes (e.g. TANGENT, COLOR_0, JOINTS_0, WEIGHTS_0)
         let mut other_payloads = Vec::with_capacity(pr.other_attrs.len());
         for &(off, len, eb) in &pr.other_attrs {
             let src = &bin[off..off + len];
@@ -284,7 +255,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             other_payloads.push((off, reordered));
         }
 
-        // Write primitive record into GLBS stream.
         write_varint(&mut glbs, pr.idx_offset as u64);
         glbs.push(if pr.idx_is_u32 { 1 } else { 0 });
         write_varint(&mut glbs, canon_idxs.len() as u64);
@@ -296,7 +266,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         write_varint(&mut glbs, idx_vdata.len() as u64);
         glbs.extend_from_slice(&idx_vdata);
 
-        // POSITION quantized parallelogram stream
         write_varint(&mut glbs, pr.pos_offset as u64);
         for c in 0..3 {
             glbs.extend_from_slice(&pos_min[c].to_le_bytes());
@@ -308,7 +277,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         write_varint(&mut glbs, pos_payload.len() as u64);
         glbs.extend_from_slice(&pos_payload);
 
-        // NORMAL quantized stream
         if let Some(noff) = pr.nrm_offset {
             glbs.push(1);
             write_varint(&mut glbs, noff as u64);
@@ -318,7 +286,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             glbs.push(0);
         }
 
-        // TEXCOORD_0 quantized stream
         if let Some(uoff) = pr.uv_offset {
             glbs.push(1);
             write_varint(&mut glbs, uoff as u64);
@@ -332,7 +299,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             glbs.push(0);
         }
 
-        // Other reordered primitive attributes
         write_varint(&mut glbs, other_payloads.len() as u64);
         for (off, data) in other_payloads {
             write_varint(&mut glbs, off as u64);
@@ -351,7 +317,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         });
     }
 
-    // Raw unclaimed BIN gaps.
     claimed.sort_unstable();
     let mut gaps: Vec<(usize, usize)> = Vec::new();
     let mut cur = 0usize;
@@ -371,7 +336,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         glbs.extend_from_slice(&bin[off..off + len]);
     }
 
-    // Embedded images (with lossless JPEG DCT transcode / PNG YCoCg-R unwrap or cooked textures).
     write_varint(&mut glbs, image_spans.len() as u64);
     for &(off, len) in &image_spans {
         let cooked_override = cooked_images
@@ -379,12 +343,9 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
             .find(|(co, _, _, _)| *co == off)
             .map(|(_, _, bytes, _)| bytes.as_slice());
 
-        // If cooked texture fits inside original span (or when emitting fresh KHR GLB),
-        // store cooked bytes; otherwise encode original image losslessly via JLO1/PLO1.
         let raw_img = &bin[off..off + len];
         let src_img = match cooked_override {
             Some(c) if c.len() <= len => {
-                // Write cooked bytes into clean-grid out_glb bufferView (zero-padded tail)
                 bin_mut[off..off + c.len()].copy_from_slice(c);
                 for b in &mut bin_mut[off + c.len()..off + len] {
                     *b = 0;
@@ -418,7 +379,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
         glbs.extend_from_slice(src_img);
     }
 
-    // Optional `KHR_mesh_quantization` GLB emission (compact unpacked `.glb` with u16/i8 buffers!).
     let final_glb = if opts.emit_khr_quantization && !cooked_prims.is_empty() {
         build_khr_quantized_glb(&cooked_prims, &image_spans, &cooked_images, bin, opts.pos_bits)
     } else {
@@ -434,7 +394,6 @@ pub fn cook_glb(raw_glb: &[u8], opts: GlbShipOptions) -> Result<CookedGlbReport>
     })
 }
 
-/// Decode a `GLBS` v1 quantized wire stream back to its exact cooked glTF 2.0 `.glb` bytes.
 pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let magic = read_slice(input, &mut pos, 4)?;
@@ -490,7 +449,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
             }
         }
 
-        // POSITION
         let pos_offset = read_varint(input, &mut pos)? as usize;
         let mut pos_min = [0.0f32; 3];
         let mut pos_span = [1.0f32; 3];
@@ -510,7 +468,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
             }
         }
 
-        // NORMAL
         let has_nrm = read_u8(input, &mut pos)? != 0;
         let mut decoded_nrm: Option<Vec<[f32; 3]>> = None;
         if has_nrm {
@@ -560,7 +517,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
             }
         }
 
-        // TEXCOORD_0
         let has_uv = read_u8(input, &mut pos)? != 0;
         let mut decoded_uv: Option<Vec<[f32; 2]>> = None;
         if has_uv {
@@ -607,7 +563,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    // Raw gaps
     let n_gaps = read_varint(input, &mut pos)? as usize;
     for _ in 0..n_gaps {
         let off = read_varint(input, &mut pos)? as usize;
@@ -616,7 +571,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
         bin_buf[off..off + len].copy_from_slice(data);
     }
 
-    // Images
     let n_imgs = read_varint(input, &mut pos)? as usize;
     let mut khr_img_spans: Vec<(usize, usize)> = Vec::new();
     let mut khr_cooked_imgs: Vec<(usize, usize, Vec<u8>, &'static str)> = Vec::new();
@@ -685,7 +639,6 @@ pub fn decode_glbs(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Compress a `.glb` via `cook_glb` + `GLBS` + any ArcMax backend [`Method`] (e.g. `lzma2:9:d64m` or `zstd:22`).
 pub fn compress_glb_ship(
     raw_glb: &[u8],
     opts: GlbShipOptions,
@@ -698,15 +651,12 @@ pub fn compress_glb_ship(
     Ok((compressed, report))
 }
 
-/// Decompress a `compress_glb_ship` stream back into its cooked `.glb` bytes.
 pub fn decompress_glb_ship(compressed: &[u8]) -> Result<Vec<u8>> {
     let mut pipeline = CodecPipeline::new(Method::Store);
     let mut glbs = Vec::new();
     pipeline.decompress(compressed, &mut glbs)?;
     decode_glbs(&glbs)
 }
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn overlaps(claimed: &[(usize, usize)], s: usize, e: usize) -> bool {
     claimed.iter().any(|&(cs, ce)| s < ce && e > cs)
@@ -763,7 +713,6 @@ fn extract_primitives(
 
             let mut local_claims = vec![(idx_offset, idx_offset + idx_len), (pos_offset, pos_offset + pos_len)];
 
-            // Read indices
             let mut indices = Vec::with_capacity(idx_acc.count);
             if idx_is_u32 {
                 for k in 0..idx_acc.count {
@@ -777,7 +726,6 @@ fn extract_primitives(
                 }
             }
 
-            // Read positions
             let mut pos_f32 = Vec::with_capacity(nverts);
             for i in 0..nverts {
                 let o = pos_offset + i * 12;
@@ -1053,7 +1001,6 @@ fn decode_oct_planes(payload: &[u8], n: usize, nbytes: usize) -> Result<Vec<[i16
     Ok(out)
 }
 
-/// Compact FIFO-64 index encoder (identical wire design to GLBF v2 `IDX_FIFO64`).
 pub(crate) fn encode_indices_compact(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
     let ntris = canon_idxs.len() / 3;
     let mut codes = Vec::with_capacity(ntris + ntris / 2);
@@ -1236,8 +1183,6 @@ pub(crate) fn decode_indices_compact(
     Ok(out)
 }
 
-/// Emit a compact glTF 2.0 `.glb` using `KHR_mesh_quantization` (`u16` positions
-/// with node translation/scale, `i8` normalized normals, `u16` normalized UVs).
 fn build_khr_quantized_glb<T>(
     prims: &[T],
     image_spans: &[(usize, usize)],
@@ -1286,7 +1231,6 @@ where
             pr.indices().len()
         ));
 
-        // POSITION: UNSIGNED_SHORT (5123), 4-byte padded stride=8 (vec3 u16 + 2B pad per spec)
         pad4(&mut bin);
         let pos_off = bin.len();
         let mut pmin = [u16::MAX; 3];
@@ -1297,7 +1241,7 @@ where
                 pmax[c] = pmax[c].max(q[c]);
                 bin.extend_from_slice(&q[c].to_le_bytes());
             }
-            bin.extend_from_slice(&0u16.to_le_bytes()); // 4-byte element alignment per glTF spec
+            bin.extend_from_slice(&0u16.to_le_bytes());
         }
         let pos_len = bin.len() - pos_off;
         let pos_bv = bvs.len();
@@ -1314,7 +1258,6 @@ where
 
         let mut attr_fields = vec![format!("\"POSITION\":{pos_acc}")];
 
-        // NORMAL: BYTE (5120) normalized, stride=4
         if let Some(nrms) = pr.nrm_f32() {
             pad4(&mut bin);
             let n_off = bin.len();
@@ -1337,7 +1280,6 @@ where
             attr_fields.push(format!("\"NORMAL\":{n_acc}"));
         }
 
-        // TEXCOORD_0: UNSIGNED_SHORT (5123) normalized (or f32 if UVs outside [0,1])
         if let Some(uvs) = pr.uv_f32() {
             let in_unit = uvs
                 .iter()
@@ -1468,7 +1410,6 @@ trait KhrPrimView {
     fn uv_f32(&self) -> Option<&[[f32; 2]]>;
 }
 
-// Implement KhrPrimView for the local struct inside cook_glb via a small module-level struct.
 struct KhrCookedPrim {
     indices: Vec<u32>,
     idx_is_u32: bool,

@@ -1,12 +1,3 @@
-//! Encryption codec — AES-128/192/256, Blowfish-448, Twofish-128/192/256, and
-//! Serpent-128/192/256 wrappers in CTR and CFB modes.
-//!
-//! Framing: the compressed output is raw ciphertext. Salt and IV are stored
-//! separately in the archive's method string (`EncryptionOptions`). When
-//! compressing, if `options.salt` or `options.iv` are empty the codec generates
-//! random values and stores them in `self.options` so the caller can retrieve
-//! them afterwards to embed in the archive header.
-
 use std::fmt;
 use std::io::{self, Read, Write};
 
@@ -24,12 +15,8 @@ use crate::codec::traits::{Codec, CodecCapabilities, CodecReport, Direction, Mem
 use crate::crypto::{CipherAlgorithm, CipherMode, EncryptionOptions};
 use crate::error::{ArcError, Result};
 
-/// Bounded streaming buffer size (64 KiB).
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 
-/// A codec that encrypts/decrypts using the cipher described by `EncryptionOptions`.
-///
-/// The password is passed at construction; it is never stored in the archive.
 pub struct EncryptionCodec {
     options: EncryptionOptions,
     password: Vec<u8>,
@@ -49,26 +36,19 @@ impl EncryptionCodec {
         Self { options, password }
     }
 
-    /// After `compress()`, these options contain the generated salt and IV.
-    /// Embed them in the archive method string so `decompress()` can recover them.
     pub fn options(&self) -> &EncryptionOptions {
         &self.options
     }
 
-    /// Mutable access to the underlying `EncryptionOptions`.
     pub fn options_mut(&mut self) -> &mut EncryptionOptions {
         &mut self.options
     }
 
-    /// Return a copy of this codec configured with a specific IV (useful for
-    /// per-chunk IV derivation in parallel/blocked pipelines).
     pub fn with_iv(mut self, iv: Vec<u8>) -> Self {
         self.options.iv = iv;
         self
     }
 
-    /// Derive a per-chunk IV by XORing `chunk_idx.to_le_bytes()` into the first
-    /// 8 bytes of `base_iv`.
     pub fn derive_chunk_iv(base_iv: &[u8], chunk_idx: u64) -> Vec<u8> {
         let mut iv = base_iv.to_vec();
         let idx_bytes = chunk_idx.to_le_bytes();
@@ -86,7 +66,6 @@ impl EncryptionCodec {
         self.options.cipher.iv_len()
     }
 
-    /// Populate empty `salt` (32 bytes) and/or empty `iv` (`iv_len` bytes) using a CSPRNG.
     pub fn ensure_salt_and_iv(&mut self) {
         if self.options.salt.is_empty() {
             let mut salt = vec![0u8; 32];
@@ -512,7 +491,6 @@ mod tests {
             CipherAlgorithm::Serpent192,
             CipherAlgorithm::Serpent256,
         ];
-        // Larger than STREAM_BUF_SIZE (64 KiB) and unaligned to 16-byte blocks
         let plaintext: Vec<u8> = (0..70_003).map(|i| (i % 251) as u8).collect();
 
         for cipher in ciphers {
@@ -521,7 +499,7 @@ mod tests {
                     cipher,
                     mode,
                     kdf: crate::crypto::KdfAlgorithm::Pbkdf2,
-                    iterations: 10, // fast for unit tests
+                    iterations: 10,
                     ..EncryptionOptions::default()
                 };
                 let mut enc = EncryptionCodec::new(opts, b"test-password".to_vec());
@@ -529,7 +507,7 @@ mod tests {
                 let mut reader = TinyChunkReader {
                     data: &plaintext,
                     pos: 0,
-                    chunk_len: 137, // awkward partial-block reads
+                    chunk_len: 137,
                 };
                 let report = enc.compress(&mut reader, &mut ct).unwrap();
                 assert_eq!(report.bytes_in, plaintext.len() as u64);

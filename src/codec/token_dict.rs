@@ -1,33 +1,3 @@
-//! JSON/XML token-dictionary pre-compressor.
-//!
-//! JSON and XML are repetition-heavy at the *token* level: property names,
-//! element names, namespace prefixes, and attribute names repeat thousands of
-//! times. PPMd/LZMA model them well but still pay several context bits per
-//! occurrence. This filter replaces the top-255 highest-frequency word tokens
-//! with 2-byte escape sequences, reducing entropy for the downstream coder.
-//!
-//! ## What counts as a token?
-//!
-//! Any maximal sequence of *word characters* (`A-Za-z0-9_:.-`) that is at
-//! least 4 bytes long. This captures JSON property names (the quotes are
-//! non-word chars and stay in place), XML element names, attribute names,
-//! namespace prefixes, and MIME-type strings.
-//!
-//! ## Wire format (output of `compress`)
-//!
-//! ```text
-//! [magic: b"TKND"][version: u8 = 1]
-//! [dict_len: u8]  — number of dictionary entries (0..=255)
-//! For each entry (in order, index = position):
-//!   [entry_len: u8][entry_bytes: entry_len bytes]
-//! [body: input bytes with substitutions applied]
-//! ```
-//!
-//! In the body:
-//! * `0xFE N` where `N < dict_len` → token at index N
-//! * `0xFE 0xFF`                   → literal byte `0xFE`
-//! * any other byte                → unchanged
-
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
@@ -38,9 +8,7 @@ const MAGIC: &[u8; 4] = b"TKND";
 const VERSION: u8 = 1;
 const ESCAPE: u8 = 0xFE;
 const ESCAPE_SELF: u8 = 0xFF;
-/// Minimum word length to be eligible for the dictionary.
 const MIN_TOKEN_LEN: usize = 4;
-/// Maximum number of dictionary entries.
 const MAX_DICT_ENTRIES: usize = 255;
 
 pub struct TokenDictCodec;
@@ -124,15 +92,11 @@ impl Codec for TokenDictCodec {
     }
 }
 
-// --- helpers -----------------------------------------------------------------
-
 #[inline]
 fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.' || b == b'-'
 }
 
-/// Build a dictionary of the top tokens ranked by `(freq - 1) * len`,
-/// which estimates the bytes saved by substituting each token.
 fn build_dict(input: &[u8]) -> Vec<Vec<u8>> {
     let mut freq: HashMap<&[u8], usize> = HashMap::new();
     let mut i = 0;
@@ -155,16 +119,12 @@ fn build_dict(input: &[u8]) -> Vec<Vec<u8>> {
         .into_iter()
         .filter(|&(_, f)| f >= 2)
         .map(|(w, f)| {
-            // Each substitution saves (word_len - 2) bytes; first occurrence
-            // adds overhead (word_len + 1 bytes in the header), so net savings
-            // only materialise at frequency >= 2.
             let saving = (f - 1) * w.len().saturating_sub(2);
             (w, saving)
         })
         .filter(|&(_, s)| s > 0)
         .collect();
 
-    // Sort by savings descending; break ties by token (deterministic output).
     scored.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
     scored
@@ -187,12 +147,10 @@ fn encode_body(input: &[u8], dict: &[Vec<u8>]) -> Vec<u8> {
     while i < input.len() {
         let b = input[i];
         if b == ESCAPE {
-            // Escape the escape byte.
             out.push(ESCAPE);
             out.push(ESCAPE_SELF);
             i += 1;
         } else if is_word_char(b) {
-            // Find the extent of this word token.
             let start = i;
             while i < input.len() && is_word_char(input[i]) {
                 i += 1;

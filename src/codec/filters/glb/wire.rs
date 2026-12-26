@@ -1,12 +1,6 @@
-//! Wire format constants, options, bit-exact IEEE-754 helpers, byte-plane
-//! packing, deterministic normal math, and fast open-addressing edge map
-//! shared by both the GLB encoder and decoder.
-
 use std::io::Read;
 
 use crate::error::{ArcError, Result};
-
-// ── Stream & Region Tags ──────────────────────────────────────────────────────
 
 pub const GLBF_MAGIC: &[u8; 4] = b"GLBF";
 pub const GLBF_VERSION_V1: u8 = 1;
@@ -47,55 +41,32 @@ pub const COMP_U16: u16 = 5123;
 pub const COMP_U32: u16 = 5125;
 pub const COMP_F32: u16 = 5126;
 
-// Hard safety caps against malformed / adversarial inputs in SFX stubs.
-pub const MAX_GLB_ORIG_LEN: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MAX_GLB_ORIG_LEN: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_BIN_LEN: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_VERTICES: usize = 64_000_000;
 pub const MAX_INDICES: usize = 256_000_000;
 pub const MAX_REGIONS: usize = 1_000_000;
 pub const MAX_ATTRS_PER_PRIM: usize = 64;
 
-// ── Options ───────────────────────────────────────────────────────────────────
-
-/// Normal prediction policy for the GLB filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlbNormalMode {
-    /// Automatically probe area/angle/unit face-normal prediction against
-    /// raw/palette/delta and pick the lowest-entropy transform per primitive.
     #[default]
     Auto,
-    /// Disable face-normal prediction (faster encode, still uses parallelogram/delta/palette).
     Off,
 }
 
-/// Embedded image handling policy for the lossless GLB filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GlbImageMode {
-    /// Automatically apply bit-exact JPEG DCT entropy transcoding (and pixel-exact
-    /// canonical PNG unwrapping when `reorder` is enabled).
     #[default]
     Lossless,
-    /// Pass embedded PNG/JPEG blobs through verbatim (faster, GLBF v1 behavior).
     Raw,
 }
 
-/// Configuration for [`crate::codec::filters::glb::GlbFilter`] / [`crate::codec::filters::glb::GlbCodec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlbOptions {
-    /// When `false` (default), output is **100% bit-exact lossless** (every byte
-    /// of the original `.glb` is restored identically, passing BLAKE3/CRC-32).
-    ///
-    /// When `true` (`glb:reorder`), triangle-indexed primitives are canonicalized
-    /// into triangle-discovery vertex order, eliminating the vertex permutation
-    /// stream (~1.8–2.0 MB saved per scrambled 750K-vertex mesh) and enabling
-    /// pixel-exact canonical PNG unwrapping while keeping 100% valid,
-    /// identical-geometry glTF 2.0 files.
     pub reorder: bool,
-    /// Face-normal prediction policy.
     pub normal_mode: GlbNormalMode,
-    /// Embedded image transform policy (`Lossless` by default).
     pub image_mode: GlbImageMode,
-    /// Fast mode: skips palette/angle/image probes for maximum encode throughput.
     pub fast: bool,
 }
 
@@ -110,19 +81,12 @@ impl Default for GlbOptions {
     }
 }
 
-// ── Bijective IEEE-754 <-> Ordered u32 & ZigZag ───────────────────────────────
-
-/// Bijectively map any IEEE-754 `f32` bit pattern to a monotonically ordered `u32`.
-///
-/// Preserves all `2^32` bit patterns identically (including `-0.0`, `+0.0`,
-/// subnormals, `±Inf`, and every NaN payload).
 #[inline]
 pub fn f32_to_ord(bits: u32) -> u32 {
     let mask = ((bits as i32) >> 31) as u32;
     bits ^ (mask | 0x8000_0000)
 }
 
-/// Exact inverse of [`f32_to_ord`].
 #[inline]
 pub fn ord_to_f32(ord: u32) -> u32 {
     let mask = (ord >> 31).wrapping_sub(1) | 0x8000_0000;
@@ -159,8 +123,6 @@ pub fn zigzag_decode_i8(z: u8) -> i8 {
     ((z >> 1) as i8) ^ -((z & 1) as i8)
 }
 
-/// Sanitize a predicted `f32` so non-finite results deterministically fall back
-/// to `0.0f32` on both encoder and decoder.
 #[inline]
 pub fn pred_f32_ord(v: f32) -> u32 {
     if v.is_finite() {
@@ -169,8 +131,6 @@ pub fn pred_f32_ord(v: f32) -> u32 {
         f32_to_ord(0.0f32.to_bits())
     }
 }
-
-// ── Varint I/O (LEB128 u64) ───────────────────────────────────────────────────
 
 #[inline]
 pub fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -254,9 +214,6 @@ pub fn component_size(comp_type: u16) -> Option<usize> {
     }
 }
 
-// ── Byte-Plane Transpose / Untranspose ────────────────────────────────────────
-
-/// Pack `vals` into `nbytes` (1..=4) byte planes ordered MSB-first (`p_{n-1}..p_0`).
 pub fn pack_u32_planes(vals: &[u32], nbytes: usize, out: &mut Vec<u8>) {
     debug_assert!((1..=4).contains(&nbytes));
     let n = vals.len();
@@ -269,7 +226,6 @@ pub fn pack_u32_planes(vals: &[u32], nbytes: usize, out: &mut Vec<u8>) {
     }
 }
 
-/// Unpack `nbytes` (1..=4) MSB-first byte planes into `count` `u32` values.
 pub fn unpack_u32_planes(
     input: &[u8],
     pos: &mut usize,
@@ -296,8 +252,6 @@ pub fn unpack_u32_planes(
     Ok(())
 }
 
-/// Pack `count` elements of `elem_bytes` width into `elem_bytes` byte planes
-/// (byte `elem_bytes - 1` down to `0`).
 pub fn pack_byte_planes(raw: &[u8], elem_bytes: usize, out: &mut Vec<u8>) {
     let n = raw.len() / elem_bytes;
     out.reserve(n * elem_bytes);
@@ -310,7 +264,6 @@ pub fn pack_byte_planes(raw: &[u8], elem_bytes: usize, out: &mut Vec<u8>) {
     }
 }
 
-/// Unpack `elem_bytes` byte planes (stored `elem_bytes - 1` down to `0`) into `out`.
 pub fn unpack_byte_planes(
     input: &[u8],
     pos: &mut usize,
@@ -337,10 +290,6 @@ pub fn unpack_byte_planes(
     Ok(())
 }
 
-// ── Deterministic Cross-Platform Face-Normal Predictor ────────────────────────
-
-/// Pure-Rust deterministic `acos(x)` polynomial using only IEEE-754 `+ - * / sqrt`.
-/// Guarantees bit-identical output across Windows/Linux/macOS and x86/ARM.
 #[inline]
 pub fn acos_deterministic(x: f64) -> f64 {
     let xc = if x < -1.0 {
@@ -364,11 +313,6 @@ pub fn acos_deterministic(x: f64) -> f64 {
     }
 }
 
-/// Compute vertex normals in canonical vertex order from decoded canonical
-/// `POSITION` (`f32` bit patterns `[x, y, z]`) and canonical triangle indices.
-///
-/// Uses strict IEEE-754 `f64` arithmetic (no FMA contraction) so encoder and
-/// decoder produce identical `f32` bit patterns on every CPU/OS.
 pub fn compute_face_normals(
     pos_canon: &[[u32; 3]],
     canon_idxs: &[u32],
@@ -495,10 +439,6 @@ pub fn compute_face_normals(
     out
 }
 
-// ── Fast Deterministic Open-Addressing Directed-Edge Map ──────────────────────
-
-/// Maps directed half-edge `(a, b) -> opposite vertex c` in O(1) with zero
-/// `RandomState` overhead and deterministic overwrite semantics.
 pub struct EdgeOppMap {
     keys: Vec<u64>,
     vals: Vec<u32>,
@@ -599,14 +539,6 @@ impl EdgeOppMap {
     }
 }
 
-/// Compute parallelogram prediction plan `(pred_kind, a, b, c)` for each
-/// canonical vertex `v in 0..nref` by traversing `canon_idxs` in triangle order.
-///
-/// Wait: since parallelogram uses the *exact* same rule on both encoder and
-/// decoder, storing a lightweight helper that produces the per-vertex
-/// predictor triplet `(a, b, c)` (using `u32::MAX` sentinel for missing refs)
-/// lets us run the exact same topology walk once per primitive and reuse it
-/// across `POSITION`, `TEXCOORD_*`, `TANGENT`, `COLOR_*`!
 pub struct ParallelogramStep {
     pub a: u32,
     pub b: u32,
@@ -674,7 +606,6 @@ pub fn build_parallelogram_plan(canon_idxs: &[u32], nref: usize) -> Vec<Parallel
     plan
 }
 
-/// Helper to read all bytes from a `Read` source safely.
 pub fn read_all_bytes(r: &mut dyn Read) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     r.read_to_end(&mut buf)?;

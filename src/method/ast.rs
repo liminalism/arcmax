@@ -1,11 +1,13 @@
 use std::fmt;
 
 use crate::codec::brotli::BrotliOptions;
+use crate::codec::bwt::BwtOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions, FloatXorOptions,
-    GlbImageMode, GlbNormalMode, GlbOptions, LpcOptions, RawBayerOptions, RowFilterOptions,
+    GlbImageMode, GlbNormalMode, GlbOptions, JxlOptions, LpcOptions, RawBayerOptions, RowFilterOptions,
 };
+use crate::codec::filters::FotOptions;
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
@@ -35,12 +37,15 @@ pub enum Method {
     Rep(RepOptions),
     Srep(SrepConfig),
     Grzip(GrzipOptions),
+    Bwt(BwtOptions),
     Lzp(LzpOptions),
     Dict(DictOptions),
     Mm(MmOptions),
     Tta(TtaOptions),
     Delta(DeltaOptions),
     BcjX86(BcjX86Options),
+    Bcj2,
+    Jxl(JxlOptions),
     BcjArm64(BcjArm64Options),
     Amxf(AmxfOptions),
     Dispack(DispackOptions),
@@ -49,21 +54,14 @@ pub enum Method {
     Encryption(EncryptionOptions),
     Blocked(BlockedOptions),
     Pipeline(Vec<Method>),
-    /// OOXML/ODF ZIP unwrapper: strips deflate layer for better PPMd/LZMA compression.
     Ooxml,
-    /// JSON/XML token-dictionary pre-compressor.
     TokenDict,
-    /// SQL INSERT row-template pre-compressor.
     SqlTemplate,
-    /// Float XOR-difference predictor (f32/f64 scientific data).
     FloatXor(FloatXorOptions),
-    /// LPC audio predictor (16-bit LE PCM).
     Lpc(LpcOptions),
-    /// glTF 2.0 binary (`.glb`) topology-aware mesh & attribute pre-compression filter.
     Glb(GlbOptions),
-    /// Sentinel for the archive writer: resolve the best method per-file at
-    /// write time via the filetype router. Never stored in a block header.
-    Auto,
+    Fot(FotOptions),
+    Adaptive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +140,7 @@ impl fmt::Display for Method {
             Method::Rep(_) => f.write_str("rep"),
             Method::Srep(_) => f.write_str("srep"),
             Method::Grzip(options) => write!(f, "grzip:{}", options.mode),
+            Method::Bwt(options) => write!(f, "bwt:b{}", options.block_size),
             Method::Lzp(options) => {
                 write!(f, "lzp:m{}:h{}", options.min_match, options.hash_size_log)
             }
@@ -198,6 +197,8 @@ impl fmt::Display for Method {
             }
             Method::Delta(options) => write!(f, "delta:{}", options.stride),
             Method::BcjX86(_) => f.write_str("exe"),
+            Method::Bcj2 => f.write_str("bcj2"),
+            Method::Jxl(options) => write!(f, "jxl:e{}", options.effort),
             Method::BcjArm64(opts) => {
                 if opts.start_offset == 0 {
                     f.write_str("arm64")
@@ -289,6 +290,7 @@ impl fmt::Display for Method {
                 opts.stride
             ),
             Method::Lpc(opts) => write!(f, "lpc:{}", opts.max_order),
+            Method::Fot(opts) => opts.fmt(f),
             Method::Glb(opts) => {
                 f.write_str("glb")?;
                 if opts.reorder {
@@ -305,20 +307,15 @@ impl fmt::Display for Method {
                 }
                 Ok(())
             }
-            Method::Auto => f.write_str("auto"),
+            Method::Adaptive => f.write_str("adaptive"),
         }
     }
 }
 
 impl Method {
-    /// Return the static performance and resource profile for this method.
-    ///
-    /// For [`Method::Pipeline`], capabilities are composed sequentially
-    /// (speed = bottleneck, memory = sum, ratio = product).
     pub fn capabilities(&self) -> crate::codec::traits::CodecCapabilities {
-        use crate::codec::traits::CodecCapabilities;
+        use crate::codec::traits::{Codec, CodecCapabilities};
 
-        // Convenience macro to reduce repetition.
         macro_rules! cap {
             (comp=$c:expr, decomp=$d:expr, ratio=$r:expr, min=$m:expr, mem=$mem:expr, par=$p:expr) => {
                 CodecCapabilities {
@@ -342,7 +339,6 @@ impl Method {
                 par = true
             ),
 
-            // ── LZ-family ────────────────────────────────────────────────────
             Method::Lz4(_) => cap!(
                 comp = 500,
                 decomp = 2_000,
@@ -430,7 +426,6 @@ impl Method {
                 par = false
             ),
 
-            // ── Statistical / BWT ────────────────────────────────────────────
             Method::Ppmd(o) => {
                 let mem_mib = o.memory_size / (1024 * 1024);
                 cap!(
@@ -458,6 +453,7 @@ impl Method {
                 mem = 64,
                 par = true
             ),
+            Method::Bwt(o) => crate::codec::BwtCodec::new(*o).capabilities(),
             Method::Tornado(_) => cap!(
                 comp = 150,
                 decomp = 400,
@@ -467,7 +463,6 @@ impl Method {
                 par = false
             ),
 
-            // ── Pre-processors (no compression alone) ───────────────────────
             Method::Srep(_) => cap!(
                 comp = 200,
                 decomp = 600,
@@ -509,7 +504,6 @@ impl Method {
                 par = false
             ),
 
-            // ── Byte-level filters ───────────────────────────────────────────
             Method::Delta(_) => cap!(
                 comp = 5_000,
                 decomp = 5_000,
@@ -524,6 +518,22 @@ impl Method {
                 ratio = 100,
                 min = 0,
                 mem = 1,
+                par = true
+            ),
+            Method::Jxl(_) => cap!(
+                comp = 3,
+                decomp = 20,
+                ratio = 80,
+                min = 512,
+                mem = 512,
+                par = true
+            ),
+            Method::Bcj2 => cap!(
+                comp = 150,
+                decomp = 250,
+                ratio = 95,
+                min = 4096,
+                mem = 128,
                 par = true
             ),
             Method::Dispack(_) => cap!(
@@ -567,7 +577,6 @@ impl Method {
                 par = true
             ),
 
-            // ── Format-aware pre-compressors ─────────────────────────────────
             Method::Ooxml => cap!(
                 comp = 200,
                 decomp = 200,
@@ -593,8 +602,6 @@ impl Method {
                 par = false
             ),
 
-            // ── Encryption ───────────────────────────────────────────────────
-            // AES-NI path reaches several GB/s; 5 GB/s is conservative.
             Method::Encryption(_) => cap!(
                 comp = 5_000,
                 decomp = 5_000,
@@ -604,7 +611,6 @@ impl Method {
                 par = false
             ),
 
-            // ── Pipeline ─────────────────────────────────────────────────────
             Method::Pipeline(stages) => stages
                 .iter()
                 .fold(None::<CodecCapabilities>, |acc, stage| {
@@ -616,7 +622,7 @@ impl Method {
                 })
                 .unwrap_or_default(),
 
-            // ── Blocked / Auto / AMXF / ARM64 / GLB ──────────────────────────
+            Method::Fot(opts) => opts.capabilities(),
             Method::Glb(_) => cap!(
                 comp = 80,
                 decomp = 300,
@@ -642,7 +648,7 @@ impl Method {
                 parallelizable: false,
             },
             Method::Blocked(opts) => opts.inner.capabilities(),
-            Method::Auto => CodecCapabilities::default(),
+            Method::Adaptive => CodecCapabilities::default(),
         }
     }
 }

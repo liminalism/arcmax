@@ -1,5 +1,3 @@
-//! In-memory sliding dictionary matcher for SREP `-m0`.
-//!
 //! This is the first safe scalar port of `compress_inmem.cpp`: it keeps a
 //! bounded ring dictionary of already emitted bytes, maps rolling hashes to
 //! logical offsets, verifies candidate bytes before recording a match, and
@@ -35,11 +33,6 @@ impl<'a> RingWindow<'a> {
     }
 }
 
-/// Fixed-size logical ring dictionary.
-///
-/// `logical_start` is the absolute offset represented by `buf[0]` when the
-/// ring has not wrapped. After wrap, `physical_index` maps absolute positions
-/// through `write_pos`.
 #[derive(Debug, Clone)]
 pub struct RingDict {
     buf: Vec<u8>,
@@ -230,7 +223,6 @@ impl InMemDeduplicator {
         Ok(matches)
     }
 
-    /// Commit the current block into the dictionary after it has been encoded.
     pub fn commit_block(&mut self, block_start: u64, block: &[u8], prepared: &PreparedBlock) {
         for entry in &prepared.entries {
             let logical = block_start + entry.offset as u64;

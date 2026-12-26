@@ -1,59 +1,12 @@
-//! Real-corpus text compression benchmark.
-//!
-//! Compares all codecs that are known to perform well on structured text
-//! against real XML corpora (CBETA TEI P5, Buddhist canonical texts):
-//!
-//! - **B10 folder** (~4.6 MiB, 22 files): quick per-codec quality check.
-//! - **Full CBETA** (~3+ GiB, 4990 files): validates SREP's long-range
-//!   deduplication benefit — PPMd/BSC context windows (~32-64 MiB) cannot
-//!   see cross-file repetitions at 3 GiB scale; SREP can.
-//!
-//! This test is marked `#[ignore]` so it does not run in normal `cargo test`.
-//! **Always build in release mode** — codec timings in debug are 10-50× slower
-//! and compression ratios can differ due to algorithm timeouts/truncation.
-//! Run explicitly:
-//!
-//! ```sh
-//! # Quick B10 benchmark (default build):
-//! cargo test --release --test codec_bench_text -- --include-ignored --nocapture
-//!
-//! # Full corpus (slow — loads 3+ GiB into RAM):
-//! cargo test --release --test codec_bench_text large_corpus -- --include-ignored --nocapture
-//! ```
-//!
-//! ## Why SREP helps at large scale
-//!
-//! SREP is a solid deduplication preprocessor: it scans the full stream for
-//! repeated blocks (default chunk ≥ 512 bytes) and replaces duplicates with
-//! compact back-references before the entropy coder runs.  For the 3 GiB CBETA
-//! corpus this matters because:
-//!
-//! - Every file starts with an identical `<?xml…>` + `<TEI…>` prologue (~1 KB).
-//! - The `<teiHeader>` structure is nearly identical across 4990 files.
-//! - Buddhist canonical passages are quoted repeatedly across texts.
-//! - PPMd order-6 with a 16 MiB window sees at most ~4000 files' worth of
-//!   context at the boundary — everything beyond that is invisible.
-//!
-//! Expected effect: SREP reduces 3 GiB → ~1-2 GiB of unique content, then
-//! PPMd/BSC achieves its normal ~80% ratio on what remains → combined
-//! compression well below 20% of original (>80% savings).
-
 use std::path::Path;
 use std::time::Instant;
 
 use arcmax::method::pipeline::CodecPipeline;
 use arcmax::method::Method;
 
-/// Small corpus — 22 files, ~4.6 MiB.  Fast; runs in the benchmark by default.
 const CORPUS_DIR: &str = r"D:\Rust-projects\SinoRAG-runtime\data\archives\cbeta\xml-p5\B\B10";
 
-/// Full CBETA corpus — 4990 files, ~3+ GiB.
-/// Loads everything into RAM; only used by the `large_corpus` test.
 const FULL_CORPUS_DIR: &str = r"D:\Rust-projects\SinoRAG-runtime\data\archives\cbeta\xml-p5";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Corpus loader
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn load_corpus(dir: &str) -> Vec<u8> {
     let path = Path::new(dir);
@@ -92,10 +45,6 @@ fn load_corpus(dir: &str) -> Vec<u8> {
     corpus
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Benchmark runner
-// ─────────────────────────────────────────────────────────────────────────────
-
 #[derive(Debug)]
 struct BenchResult {
     label: String,
@@ -132,7 +81,6 @@ fn bench_one(label: &str, method: Method, data: &[u8]) -> BenchResult {
         };
     }
 
-    // Quick roundtrip check (decode only, don't verify byte-for-byte to keep it fast).
     let mut decoded = Vec::new();
     let roundtrip_ok = CodecPipeline::new(method)
         .decompress(std::io::Cursor::new(&compressed), &mut decoded)
@@ -149,7 +97,6 @@ fn bench_one(label: &str, method: Method, data: &[u8]) -> BenchResult {
 }
 
 fn print_table(results: &[BenchResult]) {
-    // Sort by compressed size ascending (best first), Store last.
     let mut sorted: Vec<&BenchResult> = results.iter().filter(|r| r.compressed > 0).collect();
     sorted.sort_by(|a, b| {
         if a.label == "store" {
@@ -191,7 +138,6 @@ fn print_table(results: &[BenchResult]) {
     );
     eprintln!();
 
-    // Flag any roundtrip failures.
     let failures: Vec<_> = results
         .iter()
         .filter(|r| !r.roundtrip_ok && r.compressed > 0)
@@ -206,7 +152,6 @@ fn print_table(results: &[BenchResult]) {
 }
 
 fn fmt_bytes(n: usize) -> String {
-    // Insert thousands separators.
     let s = n.to_string();
     let mut result = String::new();
     for (i, ch) in s.chars().rev().enumerate() {
@@ -217,10 +162,6 @@ fn fmt_bytes(n: usize) -> String {
     }
     result.chars().rev().collect()
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Method definitions
-// ─────────────────────────────────────────────────────────────────────────────
 
 fn methods() -> Vec<(&'static str, Method)> {
     use arcmax::codec::lz4::Lz4Options;
@@ -233,11 +174,8 @@ fn methods() -> Vec<(&'static str, Method)> {
 
     #[allow(unused_mut)]
     let mut list: Vec<(&'static str, Method)> = vec![
-        // ── Baselines ────────────────────────────────────────────────────────
         ("store", Method::Store),
         ("lz4", Method::Lz4(Lz4Options::default())),
-        // ── General-purpose LZ ───────────────────────────────────────────────
-        // Zstd uses the pure-Rust `mzstd` crate.
         ("zstd:3", Method::Zstd(ZstdOptions { level: 3 })),
         ("zstd:19", Method::Zstd(ZstdOptions { level: 19 })),
         (
@@ -255,8 +193,6 @@ fn methods() -> Vec<(&'static str, Method)> {
                 ..LzmaOptions::default()
             }),
         ),
-        // ── PPMd — the classic text codec ────────────────────────────────────
-        // Default: order 6, 16 MiB.  Also test order 12 (stronger but slower).
         ("ppmd:o6:mem16m", Method::Ppmd(PpmdOptions::default())),
         (
             "ppmd:o12:mem32m",
@@ -266,9 +202,7 @@ fn methods() -> Vec<(&'static str, Method)> {
                 ..PpmdOptions::default()
             }),
         ),
-        // ── LZP (context prediction) — excellent on XML ──────────────────────
         ("lzp", Method::Lzp(LzpOptions::default())),
-        // LZP is a preprocessor; pair it with LZMA and PPMd.
         (
             "lzp+lzma:d32m",
             Method::Pipeline(vec![
@@ -290,7 +224,6 @@ fn methods() -> Vec<(&'static str, Method)> {
                 }),
             ]),
         ),
-        // ── Dict+LZMA — good for markup with many repeated tags ──────────────
         (
             "dict+lzma",
             Method::Pipeline(vec![
@@ -301,7 +234,6 @@ fn methods() -> Vec<(&'static str, Method)> {
                 }),
             ]),
         ),
-        // ── REP+LZMA — repetition eliminator ─────────────────────────────────
         (
             "rep+lzma",
             Method::Pipeline(vec![
@@ -317,13 +249,7 @@ fn methods() -> Vec<(&'static str, Method)> {
                 }),
             ]),
         ),
-        // ── Tornado ──────────────────────────────────────────────────────────
         ("tornado:5", Method::from_str("tornado:5").unwrap()),
-        // ── SREP combinations ────────────────────────────────────────────────
-        // SREP is a long-range deduplication preprocessor.  On this 4.6 MiB
-        // sample the effect is modest (cross-file repetition fits in PPMd's
-        // window anyway).  The real benefit appears at 100 MiB+ scale where
-        // PPMd/BSC context windows no longer span the entire stream.
         (
             "srep+ppmd:o6",
             Method::Pipeline(vec![
@@ -352,10 +278,6 @@ fn methods() -> Vec<(&'static str, Method)> {
 
     list
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// The test
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
 #[ignore = "real-corpus benchmark; run with --include-ignored --nocapture"]
@@ -392,11 +314,6 @@ fn bench_text_codecs_on_cbeta_xml() {
 
     print_table(&results);
 
-    // ── Quality assertions ────────────────────────────────────────────────────
-    //
-    // Zstd has a known large-input roundtrip bug in zenzstd on certain content
-    // patterns; it is excluded from the roundtrip assertion below.
-
     let lz4_size = results
         .iter()
         .find(|r| r.label == "lz4")
@@ -415,20 +332,16 @@ fn bench_text_codecs_on_cbeta_xml() {
         .map(|r| r.compressed)
         .unwrap_or(usize::MAX);
 
-    // PPMd order-12 must beat LZ4 on this text corpus.
     assert!(
         ppmd12_size < lz4_size,
         "PPMd o12 ({ppmd12_size} B) should beat LZ4 ({lz4_size} B) on XML text"
     );
 
-    // LZMA with 32m dict must beat LZ4 on this text corpus.
     assert!(
         lzma_size < lz4_size,
         "LZMA d32m ({lzma_size} B) should beat LZ4 ({lz4_size} B) on XML text"
     );
 
-    // Roundtrip check for all codecs EXCEPT known-excluded ones.
-    // LZP alone: preprocessor only — no standalone decompress path.
     const KNOWN_ROUNDTRIP_ISSUES: &[&str] = &["lzp"];
     let unexpected_failures: Vec<_> = results
         .iter()
@@ -445,31 +358,13 @@ fn bench_text_codecs_on_cbeta_xml() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Large-corpus test (~3 GiB — loads the full CBETA xml-p5 tree into RAM)
-// ─────────────────────────────────────────────────────────────────────────────
-//
-// Purpose: demonstrate SREP's long-range deduplication benefit at scale.
-// At 3+ GiB, PPMd's 32 MiB context window covers < 1% of the corpus;
-// SREP's dictionary covers the entire stream and removes cross-file repeats
-// (identical XML prologues, teiHeader boilerplate, quoted passages) BEFORE
-// the entropy coder runs.
-//
-// WARNING: loads ~3 GiB into RAM and takes several minutes.
-// Run only when you need the full-scale numbers (release mode required):
-//
-//   cargo test --release --test codec_bench_text large_corpus -- --include-ignored --nocapture
-
 fn methods_large() -> Vec<(&'static str, Method)> {
     use arcmax::codec::lzma::LzmaOptions;
     use arcmax::codec::ppmd::PpmdOptions;
     use arcmax::codec::zstd::ZstdOptions;
 
-    // Only SREP vs no-SREP pairs — each pair shares the same back-end so the
-    // delta is purely SREP's long-range deduplication contribution.
     #[allow(unused_mut)]
     let mut list: Vec<(&'static str, Method)> = vec![
-        // ── PPMd pair ────────────────────────────────────────────────────────
         ("ppmd:o6", Method::Ppmd(PpmdOptions::default())),
         (
             "srep+ppmd:o6",
@@ -478,7 +373,6 @@ fn methods_large() -> Vec<(&'static str, Method)> {
                 Method::Ppmd(PpmdOptions::default()),
             ]),
         ),
-        // ── LZMA pair ────────────────────────────────────────────────────────
         (
             "lzma:d32m",
             Method::Lzma(LzmaOptions {
@@ -496,7 +390,6 @@ fn methods_large() -> Vec<(&'static str, Method)> {
                 }),
             ]),
         ),
-        // ── Zstd pair ────────────────────────────────────────────────────────
         ("zstd:19", Method::Zstd(ZstdOptions { level: 19 })),
         (
             "srep+zstd:19",
@@ -513,7 +406,6 @@ fn methods_large() -> Vec<(&'static str, Method)> {
 #[test]
 #[ignore = "large-corpus benchmark (~3 GiB RAM); run with: cargo test large_corpus -- --include-ignored --nocapture"]
 fn bench_text_codecs_large_corpus() {
-    // Walk all subdirectories under FULL_CORPUS_DIR, collecting every .xml file.
     let root = Path::new(FULL_CORPUS_DIR);
     assert!(
         root.exists(),
@@ -527,7 +419,6 @@ fn bench_text_codecs_large_corpus() {
     eprintln!("  ══════════════════════════════════════════════════════════");
     eprintln!("  Loading corpus (this may take a minute)…");
 
-    // Recursive directory walk.
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -586,7 +477,6 @@ fn bench_text_codecs_large_corpus() {
 
     print_table(&results);
 
-    // At this scale, SREP+PPMd should meaningfully beat standalone PPMd.
     let ppmd6_size = results
         .iter()
         .find(|r| r.label == "ppmd:o6")
@@ -608,7 +498,6 @@ fn bench_text_codecs_large_corpus() {
             fmt_bytes(ppmd6_size),
             fmt_bytes(srep_ppmd6_size),
         );
-        // At 3+ GiB, SREP should deliver at least 5% improvement over standalone PPMd.
         assert!(
             srep_ppmd6_size < ppmd6_size,
             "SREP+PPMd ({srep_ppmd6_size} B) should compress better than PPMd alone ({ppmd6_size} B) at 3 GiB scale"

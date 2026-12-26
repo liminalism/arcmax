@@ -1,16 +1,3 @@
-//! `arcmax-gameship` — non-default lossy game-ship GLB cooker, texture optimizer,
-//! and zero-JSON GPU-ready `AMXG` package builder & runtime loader for Rust engines.
-//!
-//! Keeps the core `arcmax` crate 100% lossless while providing:
-//! - **Drop-in game-ship `.glb` cooking** ([`cook_glb`], [`compress_glb_ship`],
-//!   [`decompress_glb_ship`]): Tipsify GPU vertex-cache optimization, 10–16-bit
-//!   AABB position/UV quantization, octahedral or zero-byte recomputed normals,
-//!   optional `KHR_mesh_quantization` output, and optional texture downscaling/re-encoding.
-//! - **Zero-JSON GPU-ready `AMXG` asset packages** ([`AmxgAsset`], [`AmxgPackage`],
-//!   [`cook_glb_to_amxg`]): 64K-vertex `u16` meshlets, 12–14 B/vertex GPU buffers,
-//!   deduplicated standalone textures (PNG/JPEG/BC1/BC5), and O(1) seekable loading
-//!   directly from ArcMax `.arc` packages.
-
 pub mod amxg;
 pub mod glb_ship;
 pub mod quant;

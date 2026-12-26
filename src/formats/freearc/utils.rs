@@ -5,12 +5,9 @@ use std::io::{Read, Write};
 pub fn read_varint<R: Read>(reader: &mut R) -> Result<(u64, usize)> {
     let mut buf = [0u8; 9];
 
-    // Read first byte
     reader.read_exact(&mut buf[0..1])?;
 
     let first = buf[0];
-    // FreeArc varint: number of trailing 1-bits in the first byte equals the
-    // number of extra bytes following it (0xFF -> 8 trailing ones -> 8 extra bytes).
     let extra_bytes = first.trailing_ones() as usize;
 
     if extra_bytes > 0 {
@@ -77,7 +74,6 @@ pub fn write_string_list<W: Write>(writer: &mut W, list: &[String]) -> Result<()
     Ok(())
 }
 
-// For fixed size types (u32, u8, etc)
 pub trait FixedSize: Sized {
     fn read<R: Read>(reader: &mut R) -> Result<Self>;
     fn write<W: Write>(&self, writer: &mut W) -> Result<()>;
@@ -122,7 +118,6 @@ pub fn write_fixed_list<W: Write, T: FixedSize>(writer: &mut W, list: &[T]) -> R
     Ok(())
 }
 
-// Special case for bool which is 1 byte
 impl FixedSize for bool {
     fn read<R: Read>(reader: &mut R) -> Result<Self> {
         let mut buf = [0u8; 1];
@@ -134,8 +129,6 @@ impl FixedSize for bool {
         Ok(())
     }
 }
-
-// Parsing utilities moved from free_arc_utils.rs
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodecSpec {

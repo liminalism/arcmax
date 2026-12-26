@@ -1,12 +1,9 @@
-//! Pure-Rust FreeArc PPMd Variant I rev. 1 stream compression & decompression.
-
 use anyhow::{anyhow, Result};
 use std::io::{Read, Write};
 
 use crate::codec::ppmd::i::{PpmdIDecoder, PpmdIEncoder};
 use crate::codec::ppmd::{PpmdOptions, PpmdRestoreMethod, PpmdVariant};
 
-/// Compress a stream using FreeArc PPMd Variant I rev. 1 from `reader` into `writer`.
 #[allow(dead_code)]
 pub fn compress_ppmd_i_stream<R: Read, W: Write>(
     reader: &mut R,
@@ -28,7 +25,6 @@ pub fn compress_ppmd_i_stream<R: Read, W: Write>(
     Ok(())
 }
 
-/// Decompress a FreeArc PPMd Variant I rev. 1 stream from `reader` into `writer`.
 pub fn decompress_ppmd_i_stream<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,

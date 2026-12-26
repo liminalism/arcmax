@@ -1,9 +1,3 @@
-//! Fixed-block encoder for `-m3`, `-m4`, and `-m5`.
-//!
-//! Wraps `FixedMatcher` into the full block-read → match → write loop.
-//! Per advisor guidance (point 2): `block_size` is rounded down to a multiple
-//! of `chunk_len` so that `block_start` is always L-aligned.
-
 use byteorder::{WriteBytesExt, LE};
 use rand::RngCore;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -17,7 +11,6 @@ use crate::srep::format::{ArchiveHeader, IndexLzFooter, StatCodec};
 use crate::srep::hash::digest::compute_block_digest;
 use crate::srep::matchers::fixed::FixedMatcher;
 
-/// Encode `input` as an SREP archive using the fixed-block matcher (-m3/-m4/-m5).
 pub fn encode<R, W>(
     mut input: R,
     mut output: W,
@@ -38,23 +31,17 @@ where
 
     let chunk_len = config.chunk_len;
 
-    // Per advisor guidance #2: block_size must be a multiple of chunk_len so
-    // that block_start stays L-aligned across block boundaries.
     let effective_block_size = (config.block_size / chunk_len) * chunk_len;
     if effective_block_size == 0 {
         return Err(SrepError::Format("block_size smaller than chunk_len"));
     }
 
-    // Build archive header.
     let seed_len = config.hash.seed_len();
     let mut seed = vec![0u8; seed_len];
     if seed_len > 0 {
         rand::rng().fill_bytes(&mut seed);
     }
     let digest_len = config.hash.digest_len();
-    // INDEX_LZ version 4 has no header bit for ROUND_MATCHES; the decoder must
-    // interpret footer stats as non-rounded. Keep rounded stats only for IO_LZ
-    // archives where the format version distinguishes round/non-round.
     let round_matches = config.round_matches() && matches!(config.output_mode, OutputMode::IoLz);
 
     let header = ArchiveHeader {
@@ -67,7 +54,6 @@ where
     };
     header.write(&mut output)?;
 
-    // Determine file size for FixedMatcher allocation.
     let file_size = {
         let pos = input
             .seek(std::io::SeekFrom::End(0))
@@ -78,7 +64,6 @@ where
         pos
     };
 
-    // Build the matcher.
     let mut matcher = FixedMatcher::new(
         file_size,
         chunk_len,
@@ -100,7 +85,6 @@ where
     let mut matches_written: u64 = 0;
     let mut block_start: u64 = 0;
 
-    // INDEX_LZ accumulates all stats here; IO_LZ writes them inline.
     let mut all_stats: Vec<u32> = Vec::new();
     let mut per_block_stat_sizes: Vec<u32> = Vec::new();
 
@@ -110,18 +94,14 @@ where
             break;
         }
 
-        // Round n down to complete chunks (partial tail chunk left as literal).
         let usable = (n / chunk_len) * chunk_len;
         let block_full = &buf[..n];
         let block_aligned = &buf[..usable];
 
-        // Compute block digest over the full (non-rounded) block.
         let digest = compute_block_digest(header.hash, &header.seed, block_full)?;
 
-        // Phase 1: prepare (store digests + slice hashes for this block's chunks).
         matcher.prepare_block(block_start, block_aligned)?;
 
-        // Phase 2: find matches and fill sink.
         let mut sink = MatchSink::new(block_full, codec);
         let input_pos = input.stream_position().map_err(SrepError::Io)?;
         let hits = if matches!(config.method, Method::M4 | Method::M5) {
@@ -147,7 +127,6 @@ where
             }
             OutputMode::IndexLz => {
                 let stat_bytes = (stats.len() * size_of::<u32>()) as u32;
-                // Per advisor guidance #5: push actual stat byte count, not 0.
                 per_block_stat_sizes.push(stat_bytes);
                 all_stats.extend_from_slice(&stats);
                 write_index_lz_block(&mut output, &literals, n as u32, &digest)?;
@@ -158,18 +137,13 @@ where
         bytes_in += n as u64;
         blocks_written += 1;
         block_start += usable as u64;
-        // Note: if n > usable, the tail bytes of the partial chunk advance block_start
-        // by the partial amount — but since next block_start must be L-aligned, we
-        // snap forward to the next L boundary here.
         if n > usable {
             block_start += (chunk_len - (n - usable)) as u64;
         }
     }
 
-    // Write tail.
     let bytes_out = match config.output_mode {
         OutputMode::IoLz => {
-            // EOF sentinel: three zero u32 words + digest_len zeros.
             output.write_u32::<LE>(0).map_err(SrepError::Io)?;
             output.write_u32::<LE>(0).map_err(SrepError::Io)?;
             output.write_u32::<LE>(0).map_err(SrepError::Io)?;
@@ -183,7 +157,6 @@ where
             pos
         }
         OutputMode::IndexLz => {
-            // Write all stat data, then per-block sizes, then footer.
             let stat_size: u64 = all_stats.len() as u64 * size_of::<u32>() as u64;
             for &s in &all_stats {
                 output.write_u32::<LE>(s).map_err(SrepError::Io)?;

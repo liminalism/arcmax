@@ -9,10 +9,6 @@ use crate::srep::error::SrepError;
 use crate::srep::format::{ArchiveHeader, IndexLzFooter};
 use crate::srep::hash::digest::compute_block_digest;
 
-/// Build the archive header for a literal-only encode.
-///
-/// Generates a cryptographic random seed for keyed hashes (SipHash).
-/// Rejects FUTURE_LZ and block sizes > u32::MAX.
 fn build_archive_header(config: &SrepConfig) -> Result<ArchiveHeader, SrepError> {
     if matches!(config.output_mode, OutputMode::FutureLz) {
         return Err(SrepError::Unsupported(
@@ -23,7 +19,6 @@ fn build_archive_header(config: &SrepConfig) -> Result<ArchiveHeader, SrepError>
         return Err(SrepError::Overflow("block_size exceeds u32::MAX"));
     }
 
-    // Generate a fresh random seed for keyed hashes.
     let seed_len = config.hash.seed_len();
     let mut seed = vec![0u8; seed_len];
     if seed_len > 0 {
@@ -42,8 +37,6 @@ fn build_archive_header(config: &SrepConfig) -> Result<ArchiveHeader, SrepError>
     })
 }
 
-/// Fill `buf` as completely as possible from `r`, stopping at EOF.
-/// Returns the number of bytes actually read (0 signals EOF).
 pub(super) fn read_full_block<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, SrepError> {
     let mut pos = 0;
     while pos < buf.len() {
@@ -57,8 +50,6 @@ pub(super) fn read_full_block<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usiz
     Ok(pos)
 }
 
-/// Write the IO_LZ EOF sentinel: all three header fields zero plus `digest_len`
-/// zero bytes (placeholder digest for the sentinel block).
 fn write_io_lz_tail<W: Write + Seek>(w: &mut W, digest_len: usize) -> Result<u64, SrepError> {
     w.write_u32::<LE>(0).map_err(SrepError::Io)?;
     w.write_u32::<LE>(0).map_err(SrepError::Io)?;
@@ -71,12 +62,11 @@ fn write_io_lz_tail<W: Write + Seek>(w: &mut W, digest_len: usize) -> Result<u64
     Ok(total)
 }
 
-/// Write the INDEX_LZ tail: empty stat blob + per-block stat sizes + 24-byte footer.
 fn write_index_lz_tail<W: Write + Seek>(
     w: &mut W,
     per_block_stat_sizes: &[u32],
 ) -> Result<u64, SrepError> {
-    let stat_size: u64 = 0; // literal-only: no stat entries
+    let stat_size: u64 = 0;
 
     for &s in per_block_stat_sizes {
         w.write_u32::<LE>(s).map_err(SrepError::Io)?;
@@ -95,11 +85,6 @@ fn write_index_lz_tail<W: Write + Seek>(
     Ok(total)
 }
 
-/// Encode `input` as a literal-only SREP archive into `output`.
-///
-/// Every input byte becomes a literal byte; no matches are emitted.  If the
-/// configured hash is not `None`, a digest of each decoded block (= raw input
-/// chunk) is written into the block header.
 pub fn encode<R, W>(
     mut input: R,
     mut output: W,
@@ -125,7 +110,6 @@ where
         }
         let block = &buf[..n];
 
-        // Compute block digest (empty slice when HashKind::None).
         let digest = compute_block_digest(header.hash, &header.seed, block)?;
 
         match config.output_mode {

@@ -1,5 +1,3 @@
-//! ML Tensor framers: `.safetensors` (BF16/FP16/FP32/FP64) and `.gguf` (v2/v3 floats & K-quants).
-
 use crate::codec::filters::amxf::ops::{
     encode_block_split, encode_float_plane, BlockField, FieldMode, FloatPlaneKind,
 };
@@ -8,8 +6,6 @@ use crate::error::Result;
 
 use super::SegmentOut;
 
-/// Return `true` if `data` starts with a plausible `.safetensors` header:
-/// `[header_len: u64 LE][b'{...']`.
 pub fn looks_like_safetensors(data: &[u8]) -> bool {
     if data.len() < 16 {
         return false;
@@ -21,7 +17,6 @@ pub fn looks_like_safetensors(data: &[u8]) -> bool {
     data[8] == b'{'
 }
 
-/// Return `true` if `data` starts with `GGUF` magic (version 2 or 3).
 pub fn looks_like_gguf(data: &[u8]) -> bool {
     if data.len() < 24 || &data[0..4] != b"GGUF" {
         return false;
@@ -43,7 +38,6 @@ enum TensorKind {
     GgmlQuant(u32),
 }
 
-/// Frame a `.safetensors` buffer into `AMXF` segments (header as `Raw`, tensors as `FloatPlane`).
 pub fn frame_safetensors(
     data: &[u8],
     canonical: bool,
@@ -86,18 +80,14 @@ pub fn frame_safetensors(
     Ok(segs)
 }
 
-/// Lightweight zero-dependency scanner for safetensors JSON header.
-/// Extracts every object containing `"dtype"` and `"data_offsets": [start, end]`.
 fn parse_safetensors_json(json: &str, body_len: usize) -> Vec<TensorSpan> {
     let bytes = json.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
-        // Find `"dtype"` key
         if let Some(pos) = find_subslice(&bytes[i..], b"\"dtype\"") {
             let entry_start = i + pos;
-            // Scan forward to closing `}` of this tensor entry
             let mut depth = 0i32;
             let mut end_obj = entry_start;
             let mut in_str = false;
@@ -196,8 +186,6 @@ fn dtype_to_kind(dtype: &str) -> Option<TensorKind> {
     }
 }
 
-/// Frame a `.gguf` v2/v3 file into `AMXF` segments (header `Raw`, float tensors `FloatPlane`,
-/// quantized tensors `BlockSplit`).
 pub fn frame_gguf(data: &[u8], canonical: bool, chunk_limit: usize) -> Result<Vec<SegmentOut>> {
     if !looks_like_gguf(data) {
         return Ok(vec![SegmentOut::raw(data)]);
@@ -269,9 +257,9 @@ impl<'a> BufCursor<'a> {
             return None;
         }
         match vtype {
-            0 | 1 | 7 => self.skip(1),       // U8, I8, BOOL
-            2 | 3 => self.skip(2),           // U16, I16
-            4 | 5 | 6 => self.skip(4),       // U32, I32, F32
+            0 | 1 | 7 => self.skip(1),
+            2 | 3 => self.skip(2),
+            4 | 5 | 6 => self.skip(4),
             8 => {
                 let len = usize::try_from(self.read_u64()?).ok()?;
                 self.skip(len)
@@ -287,30 +275,29 @@ impl<'a> BufCursor<'a> {
                 }
                 Some(())
             }
-            10 | 11 | 12 => self.skip(8), // U64, I64, F64
+            10 | 11 | 12 => self.skip(8),
             _ => None,
         }
     }
 }
 
 fn ggml_type_geometry(gtype: u32) -> Option<(usize, usize)> {
-    // Returns (elements_per_block, bytes_per_block)
     match gtype {
-        0 => Some((1, 4)),      // F32
-        1 => Some((1, 2)),      // F16
-        2 => Some((32, 18)),    // Q4_0
-        3 => Some((32, 20)),    // Q4_1
-        6 => Some((32, 22)),    // Q5_0
-        7 => Some((32, 24)),    // Q5_1
-        8 => Some((32, 34)),    // Q8_0
-        9 => Some((32, 36)),    // Q8_1
-        10 => Some((256, 84)),  // Q2_K
-        11 => Some((256, 110)), // Q3_K
-        12 => Some((256, 144)), // Q4_K
-        13 => Some((256, 176)), // Q5_K
-        14 => Some((256, 210)), // Q6_K
-        15 => Some((256, 292)), // Q8_K
-        30 => Some((1, 2)),     // BF16
+        0 => Some((1, 4)),
+        1 => Some((1, 2)),
+        2 => Some((32, 18)),
+        3 => Some((32, 20)),
+        6 => Some((32, 22)),
+        7 => Some((32, 24)),
+        8 => Some((32, 34)),
+        9 => Some((32, 36)),
+        10 => Some((256, 84)),
+        11 => Some((256, 110)),
+        12 => Some((256, 144)),
+        13 => Some((256, 176)),
+        14 => Some((256, 210)),
+        15 => Some((256, 292)),
+        30 => Some((1, 2)),
         _ => None,
     }
 }
@@ -400,7 +387,7 @@ fn ggml_quant_fields(gtype: u32) -> Option<(u16, &'static [BlockField])> {
 
 fn parse_gguf_header(data: &[u8]) -> Option<(usize, Vec<TensorSpan>)> {
     let mut cur = BufCursor::new(data);
-    cur.skip(4)?; // "GGUF"
+    cur.skip(4)?;
     let version = cur.read_u32()?;
     if version != 2 && version != 3 {
         return None;
@@ -517,7 +504,6 @@ fn emit_tensor_span(
     Ok(())
 }
 
-/// Frame a raw untyped float tensor stream (explicit `tensor` mode).
 pub fn frame_raw_tensor(
     data: &[u8],
     kind: FloatPlaneKind,

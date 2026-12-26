@@ -1,28 +1,11 @@
-//! Linear Predictive Coding (LPC) audio pre-filter.
-//!
-//! PCM audio has strong short-range correlation. The plain `delta` filter
-//! captures only first-order differences. FLAC-style LPC uses up to 4th-order
-//! fixed linear prediction, computing residuals `r[i] = s[i] - predict(s, i)`
-//! where the predictor uses the last `order` decoded samples.
-//!
-//! This filter operates on 16-bit little-endian PCM. It selects the best-fit
-//! order (0..=4) per `BLOCK_SAMPLES`-sample block, then emits a 1-byte block
-//! header (the chosen order) followed by the residuals as signed 16-bit LE.
-//!
-//! The residuals typically have low absolute values, which PPMd/LZMA model
-//! much more efficiently than the original signal.
-
 use crate::codec::filters::Filter;
 use crate::error::{ArcError, Result};
 
-/// Maximum LPC order supported.
 const MAX_ORDER: usize = 4;
-/// Samples per encoding block for order selection.
 const BLOCK_SAMPLES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LpcOptions {
-    /// Maximum prediction order to evaluate (1..=4). Higher = better compression.
     pub max_order: usize,
 }
 
@@ -98,7 +81,6 @@ impl Filter for LpcFilter {
                 });
             }
 
-            // Consume at most BLOCK_SAMPLES samples (each 2 bytes of residuals).
             let remaining_samples = (input.len() - pos) / 2;
             let n = remaining_samples.min(BLOCK_SAMPLES);
             if n == 0 {
@@ -118,16 +100,12 @@ impl Filter for LpcFilter {
     }
 }
 
-// --- FLAC fixed-predictor coefficients ---------------------------------------
-
-/// `COEFFS[order]` = integer coefficients for the FLAC fixed predictor of that order.
-/// Prediction: `p = Σ COEFFS[order][k] * history[n-1-k]`
 const COEFFS: [&[i32]; 5] = [
-    &[],             // order 0: predict 0
-    &[1],            // order 1: p = s[i-1]
-    &[2, -1],        // order 2: p = 2s[i-1] - s[i-2]
-    &[3, -3, 1],     // order 3: p = 3s[i-1] - 3s[i-2] + s[i-3]
-    &[4, -6, 4, -1], // order 4: p = 4s[i-1] - 6s[i-2] + 4s[i-3] - s[i-4]
+    &[],
+    &[1],
+    &[2, -1],
+    &[3, -3, 1],
+    &[4, -6, 4, -1],
 ];
 
 fn predict(history: &[i16], order: usize) -> i16 {

@@ -5,8 +5,7 @@ build {
     tool "akr 0.8.5"
     grammar "0.1"
     vocabulary "0.3"
-    commit git:16ab16724280495a205f0e70130c5ac5c089b37d
-    source_graph "sha256:8e178fefb14a358c1d1bc6eb8849d795faefb6676c5ad47634d5f0e118eace14"
+    source_graph "sha256:6f6fb0c5eeca5cab9adcac7f22e409ad77b20e061c50f2697927c6aea7b118a8"
 }
 
 source ".akr/project.akr" {
@@ -14,19 +13,190 @@ source ".akr/project.akr" {
     records 0
 }
 
+source ".akr/records/arcmax/decisions.akr" {
+    hash "sha256:033d52983a9ac9f8938422a2e55742ac5d975d4bedcf775d7b72380b0758d941"
+    records 7
+}
+
+source ".akr/records/arcmax/evidence.akr" {
+    hash "sha256:d8db3628cfa37aa5ca7da3d40bf669cb276c1aa203d45e40800b2723731881e1"
+    records 1
+}
+
+source ".akr/records/arcmax/milestones.akr" {
+    hash "sha256:d9ce05523c37da92af4abf05cdf19acc27afedf7e1801d0b33f31c02d72d0e9a"
+    records 1
+}
+
 source ".akr/records/arcmax/observations.akr" {
-    hash "sha256:7abed2948fb5514e2c98ead8ac4b83ee735fece66d3d15064a3f6be0b33fc03e"
+    hash "sha256:2a740b74fe197eb059953a338cecd0a1d22602c286357e03abac66c8b80fc3a5"
+    records 18
+}
+
+source ".akr/records/arcmax/policies.akr" {
+    hash "sha256:64b94f5823c97e7df0f101e46d47b993ab9c93c927e952c21ce3fdc717c8a4e3"
     records 1
 }
 
 source ".akr/records/arcmax/work.akr" {
-    hash "sha256:4877a601d808edd12163f94669b2eb52f81876e163579ea9d9ea1984de0ae07c"
-    records 2
+    hash "sha256:28ef411730b9641d685ce964cbbde8a274f976e0e4fdbf96f6ee76a9131a5a17"
+    records 3
+}
+
+resolution @arcmax.decision.adaptive-default/1 {
+    slot supported_by
+    to @arcmax.observation.adaptive-vs-zstd/1
+    hash "sha256:08f2641e972dbc2ca50288c44d1fbb0050943a93d0dd9fb9b75acae128d8aaab"
+}
+
+resolution @arcmax.decision.auto-text-routing/1 {
+    slot supported_by
+    to @arcmax.observation.density-2026-12-26/1
+    hash "sha256:30a07abc3e94342062f77f2f23261378df8d24fcaca287dce7d2894ea79b83b7"
+}
+
+resolution @arcmax.decision.chunk-size-from-history/1 {
+    slot supported_by
+    to @arcmax.observation.chunking-capped-dictionary/1
+    hash "sha256:dac851f3b983f570741756fc554bf93afeb53d6df5dd7d56209486f8ee0518c0"
+}
+
+resolution @arcmax.decision.jxl-optional-filter/1 {
+    slot supported_by
+    to @arcmax.observation.density-2026-12-26/1
+    hash "sha256:30a07abc3e94342062f77f2f23261378df8d24fcaca287dce7d2894ea79b83b7"
+}
+
+resolution @arcmax.observation.fot-heldout/1 {
+    slot derived_from
+    to @arcmax.decision.fot-text-filter/1
+    hash "sha256:ab578f3856bed21f053d56ae48bb01607e33d4582062c3f32ead9caa42343d82"
+}
+
+resolution @arcmax.work.density-codecs/1 {
+    slot part_of
+    to @arcmax.milestone.density-codecs/1
+    hash "sha256:4e21930827ab3493fa4b763325059821f7a5947803d0d9a410e9f075f99c9148"
+}
+
+seal @arcmax.decision.adaptive-default/1 {
+    state active
+    hash "sha256:cce40466284ddb4c37edd075508a2e3695ab823fcdf9a0cd88304e60ab2e112b"
+}
+
+seal @arcmax.decision.jxl-optional-filter/1 {
+    state active
+    hash "sha256:b3a90617d55e1f0f6548f181acd46e70ab10583a91a7eb9a5356e3443729630a"
+}
+
+seal @arcmax.evidence.signoff-arcmax-milestone-density-codecs-bench/1 {
+    state verified
+    hash "sha256:846a1eecf18b574bc8064d572d0e3571731358c0dcc4e8ee1bb962c92809ee99"
+}
+
+seal @arcmax.milestone.density-codecs/1 {
+    state completed
+    hash "sha256:4e21930827ab3493fa4b763325059821f7a5947803d0d9a410e9f075f99c9148"
+}
+
+seal @arcmax.observation.adaptive-vs-zstd/1 {
+    state verified
+    hash "sha256:08f2641e972dbc2ca50288c44d1fbb0050943a93d0dd9fb9b75acae128d8aaab"
+}
+
+seal @arcmax.observation.chunking-capped-dictionary/1 {
+    state verified
+    hash "sha256:dac851f3b983f570741756fc554bf93afeb53d6df5dd7d56209486f8ee0518c0"
+}
+
+seal @arcmax.observation.density-2026-12-26/1 {
+    state verified
+    hash "sha256:30a07abc3e94342062f77f2f23261378df8d24fcaca287dce7d2894ea79b83b7"
+}
+
+seal @arcmax.observation.fot-heldout/1 {
+    state verified
+    hash "sha256:093a2bcb35286991e7df929d37d8b8a7b443aba733a58ce6514af193b0dd9609"
+}
+
+seal @arcmax.observation.lzma-rust2-panic/1 {
+    state verified
+    hash "sha256:687a9969e3cf9adf216e141969076a74417b06a86d938b45e83030ce7e09714f"
 }
 
 seal @arcmax.observation.registry-packaging/1 {
     state verified
     hash "sha256:3a900b319aa112380b7808832e9b595f1e84caf836e6c7592433f1f99936c914"
+}
+
+seal @arcmax.observation.why-amxf/1 {
+    state verified
+    hash "sha256:8d3cd6361da56c6e1f4dddbca4d2c3411a9d3fe6c481ee473b044e1b304e864a"
+}
+
+seal @arcmax.observation.why-arcmax-format/1 {
+    state verified
+    hash "sha256:111b0bdc3cc88b6b40a70faac32447c81dd2d3dd8c3af1cc09ddaac7821e25a7"
+}
+
+seal @arcmax.observation.why-codecs/1 {
+    state verified
+    hash "sha256:3f921ec548a5b2a10e152c1eb77439a06e4e9f5d9b5eff6185e56b22e900203e"
+}
+
+seal @arcmax.observation.why-filters/1 {
+    state verified
+    hash "sha256:a46270f2ff95cb2469f4052fccaba161738ad97a51d17c9f920a769242acf6b4"
+}
+
+seal @arcmax.observation.why-fot-wire/1 {
+    state verified
+    hash "sha256:b0bcc15aa12bd6e4d583cb289da875b4b5c51b50faaf991474b2320402f38c74"
+}
+
+seal @arcmax.observation.why-freearc-format/1 {
+    state verified
+    hash "sha256:3e9f7f99e5315b7da1e0c1476e33516616a667e7a9cfe28b71f4309a21e2e1ee"
+}
+
+seal @arcmax.observation.why-gameship/1 {
+    state verified
+    hash "sha256:1991ff807fb2f4e74d3b85d955b027c8f7ee3243d6696e236b20f9b2f33df3f2"
+}
+
+seal @arcmax.observation.why-glb/1 {
+    state verified
+    hash "sha256:8a0cd166da9cab567c408c768aca5255103239bf05c939bfdcce7a3e7299babe"
+}
+
+seal @arcmax.observation.why-grzip/1 {
+    state verified
+    hash "sha256:9d3f43bc2b1c5ff4444bca51f6cd77012b7093607e0a5c8409fc99a543769fbb"
+}
+
+seal @arcmax.observation.why-pipeline/1 {
+    state verified
+    hash "sha256:a567b343e68a5530d95dc438c5d191a65953feba407b451190adca34cc6fcc41"
+}
+
+seal @arcmax.observation.why-ppmd/1 {
+    state verified
+    hash "sha256:3b9bb0b248c9ecb392a0ce43dfd25aeee1d1abef3695ff353200c2d7abf618dc"
+}
+
+seal @arcmax.observation.why-tests-and-build/1 {
+    state verified
+    hash "sha256:6d80d59d01337ea4caa8805cbb6317a99f80ad3666e0de6d96454830eef80cd7"
+}
+
+seal @arcmax.policy.no-code-comments/1 {
+    state active
+    hash "sha256:4c60bb69b7cbdcb715ba7c99a028296a451cf98cdcc1256777cd53351e4b5d00"
+}
+
+seal @arcmax.work.density-codecs/1 {
+    state completed
+    hash "sha256:4f69ae892371fdef4440773342c4a28dfe1929cad911955b6be136c2e74e8209"
 }
 
 seal @arcmax.work.glb-lossless-and-gameship/1 {

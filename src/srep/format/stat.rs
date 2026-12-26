@@ -1,48 +1,24 @@
 use crate::srep::error::SrepError;
 use crate::srep::types::{Offset, Stat};
 
-/// A decoded LZ match record (absolute positions in the uncompressed stream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LzMatch {
-    /// Absolute byte position of the match source in the original file.
     pub src: Offset,
-    /// Absolute byte position of the match destination in the original file.
     pub dest: Offset,
-    /// Match length in bytes.
     pub len: u32,
 }
 
-/// An intermediate match representation used during encoding — relative values
-/// before absolute positions are resolved.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodedMatch {
-    /// Literal bytes preceding this match.
     pub literal_len: u32,
-    /// Byte distance: dest - src (for IO_LZ mode).
     pub offset: u64,
-    /// Total match length in bytes.
     pub len: u32,
 }
 
-/// Translates between `EncodedMatch` values and the on-disk STAT stream.
-///
 /// The STAT format (from ENCODE_LZ_MATCH / DECODE_LZ_MATCH macros in srep.cpp):
-///
-/// Round-matches mode (3 stats per match — `-m3` without dict):
-///   [0] literal_len
-///   [1] (dest_rounded / L - src / L)  — offset divided by L
-///   [2] (len - L) / L                 — stored length divided by L
-///
-/// Non-round mode (4 stats per match):
-///   [0] literal_len
-///   [1] (dest - src) low 32 bits
-///   [2] (dest - src) high 32 bits
-///   [3] (len - L)                     — stored length (bytes)
 #[derive(Debug, Clone, Copy)]
 pub struct StatCodec {
-    /// True when using `-m3` without dictionary (matches are L-aligned).
     pub round_matches: bool,
-    /// `L` = chunk_len = BASE_LEN for the standard `-m3` case.
     pub chunk_len: u32,
 }
 
@@ -55,7 +31,6 @@ impl StatCodec {
         }
     }
 
-    /// Encode one match into the stats buffer.
     pub fn encode(
         self,
         stats: &mut Vec<Stat>,
@@ -88,8 +63,6 @@ impl StatCodec {
         Ok(())
     }
 
-    /// Decode one match from the front of a stat slice, advancing the slice.
-    /// Returns `None` when fewer stats remain than `stats_per_match()`.
     pub fn decode(self, stats: &mut &[Stat]) -> Option<EncodedMatch> {
         let needed = self.stats_per_match();
         if stats.len() < needed {
@@ -122,13 +95,6 @@ impl StatCodec {
         })
     }
 
-    /// Resolve an `EncodedMatch` to an absolute `LzMatch` given the current
-    /// output position (= absolute byte offset in the original file up to and
-    /// including literals already written).
-    ///
-    /// This mirrors the IO_LZ path of DECODE_LZ_MATCH:
-    ///   dest = block_pos + lit_len
-    ///   src  = (dest / l1 * l1) - offset
     pub fn resolve(self, em: EncodedMatch, block_pos: Offset) -> Result<LzMatch, SrepError> {
         let l1 = if self.round_matches {
             self.chunk_len as u64
@@ -140,7 +106,6 @@ impl StatCodec {
             .checked_add(em.literal_len as u64)
             .ok_or(SrepError::Overflow("dest position"))?;
 
-        // dest / l1 * l1 rounds dest DOWN to an l1-multiple
         let dest_rounded = (dest / l1) * l1;
         let src = dest_rounded
             .checked_sub(em.offset)

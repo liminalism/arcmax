@@ -1,30 +1,6 @@
-//! Float XOR-difference predictor filter.
-//!
-//! Scientific data (HDF5, NetCDF, NumPy, Parquet float columns) consists of
-//! slowly-varying IEEE-754 floats. XOR-differencing consecutive samples yields
-//! residuals with many leading zero bits, which BSC/PPMd/LZMA compress
-//! dramatically better than the raw bytes.
-//!
-//! ## Encode
-//!
-//! ```text
-//! out[0..stride*eb]         = in[0..stride*eb]       (verbatim)
-//! out[i*eb..(i+1)*eb]       = in[i*eb..(i+1)*eb]
-//!                             XOR in[(i-stride)*eb..(i-stride+1)*eb]
-//! ```
-//!
-//! ## Decode (inverse XOR)
-//!
-//! ```text
-//! out[0..stride*eb]         = in[0..stride*eb]
-//! out[i*eb..(i+1)*eb]       = in[i*eb..(i+1)*eb]
-//!                             XOR out[(i-stride)*eb..(i-stride+1)*eb]
-//! ```
-
 use crate::codec::filters::Filter;
 use crate::error::{ArcError, Result};
 
-/// Precision of the float samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatPrecision {
     F32,
@@ -40,13 +16,9 @@ impl FloatPrecision {
     }
 }
 
-/// Options for `FloatXorFilter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatXorOptions {
-    /// Float element width.
     pub precision: FloatPrecision,
-    /// Differencing stride in *elements* (not bytes). 1 = consecutive samples;
-    /// N = per-channel for N-channel interleaved data.
     pub stride: usize,
 }
 
@@ -59,7 +31,6 @@ impl Default for FloatXorOptions {
     }
 }
 
-/// XOR-difference filter for packed IEEE-754 float arrays.
 pub struct FloatXorFilter {
     opts: FloatXorOptions,
 }
@@ -103,7 +74,6 @@ impl Filter for FloatXorFilter {
         }
 
         output.reserve(input.len());
-        // First `stride` elements are copied verbatim.
         let first_plain = sb.min(input.len());
         output.extend_from_slice(&input[..first_plain]);
 
@@ -140,7 +110,6 @@ impl Filter for FloatXorFilter {
 
         let mut i = first_plain;
         while i + eb <= input.len() {
-            // XOR the encoded residual against the already-decoded element `stride` back.
             let prev_start = output.len() - sb;
             let prev: Vec<u8> = output[prev_start..prev_start + eb].to_vec();
             let residual = &input[i..i + eb];

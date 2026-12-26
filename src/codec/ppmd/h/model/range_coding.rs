@@ -6,11 +6,6 @@ use super::super::Error;
 const K_TOP_VALUE: u32 = 1 << 24;
 const K_BOT_VALUE: u32 = 1 << 15;
 
-// Subbotin carryless range decoder. Compatible with FreeArc PPMdH streams.
-// Differs from the 7-zip range coder in three ways:
-//  1. No sentinel byte on init — just 4 code bytes.
-//  2. `low` tracks the interval start; `code` = code_actual - low (relative).
-//  3. Normalization uses the carry-less condition on (low ^ (low+range)).
 pub(crate) struct RangeDecoder<R: Read> {
     pub(crate) range: u32,
     pub(crate) code: u32,
@@ -47,7 +42,6 @@ impl<R: Read> RangeDecoder<R> {
         self.code / self.range
     }
 
-    // Symbol is "bit 0" (low half): new range = size.
     #[inline(always)]
     pub(crate) fn decode_bit_0(&mut self, size: u32) -> Result<(), std::io::Error> {
         self.range = size;
@@ -55,7 +49,6 @@ impl<R: Read> RangeDecoder<R> {
         Ok(())
     }
 
-    // Symbol is "bit 1" (high half): low advances by size.
     #[inline(always)]
     pub(crate) fn decode_bit_1(&mut self, size: u32) {
         self.low = self.low.wrapping_add(size);
@@ -93,7 +86,6 @@ impl<R: Read> RangeDecoder<R> {
     }
 }
 
-// Subbotin carryless range encoder. Uses u32 `low` (no carry-cache), 4-byte flush.
 pub(crate) struct RangeEncoder<W: Write> {
     pub(crate) range: u32,
     pub(crate) low: u32,
@@ -114,7 +106,6 @@ impl<W: Write> RangeEncoder<W> {
         self.writer.write_all(&[byte])
     }
 
-    // Symbol is "bit 0" (low half): new range = bound.
     #[inline(always)]
     pub(crate) fn encode_bit_0(&mut self, bound: u32) -> Result<(), std::io::Error> {
         self.range = bound;
@@ -122,7 +113,6 @@ impl<W: Write> RangeEncoder<W> {
         Ok(())
     }
 
-    // Symbol is "bit 1" (high half): low advances by bound.
     #[inline(always)]
     pub(crate) fn encode_bit_1(&mut self, bound: u32) -> Result<(), std::io::Error> {
         self.low = self.low.wrapping_add(bound);

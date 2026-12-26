@@ -20,8 +20,6 @@ pub use crate::formats::{
     SfxOverwriteMode, SfxReport, SfxSliceReader, VolumeReader, VolumeWriter,
 };
 
-/// Verify and repair an ArcMax (`AMXR`) or FreeArc (`BlockType::Recovery`)
-/// archive file in place using its Reed-Solomon recovery record.
 pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 8];
@@ -37,9 +35,6 @@ pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
     }
     drop(file);
 
-    // If both header and EOF footer probes fail (e.g. both offset 0 and EOF
-    // were damaged), try locating an AMXR or FreeArc recovery record via
-    // backward scan.
     match crate::formats::recovery::repair_arcmax_archive(path) {
         Ok(report) => Ok(report),
         Err(arcmax_err) => FreeArcReader::repair_file(path).map_err(|freearc_err| {
@@ -50,14 +45,10 @@ pub fn repair_archive(path: &Path) -> Result<RecoveryReport> {
     }
 }
 
-/// Detected `.arc` container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
-    /// Custom ArcMax container (`ARCMAX\x01\x00`).
     ArcMax,
-    /// Standard FreeArc container (`ArC\x01`).
     FreeArc,
-    /// Classic SEA ARC / PKARC container (`0x1A` + method 1..=9).
     SeaArc,
 }
 
@@ -71,7 +62,6 @@ impl ArchiveFormat {
     }
 }
 
-/// Summary metadata for a single file entry across any supported `.arc` format.
 #[derive(Debug, Clone)]
 pub struct UnifiedEntry {
     pub path: String,
@@ -80,7 +70,6 @@ pub struct UnifiedEntry {
     pub method: String,
 }
 
-/// Underlying seekable reader opened by [`AnyArchiveReader::open_file`].
 pub enum ArchiveSource {
     File(std::fs::File),
     Volumes(VolumeReader),
@@ -107,7 +96,6 @@ impl Seek for ArchiveSource {
     }
 }
 
-/// Unified reader that auto-detects ArcMax, FreeArc, and Classic SEA ARC archives.
 pub enum AnyArchiveReader<R: Read + Seek> {
     ArcMax(ArchiveReader<R>),
     FreeArc(FreeArcReader<R>),
@@ -115,7 +103,6 @@ pub enum AnyArchiveReader<R: Read + Seek> {
 }
 
 impl AnyArchiveReader<VolumeReader> {
-    /// Open a multi-volume archive starting at `first_volume` (e.g. `archive.arc.001`).
     pub fn open_volumes(first_volume: &Path, password: Option<&str>) -> Result<Self> {
         let reader = VolumeReader::open(first_volume)?;
         Self::open(reader, password.map(str::to_string))
@@ -123,8 +110,6 @@ impl AnyArchiveReader<VolumeReader> {
 }
 
 impl AnyArchiveReader<ArchiveSource> {
-    /// Open an archive path, automatically detecting `.001` / `.part001.<ext>`
-    /// multi-volume splits in addition to single-file archives.
     pub fn open_file(path: &Path, password: Option<&str>) -> Result<Self> {
         let source = if let Some(first_vol) = VolumeReader::resolve_first_volume(path) {
             ArchiveSource::Volumes(VolumeReader::open(&first_vol)?)
@@ -145,28 +130,24 @@ impl AnyArchiveReader<ArchiveSource> {
 }
 
 impl<R: Read + Seek> AnyArchiveReader<R> {
-    /// Auto-detect the archive format and open the archive.
     pub fn open(mut source: R, password: Option<String>) -> Result<Self> {
         let mut magic = [0u8; 8];
         source.seek(SeekFrom::Start(0))?;
         let n = source.read(&mut magic)?;
         source.seek(SeekFrom::Start(0))?;
 
-        // 1. ArcMax container (`ARCMAX\x01\x00`).
         if n == 8 && &magic == crate::formats::arcmax::wire::STREAM_MAGIC {
             let reader =
                 ArchiveReader::open_with_password(source, password.map(String::into_bytes))?;
             return Ok(Self::ArcMax(reader));
         }
 
-        // 2. FreeArc container (`ArC\x01` footer descriptor near EOF).
         if FreeArcReader::probe(&mut source) {
             source.seek(SeekFrom::Start(0))?;
             let reader = FreeArcReader::new(source, password)?;
             return Ok(Self::FreeArc(reader));
         }
 
-        // 3. Classic SEA ARC / PKARC (`0x1A` + valid header).
         if SeaArcReader::probe(&mut source) {
             source.seek(SeekFrom::Start(0))?;
             let reader = SeaArcReader::open(source)?;
@@ -237,7 +218,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Extract every entry, invoking `on_entry(progress, is_dir, bytes)` for each.
     pub fn extract_all<F>(&mut self, mut on_entry: F) -> Result<()>
     where
         F: FnMut(ExtractProgress, bool, Vec<u8>) -> Result<()>,
@@ -251,9 +231,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Stream-extract every entry directly to `dest_dir`, invoking `on_progress`
-    /// as each file finishes. Uses constant-memory streaming pipelines for large
-    /// FreeArc solid blocks.
     pub fn extract_to_dir<F>(&mut self, dest_dir: &std::path::Path, mut on_progress: F) -> Result<usize>
     where
         F: FnMut(ExtractProgress),
@@ -285,9 +262,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Verify integrity of every block/file without writing to disk, invoking
-    /// `on_progress` as each file finishes. Uses constant-memory streaming
-    /// pipelines for large FreeArc solid blocks.
     pub fn verify_with_progress<F>(&mut self, mut on_progress: F) -> Result<(usize, u64)>
     where
         F: FnMut(ExtractProgress),
@@ -319,14 +293,10 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Verify integrity of every block/file without writing to disk.
-    /// Returns `(file_count, total_uncompressed_bytes)`.
     pub fn verify_all(&mut self) -> Result<(usize, u64)> {
         self.verify_with_progress(|_| {})
     }
 
-    /// Return high-level summary metadata about this archive (format, entry
-    /// counts, total uncompressed bytes, encryption status, and methods).
     pub fn info(&self) -> ArchiveInfo {
         let entries = self.entries();
         let total_uncompressed_bytes: u64 = entries.iter().map(|e| e.original_size).sum();
@@ -377,8 +347,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Extract a single file entry by normalized archive path into memory,
-    /// decompressing only the solid block / entry that contains it.
     pub fn extract_entry(&mut self, path: &str) -> Result<Vec<u8>> {
         let target = path.replace('\\', "/");
         let target = target.trim_start_matches('/');
@@ -414,9 +382,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
         }
     }
 
-    /// Extract entries to `dest_dir` enforcing [`ExtractionLimits`] (entry count,
-    /// per-entry and total byte caps, include/exclude globs, overwrite policy,
-    /// and cooperative cancellation).
     pub fn extract_to_dir_with_limits<F>(
         &mut self,
         dest_dir: &Path,
@@ -426,7 +391,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
     where
         F: FnMut(ExtractProgress),
     {
-        // Pre-flight entry count and declared size validation for untrusted archives.
         let entries = self.entries();
         let mut selected_count = 0usize;
         let mut declared_total = 0u64;
@@ -536,7 +500,6 @@ impl<R: Read + Seek> AnyArchiveReader<R> {
     }
 }
 
-/// High-level summary metadata returned by [`probe_archive`] or [`AnyArchiveReader::info`].
 #[derive(Debug, Clone)]
 pub struct ArchiveInfo {
     pub format: ArchiveFormat,
@@ -547,28 +510,21 @@ pub struct ArchiveInfo {
     pub methods: Vec<String>,
 }
 
-/// Probe any seekable stream to inspect format, entries, encryption, and methods
-/// without extracting file payloads.
 pub fn probe_archive<R: Read + Seek>(source: R, password: Option<&str>) -> Result<ArchiveInfo> {
     let reader = AnyArchiveReader::open(source, password.map(str::to_string))?;
     Ok(reader.info())
 }
 
-/// Probe an archive file on disk (including `.001` volumes and SFX executables).
 pub fn probe_archive_file(path: &Path, password: Option<&str>) -> Result<ArchiveInfo> {
     let reader = AnyArchiveReader::open_file(path, password)?;
     Ok(reader.info())
 }
 
-/// Policy for handling existing destination files during extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverwritePolicy {
-    /// Overwrite existing files (default).
     #[default]
     Overwrite,
-    /// Keep existing files untouched and skip overwriting.
     Skip,
-    /// Return an `AlreadyExists` I/O error if a destination file already exists.
     Error,
 }
 
@@ -585,22 +541,14 @@ impl OverwritePolicy {
     }
 }
 
-/// Safety caps, glob filters, overwrite behavior, and cancellation for extraction.
 #[derive(Debug, Clone, Default)]
 pub struct ExtractionLimits {
-    /// Maximum number of files permitted to be extracted.
     pub max_entries: Option<usize>,
-    /// Maximum uncompressed bytes permitted for any single file.
     pub max_entry_bytes: Option<u64>,
-    /// Maximum cumulative uncompressed bytes permitted across the extraction.
     pub max_total_bytes: Option<u64>,
-    /// Overwrite behavior when a target path already exists.
     pub overwrite: OverwritePolicy,
-    /// Optional include glob patterns (if non-empty, only matching paths are extracted).
     pub include: Vec<String>,
-    /// Optional exclude glob patterns (matching paths are skipped).
     pub exclude: Vec<String>,
-    /// Optional cooperative cancellation flag.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -618,14 +566,10 @@ impl ExtractionLimits {
     }
 }
 
-/// Lightweight glob matcher supporting `*` (within segment), `**` (across `/`),
-/// and `?` (single char).
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let pat = pattern.replace('\\', "/");
     let text = path.replace('\\', "/");
 
-    // Convenience: patterns without '/' like "*.png" match either the full path
-    // or the basename (just like tar/zip/rg CLI globs).
     if !pat.contains('/') {
         let basename = text.rsplit('/').next().unwrap_or(&text);
         if glob_match_inner(pat.as_bytes(), basename.as_bytes()) {
@@ -639,7 +583,6 @@ fn glob_match_inner(pat: &[u8], text: &[u8]) -> bool {
     if pat.is_empty() {
         return text.is_empty();
     }
-    // Handle "**/" or trailing "**"
     if pat.starts_with(b"**") {
         let rest = if pat.len() >= 3 && pat[2] == b'/' {
             &pat[3..]
@@ -671,19 +614,12 @@ fn glob_match_inner(pat: &[u8], text: &[u8]) -> bool {
     }
 }
 
-/// High-level compression presets that choose sensible codec pipelines without
-/// requiring users to memorize raw method strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// No compression (store raw bytes).
     Store,
-    /// Prioritize maximum compression throughput and minimal latency.
     Fast,
-    /// Good ratio with fast compression and decompression (recommended default).
     Balanced,
-    /// High compression ratio using stronger settings.
     Max,
-    /// Maximum compression ratio for archival storage.
     Ultra,
 }
 
@@ -701,7 +637,6 @@ impl Preset {
         }
     }
 
-    /// Resolve this preset into a concrete ArcMax [`crate::Method`].
     pub fn arcmax_method(self) -> crate::Method {
         use crate::codec::lzma::LzmaOptions;
         use crate::Method;
@@ -759,7 +694,6 @@ impl Preset {
         }
     }
 
-    /// Resolve this preset into a FreeArc `(method_string, compression_level)` pair.
     pub fn freearc_spec(self) -> (&'static str, i32) {
         match self {
             Self::Store => ("storing", 0),
@@ -788,8 +722,6 @@ enum BuilderInput {
     },
 }
 
-/// High-level ergonomic builder for creating ArcMax or FreeArc archives with
-/// presets, bounded memory, parallelism, encryption, and file-type grouping.
 pub struct ArchiveBuilder {
     format: ArchiveFormat,
     preset: Option<Preset>,
@@ -914,8 +846,6 @@ impl ArchiveBuilder {
         self
     }
 
-    /// Sort collected files by detected [`crate::filetype::FileTypeHint`] before
-    /// packing so homogeneous files share solid blocks.
     pub fn group_by_type(mut self, enabled: bool) -> Self {
         self.group_by_type = enabled;
         self
@@ -926,7 +856,6 @@ impl ArchiveBuilder {
         self
     }
 
-    /// Add an in-memory file payload under `archive_path`.
     pub fn add_bytes(mut self, archive_path: impl Into<String>, data: Vec<u8>) -> Self {
         let archive_path = archive_path.into();
         let hint = crate::filetype::detect(&archive_path, &data[..data.len().min(64)]);
@@ -938,7 +867,6 @@ impl ArchiveBuilder {
         self
     }
 
-    /// Recursively collect a file or directory from disk in a single filesystem pass.
     pub fn add_path(mut self, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let meta = std::fs::metadata(path)?;
@@ -966,7 +894,6 @@ impl ArchiveBuilder {
         Ok(self)
     }
 
-    /// Build and write the archive to `output_path`.
     pub fn finish(mut self, output_path: impl AsRef<Path>) -> Result<()> {
         if self.block_size == 0 {
             return Err(ArcError::InvalidMethod(
@@ -1171,7 +1098,6 @@ fn collect_dir_recursive(
     Ok(())
 }
 
-/// Sanitize a relative archive entry path to prevent directory traversal.
 pub fn sanitize_entry_path(raw: &str) -> Result<std::path::PathBuf> {
     crate::formats::freearc::reader::sanitize_relative_path(raw).map_err(ArcError::from_anyhow)
 }
@@ -1209,20 +1135,17 @@ mod tests {
         };
         assert!(paths.len() >= 3);
 
-        // Open explicitly via open_volumes
         let mut r1 = AnyArchiveReader::open_volumes(&paths[0], None).unwrap();
         assert_eq!(r1.format(), ArchiveFormat::ArcMax);
         assert_eq!(r1.entries().len(), 2);
         assert_eq!(r1.verify_all().unwrap().0, 2);
 
-        // Open via open_file with .001 path
         let mut r2 = AnyArchiveReader::open_file(&paths[0], None).unwrap();
         let out_dir = root.join("extracted");
         assert_eq!(r2.extract_to_dir(&out_dir, |_| {}).unwrap(), 2);
         assert_eq!(std::fs::read(out_dir.join("one.txt")).unwrap(), file1);
         assert_eq!(std::fs::read(out_dir.join("two.txt")).unwrap(), file2);
 
-        // Open via open_file with base path (`bundle.arc` auto-resolves `bundle.arc.001`)
         let mut r3 = AnyArchiveReader::open_file(&base, None).unwrap();
         assert_eq!(r3.verify_all().unwrap().0, 2);
 

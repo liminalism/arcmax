@@ -15,17 +15,6 @@ use crate::codec::ppmd::{
 use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
 use crate::error::{ArcError, Result};
 
-/// PPMd codec supporting all pure-Rust variants:
-/// - `I`: FreeArc PPMd Variant I rev. 1 (orders `2..=128`, `r0`/`r1`/`r2`)
-/// - `H`: Shkarin PPMdH / 7z PPMd7a with Subbotin carryless range coder (orders `2..=64`)
-/// - `Seven`: 7-Zip PPMd7 (orders `2..=64`, 7-Zip carry range coder)
-/// - `Eight`: ZIP method 98 / PPMd8 (orders `2..=16`, `r0`/`r1`)
-/// - `J`: Shkarin PPMd Variant J rev. 1 (orders `2..=128`, `r0`/`r1`/`r2`)
-/// - `Rar3`: RAR3 PPMd Variant H-derived model (orders `2..=64`)
-/// - `G`: Shkarin PPMd Variant G (orders `2..=128`, `r0`/`r1`)
-///
-/// Uses size-prepend framing: 8-byte LE uncompressed-size header precedes the
-/// entropy-coded stream so the decoder knows how much to read.
 pub struct PpmdCodec {
     options: PpmdOptions,
 }
@@ -35,12 +24,10 @@ impl PpmdCodec {
         Self { options }
     }
 
-    /// Pack `PpmdOptions` into the 2-byte little-endian ZIP method 98 header.
     pub fn pack_zip_method98_header(options: &PpmdOptions) -> Result<[u8; 2]> {
         pack_zip_method98_header(options)
     }
 
-    /// Unpack a 2-byte little-endian ZIP method 98 header into `PpmdOptions`.
     pub fn unpack_zip_method98_header(bytes: [u8; 2]) -> Result<PpmdOptions> {
         unpack_zip_method98_header(bytes)
     }
@@ -367,7 +354,6 @@ mod tests {
 
     #[test]
     fn ppmd_i_memory_exhaustion_r0_r1_r2() {
-        // Use small 4 KiB sub-allocator with diverse data to exercise r0/r1/r2 restoration.
         let mut data = Vec::with_capacity(16 * 1024);
         for i in 0..16384u32 {
             data.push(((i.wrapping_mul(2654435761) >> 16) ^ i) as u8);
@@ -425,7 +411,6 @@ mod tests {
             assert_eq!(unpacked, opts);
             codec_roundtrip(&sample, unpacked);
         }
-        // Order 17 or Freeze must fail validation / ZIP header packing.
         assert!(PpmdOptions::new(17, 4 * 1024 * 1024, PpmdVariant::Eight)
             .validate()
             .is_err());
@@ -521,7 +506,6 @@ mod tests {
             assert_eq!(decoded, sample);
         }
 
-        // If official FreeArc Arc.exe is present in repo, verify bit-exact golden stream parity!
         let arc_exe = std::path::Path::new("D:\\projects\\arcmax\\FreeArc\\bin\\Arc.exe");
         if arc_exe.exists() {
             let tmp_dir = std::env::temp_dir().join(format!(
@@ -548,9 +532,6 @@ mod tests {
                     String::from_utf8_lossy(&status.stderr)
                 );
 
-                // Extract raw PPMd I.1 compressed block from the Arc archive (starts at offset 31
-                // right after the 8-byte Header block + 23-byte Header descriptor) and verify
-                // bit-exact parity with compress_ppmd_i_stream + FreeArcReader extraction!
                 let arc_bytes = std::fs::read(&arc_path).unwrap();
                 let mut rust_compressed = Vec::new();
                 compress_ppmd_i_stream(
@@ -582,7 +563,6 @@ mod tests {
                 .unwrap();
                 assert_eq!(rust_decoded, sample);
 
-                // Also verify FreeArcReader reads and extracts the Arc.exe archive cleanly.
                 let file = std::fs::File::open(&arc_path).unwrap();
                 let reader =
                     crate::formats::freearc::reader::FreeArcReader::new(file, None).unwrap();
@@ -590,7 +570,6 @@ mod tests {
                 assert_eq!(extracted, sample);
             }
 
-            // Stress bit-exact parity with Arc.exe under memory exhaustion (r0/r1/r2)
             let mut diverse = Vec::with_capacity(96 * 1024);
             for i in 0..(96 * 1024u32) {
                 diverse.push(((i.wrapping_mul(2654435761) >> 16) ^ (i >> 3)) as u8);

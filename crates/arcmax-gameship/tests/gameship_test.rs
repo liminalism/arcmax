@@ -72,7 +72,6 @@ fn build_synthetic_glb(grid: usize, tex_w: u32, tex_seed: u8) -> Vec<u8> {
         }
     }
 
-    // Exact area-weighted normals.
     let mut acc = vec![[0.0f64; 3]; nverts];
     for tri in tris.chunks_exact(3) {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -192,7 +191,6 @@ fn build_synthetic_glb(grid: usize, tex_w: u32, tex_seed: u8) -> Vec<u8> {
 
 #[test]
 fn tipsify_improves_acmr_and_splits_over_65k_verts() {
-    // 260 x 260 grid = 67,600 vertices (> u16::MAX = 65,535)
     let g = 260usize;
     let nverts = g * g;
     let mut tris = Vec::with_capacity((g - 1) * (g - 1) * 6);
@@ -206,7 +204,6 @@ fn tipsify_improves_acmr_and_splits_over_65k_verts() {
         }
     }
 
-    // Scramble triangle order to make ACMR terrible before Tipsify.
     let ntris = tris.len() / 3;
     let mut scrambled = Vec::with_capacity(tris.len());
     let mut idx = 0usize;
@@ -223,7 +220,6 @@ fn tipsify_improves_acmr_and_splits_over_65k_verts() {
         "Tipsify should strongly improve ACMR: before={acmr_before:.3}, after={acmr_after:.3}"
     );
 
-    // Split into <= 65,535-vertex u16 meshlets.
     let meshlets = split_into_u16_meshlets(&opt, u16::MAX as usize);
     assert!(meshlets.len() >= 2, "67,600 verts must split into >= 2 meshlets");
     let mut total_tris = 0usize;
@@ -298,7 +294,6 @@ fn cook_glb_presets_khr_quant_and_glbs_roundtrip() {
             );
         }
 
-        // Verify GLBS -> Zstd -> decompress_glb_ship is byte-exact to cooked GLB!
         let method = "zstd:3".parse().unwrap();
         let (packed, packed_rep) = compress_glb_ship(&raw, opts, method).unwrap();
         let unpacked = decompress_glb_ship(&packed).unwrap();
@@ -328,12 +323,10 @@ fn texture_downscale_jpeg_and_bcn_encoders() {
         }
     }
 
-    // Area-box downscale 64x64 -> 32x32.
     let (small, sw, sh) = downscale_pixels(&rgb, w, h, 3, 32);
     assert_eq!((sw, sh), (32, 32));
     assert_eq!(small.len(), (32 * 32 * 3) as usize);
 
-    // Pure-Rust baseline JPEG encode -> decode round-trip.
     let jpg = encode_baseline_jpeg_rgb(&rgb, w, h, 3, 85);
     assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
     let dec = decode_baseline_jpeg(&jpg).expect("decode baseline JPEG");
@@ -346,7 +339,6 @@ fn texture_downscale_jpeg_and_bcn_encoders() {
         / rgb.len() as f64;
     assert!(mean_diff < 12.0, "JPEG mean pixel error too high: {mean_diff}");
 
-    // BC1 (4 bpp): 64x64 = 16x16 blocks * 8 bytes = 2048 bytes.
     let bc1 = encode_bc1(&rgb, w, h, 3);
     assert_eq!(bc1.len(), (w as usize / 4) * (h as usize / 4) * 8);
     let bc1_dec = decode_bc1_rgb(&bc1, w, h);
@@ -359,18 +351,15 @@ fn texture_downscale_jpeg_and_bcn_encoders() {
         / rgb.len() as f64;
     assert!(bc1_diff < 8.0, "BC1 mean RGB error too high: {bc1_diff}");
 
-    // BC5 (8 bpp): 64x64 = 16x16 blocks * 16 bytes = 4096 bytes.
     let bc5 = encode_bc5_rg(&rgb, w, h, 3);
     assert_eq!(bc5.len(), (w as usize / 4) * (h as usize / 4) * 16);
 }
 
 #[test]
 fn amxg_asset_and_package_dedup_o1_load() {
-    // Build two models that share identical textures (same seed) and different grids.
     let glb_a = build_synthetic_glb(20, 128, 42);
     let glb_b = build_synthetic_glb(24, 128, 42);
 
-    // Test standalone AMXG serialization round-trip with BCn textures enabled.
     let mut ship_bcn = GlbShipPreset::Balanced.options();
     ship_bcn.encode_bcn_textures = true;
     ship_bcn.max_texture_dim = Some(64);
@@ -389,7 +378,6 @@ fn amxg_asset_and_package_dedup_o1_load() {
     assert_eq!(rt.meshlets[0].normals_oct, asset.meshlets[0].normals_oct);
     assert_eq!(rt.meshlets[0].uvs_q, asset.meshlets[0].uvs_q);
 
-    // Build an AmxgPackage from both GLBs on disk and verify texture deduplication!
     let tmp = std::env::temp_dir().join(format!(
         "arcmax_gameship_test_{}",
         std::process::id()
@@ -418,7 +406,6 @@ fn amxg_asset_and_package_dedup_o1_load() {
         "2 models sharing the same 2 textures must deduplicate to 2 unique textures"
     );
 
-    // Open in O(1) and load meshes + textures directly.
     let mut pkg = AmxgPackage::open(&out_arc).unwrap();
     assert_eq!(pkg.list_meshes().len(), 2);
     assert_eq!(pkg.list_textures().len(), 2);
@@ -429,7 +416,6 @@ fn amxg_asset_and_package_dedup_o1_load() {
     assert_eq!((tex0.width, tex0.height), (64, 64));
     assert!(!tex0.data.is_empty());
 
-    // Also test non-BCn texture downscaling (PNG/JPEG).
     let mut ship_tex = GlbShipPreset::Balanced.options();
     ship_tex.max_texture_dim = Some(64);
     ship_tex.texture_quality = Some(82);
@@ -437,7 +423,6 @@ fn amxg_asset_and_package_dedup_o1_load() {
     assert_eq!(textures2[0].tex_ref.format, AmxgTextureFormat::Png);
     assert_eq!(textures2[1].tex_ref.format, AmxgTextureFormat::Jpeg);
     assert_eq!((textures2[0].tex_ref.width, textures2[0].tex_ref.height), (64, 64));
-    // Verify the downscaled PNG inside AMXT is valid PNG.
     let amxt_png = arcmax_gameship::amxg::deserialize_amxt(&textures2[0].serialized_amxt).unwrap();
     let dec_png = decode_png_pixels(&amxt_png.data).unwrap();
     assert_eq!((dec_png.width, dec_png.height), (64, 64));

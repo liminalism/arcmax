@@ -15,7 +15,6 @@ const MM_BITVALUES: [u8; 4] = [8, 16, 24, 32];
 const MM_FAST_CHANNELS: [u8; 2] = [1, 3];
 const MM_FAST_BITVALUES: [u8; 2] = [8, 16];
 
-/// Options for FreeArc Multimedia (`mm`) preprocessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MmOptions {
     pub mode: u8,
@@ -214,7 +213,6 @@ fn unreorder_bytes(buf: &mut [u8], sample_size: usize, scratch: &mut Vec<u8>) {
     buf.copy_from_slice(scratch);
 }
 
-/// Compress `input` into a FreeArc `mm` stream.
 pub fn compress_mm_native<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -357,7 +355,6 @@ pub fn compress_mm_native<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(())
 }
 
-/// Decompress a FreeArc `mm` stream.
 pub fn decompress_mm_native<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -489,7 +486,6 @@ impl Write for CountingWriter<'_> {
     }
 }
 
-/// `Codec` trait wrapper around FreeArc's `mm` multimedia delta preprocessor.
 pub struct MmCodec {
     options: MmOptions,
 }
@@ -613,7 +609,6 @@ mod tests {
         decompress_mm_native(&mut Cursor::new(&enc), &mut dec).unwrap();
         assert_eq!(dec, wav);
 
-        // 24-bit 3-channel with reorder=1 and trailing bytes
         let mut raw24 = Vec::new();
         for i in 0..500u32 {
             for ch in 0..3u32 {
@@ -650,7 +645,6 @@ mod tests {
         codec.decompress(&mut &enc[..], &mut dec).unwrap();
         assert_eq!(dec, text);
 
-        // Headerless 8-bit 1-channel smooth ramp (>= 500 bytes)
         let ramp: Vec<u8> = (0..4096).map(|i| ((i / 2) & 0xFF) as u8).collect();
         let mut enc_r = Vec::new();
         codec.compress(&mut &ramp[..], &mut enc_r).unwrap();

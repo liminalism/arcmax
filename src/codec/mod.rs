@@ -1,6 +1,8 @@
+pub(crate) mod bitcoder;
 pub mod blocked;
 pub mod brotli;
 pub mod brotli_codec;
+pub mod bwt;
 pub mod dict;
 pub mod encrypt;
 pub mod filters;
@@ -34,14 +36,16 @@ pub mod zstd_codec;
 pub use blocked::BlockedCodec;
 pub use brotli::BrotliOptions;
 pub use brotli_codec::BrotliCodec;
+pub use bwt::{BwtCodec, BwtOptions};
 pub use dict::DictCodec;
 pub use dict::DictOptions;
 pub use encrypt::EncryptionCodec;
+pub use filters::{FotCodec, FotFilter, FotMode, FotOptions};
 pub use filters::{
-    AmxfCodec, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter, BcjArm64Options, BcjX86Filter,
+    AmxfCodec, AmxfFilter, AmxfMode, AmxfOptions, Bcj2Codec, BcjArm64Filter, BcjArm64Options, BcjX86Filter,
     BcjX86Options, DeltaFilter, DeltaOptions, DispackFilter, DispackOptions, Filter,
     FloatPrecision, FloatXorFilter, FloatXorOptions, GlbCodec, GlbFilter, GlbImageMode,
-    GlbNormalMode, GlbOptions, LpcFilter, LpcOptions, RawBayerFilter, RawBayerOptions, RowFilter,
+    GlbNormalMode, GlbOptions, JxlOptions, LpcFilter, LpcOptions, RawBayerFilter, RawBayerOptions, RowFilter,
     RowFilterOptions,
 };
 pub use grzip::GrzipOptions;

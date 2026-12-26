@@ -92,9 +92,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
 
     let stage_files: &[(&str, &str)] = &[("text.txt", "text.txt"), ("sub/nested.txt", "sub/nested.txt")];
 
-    // Note: `Arc.exe` 0.666 routes `-msrep` to external `srep.exe` in `arc.ini` (not bundled
-    // in `FreeArc/bin/`), so `srep` in FreeArc containers is tested via `FreeArcWriter` ->
-    // `FreeArcReader` in `freearc_writer_srep_roundtrip` below.
     let cases = [
         GoldenCase { archive: "ppmd_r0.arc", password: None, expect_dirs: true, expected_files: stage_files },
         GoldenCase { archive: "ppmd_r1.arc", password: None, expect_dirs: true, expected_files: stage_files },
@@ -138,7 +135,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
             }
         };
 
-        // Verify Header block & Directory block in Footer control_blocks
         assert!(
             reader.footer.control_blocks.len() >= 2,
             "{}: expected Header + Directory control blocks",
@@ -157,7 +153,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
             case.archive
         );
 
-        // Verify non-zero timestamps on all entries and `is_dir` entries when expected
         let mut saw_dir_entry = false;
         for f in &reader.directory.files {
             assert_ne!(
@@ -178,7 +173,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
             );
         }
 
-        // 1. Buffered extraction path
         let mut buffered: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut buffered_dirs: Vec<String> = Vec::new();
         if let Err(e) = reader.extract_all_with_callback(|progress, is_dir, data| {
@@ -225,7 +219,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
             );
         }
 
-        // 2. Streaming verification + streaming extraction path
         if let Err(e) = reader.verify_all() {
             failures.push(format!("{}: verify_all failed: {e:#}", case.archive));
             continue;
@@ -273,7 +266,6 @@ fn golden_freearc_fixtures_verify_and_extract_buffered_and_streaming() {
     }
     assert!(failures.is_empty(), "Golden fixture failures:\n{}", failures.join("\n"));
 
-    // Encrypted golden archives must reject wrong or missing passwords
     for enc_arc in [
         "enc_aes_ctr.arc",
         "enc_twofish_cfb.arc",
@@ -301,7 +293,6 @@ fn freearc_writer_srep_and_fixed_flag_encryption_roundtrip() {
     let srep_bytes = fs::read(fx.join("srep_data.bin")).unwrap();
     let text_bytes = fs::read(fx.join("text.txt")).unwrap();
 
-    // SREP + SREP+LZMA via FreeArcWriter -> FreeArcReader
     for method in ["srep", "srep+lzma:1mb"] {
         let mut w = FreeArcWriter::new(
             Cursor::new(Vec::new()),
@@ -325,7 +316,6 @@ fn freearc_writer_srep_and_fixed_flag_encryption_roundtrip() {
         assert_eq!(bytes, srep_bytes.len() as u64);
     }
 
-    // `:f` (UTF-8 password encoding) across all 4 ciphers & both CTR/CFB modes
     for enc in [
         "aes-256/ctr:f",
         "aes-256/cfb:f",
@@ -446,7 +436,6 @@ fn freearc_writer_archives_verified_and_extracted_by_official_arc_exe() {
         let arc_str = arc_path.to_str().unwrap();
         let pw_arg = pwd.map(|p| format!("-p{p}"));
 
-        // `Arc.exe t`
         let mut t_args = vec!["t", "-y"];
         if let Some(ref pa) = pw_arg {
             t_args.push(pa);
@@ -460,7 +449,6 @@ fn freearc_writer_archives_verified_and_extracted_by_official_arc_exe() {
             String::from_utf8_lossy(&t_out.stderr)
         );
 
-        // `Arc.exe x`
         let dp_arg = format!("-dp{}", out_dir.display());
         let mut x_args = vec!["x", "-y"];
         if let Some(ref pa) = pw_arg {
@@ -495,7 +483,6 @@ fn freearc_writer_archives_verified_and_extracted_by_official_arc_exe() {
             "Arc.exe x nested mismatch for {method} ({enc:?})"
         );
 
-        // Check `Arc.exe l` reports expected 2024-06-15 timestamp on sample case
         if idx == 0 {
             let l_out = run_arc_exe_with_timeout(&arc_exe, &["l", "-y", arc_str], timeout);
             assert!(l_out.status.success());

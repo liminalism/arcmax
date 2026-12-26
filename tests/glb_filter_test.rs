@@ -9,14 +9,6 @@ use arcmax::codec::filters::Filter;
 use arcmax::filetype::{detect, suggest_pipeline, FileTypeHint, SuggestionConfig};
 use arcmax::{CodecPipeline, Method};
 
-/// Build a synthetic, valid GLB 2.0 mesh with:
-/// - Grid of `(grid x grid)` vertices, optionally scrambled by a deterministic permutation
-/// - Optional unreferenced trailing vertices
-/// - Optional special IEEE-754 bit patterns (-0.0, NaN payload, subnormal)
-/// - Exact area-weighted vertex normals (or quantized duplicate normals)
-/// - `TEXCOORD_0`, `JOINTS_0` (VEC4:u16), `WEIGHTS_0` (VEC4:f32)
-/// - Non-zero alignment gap bytes between bufferViews
-/// - Embedded PNG & JPEG image bufferViews
 fn build_synthetic_glb(
     grid: usize,
     scramble: bool,
@@ -28,7 +20,6 @@ fn build_synthetic_glb(
     let base_verts = grid * grid;
     let nverts = base_verts + extra_unref;
 
-    // Build grid positions & UVs in row-major order.
     let mut pos_orig = Vec::with_capacity(nverts);
     let mut uv_orig = Vec::with_capacity(nverts);
     for y in 0..grid {
@@ -52,7 +43,6 @@ fn build_synthetic_glb(
         uv_orig.push([0.25f32.to_bits(), 0.75f32.to_bits()]);
     }
 
-    // Build triangles over grid.
     let mut tris = Vec::new();
     for y in 0..(grid - 1) {
         for x in 0..(grid - 1) {
@@ -64,7 +54,6 @@ fn build_synthetic_glb(
         }
     }
 
-    // Compute exact area-weighted normals (or duplicate flat normals).
     let mut nrm_orig = vec![[0u32; 3]; nverts];
     if flat_normals {
         let palette = [
@@ -111,16 +100,14 @@ fn build_synthetic_glb(
     }
 
     if inject_special_floats && nverts > 5 {
-        pos_orig[0][0] = 0x8000_0000; // -0.0
-        pos_orig[1][1] = 0x0000_0001; // smallest positive subnormal
-        pos_orig[2][2] = 0x7FC0_1234; // custom quiet NaN payload
-        pos_orig[3][0] = 0xFFC0_4321; // negative quiet NaN payload
+        pos_orig[0][0] = 0x8000_0000;
+        pos_orig[1][1] = 0x0000_0001;
+        pos_orig[2][2] = 0x7FC0_1234;
+        pos_orig[3][0] = 0xFFC0_4321;
     }
 
-    // Optional deterministic vertex scramble (simulating Tripo hash-table order).
     let mut perm: Vec<usize> = (0..nverts).collect();
     if scramble {
-        // Simple bijective stride coprime to nverts (find smallest odd coprime > nverts/3).
         let mut step = (nverts / 3) | 1;
         fn gcd(mut a: usize, mut b: usize) -> usize {
             while b != 0 {
@@ -149,13 +136,11 @@ fn build_synthetic_glb(
     }
     let idx_final: Vec<u32> = tris.iter().map(|&v| perm[v as usize] as u32).collect();
 
-    // Pack BIN chunk with explicit non-zero gap bytes between bufferViews!
     let mut bin = Vec::new();
     let push_gap = |bin: &mut Vec<u8>, marker: u8| {
         bin.extend_from_slice(&[marker, marker.wrapping_add(1), marker.wrapping_add(2), 0xAB]);
     };
 
-    // BV 0: Indices
     let idx_off = bin.len();
     if use_u16_idx {
         for &v in &idx_final {
@@ -169,7 +154,6 @@ fn build_synthetic_glb(
     let idx_len = bin.len() - idx_off;
     push_gap(&mut bin, 0x11);
 
-    // BV 1: POSITION
     let pos_off = bin.len();
     for p in &pos_final {
         for &u in p {
@@ -179,7 +163,6 @@ fn build_synthetic_glb(
     let pos_len = bin.len() - pos_off;
     push_gap(&mut bin, 0x22);
 
-    // BV 2: NORMAL
     let nrm_off = bin.len();
     for n in &nrm_final {
         for &u in n {
@@ -189,7 +172,6 @@ fn build_synthetic_glb(
     let nrm_len = bin.len() - nrm_off;
     push_gap(&mut bin, 0x33);
 
-    // BV 3: TEXCOORD_0
     let uv_off = bin.len();
     for uv in &uv_final {
         for &u in uv {
@@ -198,7 +180,6 @@ fn build_synthetic_glb(
     }
     let uv_len = bin.len() - uv_off;
 
-    // BV 4: JOINTS_0 (VEC4:u16)
     let jnt_off = bin.len();
     for v in 0..nverts {
         let base = (v % 16) as u16;
@@ -208,7 +189,6 @@ fn build_synthetic_glb(
     }
     let jnt_len = bin.len() - jnt_off;
 
-    // BV 5: Embedded fake JPEG blob
     let img_off = bin.len();
     let mut fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
     for i in 0..4092u32 {
@@ -217,7 +197,6 @@ fn build_synthetic_glb(
     bin.extend_from_slice(&fake_jpg);
     let img_len = bin.len() - img_off;
 
-    // Pad BIN to 4-byte boundary with non-zero bytes to verify exact padding preservation!
     while bin.len() % 4 != 0 {
         bin.push(0x55);
     }
@@ -383,7 +362,6 @@ fn arcmax_and_freearc_archives_exact_and_reorder_roundtrip() {
     let canon = canonicalize_glb(&glb);
     let txt = b"hello sidecar metadata json".to_vec();
 
-    // 1. ArcMax exact (`glb+zstd:3`)
     {
         let mut buf = Cursor::new(Vec::new());
         let mut w = ArchiveWriter::new(&mut buf)
@@ -399,7 +377,6 @@ fn arcmax_and_freearc_archives_exact_and_reorder_roundtrip() {
         assert_eq!(r.extract("meta.json").unwrap(), txt);
     }
 
-    // 2. ArcMax reorder (`glb:reorder+zstd:3`) — BLAKE3 verified!
     {
         let mut buf = Cursor::new(Vec::new());
         let mut w = ArchiveWriter::new(&mut buf)
@@ -415,7 +392,6 @@ fn arcmax_and_freearc_archives_exact_and_reorder_roundtrip() {
         assert_eq!(r.extract("meta.json").unwrap(), txt);
     }
 
-    // 3. FreeArc exact (`glb+lzma`)
     {
         let mut buf = Cursor::new(Vec::new());
         let mut w = FreeArcWriter::new(
@@ -446,7 +422,6 @@ fn arcmax_and_freearc_archives_exact_and_reorder_roundtrip() {
         assert_eq!(extracted.get("meta.json").unwrap(), &txt);
     }
 
-    // 4. FreeArc reorder (`glb:reorder+zstd`) — CRC-32 verified!
     {
         let mut buf = Cursor::new(Vec::new());
         let mut w = FreeArcWriter::new(
@@ -497,8 +472,7 @@ fn corrupt_glbf_stream_rejected_cleanly() {
     let mut f = GlbFilter::new(GlbOptions::default());
     let mut out = Vec::new();
     assert!(f.decode(b"BAD!", &mut out).is_err());
-    // Valid magic + version + flags + TAG_GLB with absurd orig_len
     let mut crafted = b"GLBF\x01\x00\x02".to_vec();
-    crafted.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]); // huge varint
+    crafted.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]);
     assert!(f.decode(&crafted, &mut out).is_err());
 }

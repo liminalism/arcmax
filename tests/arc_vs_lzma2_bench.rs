@@ -1,20 +1,4 @@
-﻿//! Comprehensive ARC specialty codecs vs LZMA2 / 7-Zip Ultra benchmark.
-//!
-//! Answers: "Where (if anywhere) do ARC's specialized codecs beat LZMA2-Ultra
-//! in compression ratio, encode speed, or decode speed?"
-//!
-//! Run in release mode:
-//! ```powershell
-//! cargo test --release --test arc_vs_lzma2_bench -- --ignored --nocapture
-//! ```
-//!
-//! Optional: benchmark any custom file or folder directly:
-//! ```powershell
-//! $env:ARCMAX_BENCH_PATH="C:\path\to\file_or_folder"
-//! cargo test --release --test arc_vs_lzma2_bench custom_path -- --ignored --nocapture
-//! ```
-
-use std::fs;
+﻿use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -152,7 +136,6 @@ fn run_method(label: &str, method: Method, data: &[u8]) -> BenchRow {
     }
 }
 
-/// Optionally benchmark real `7z.exe` CLI (LZMA2 Ultra `-mx=9`) if available on PATH.
 fn run_7z_ultra(data: &[u8], tag: &str) -> Option<BenchRow> {
     let tmp = std::env::temp_dir().join(format!("arcmax_bench_7z_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -314,7 +297,6 @@ fn collect_files(roots: &[&str], exts: &[&str], max_bytes: usize) -> Vec<u8> {
     out
 }
 
-/// Realistic 16-bit stereo 44.1 kHz PCM audio (harmonics + slow vibrato + envelope + subtle dither).
 fn synth_realistic_pcm_wav(bytes: usize) -> Vec<u8> {
     let frames = bytes / 4;
     let mut out = Vec::with_capacity(frames * 4);
@@ -322,7 +304,7 @@ fn synth_realistic_pcm_wav(bytes: usize) -> Vec<u8> {
     let mut next_noise = || -> f64 {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let v = ((rng >> 33) as i32) as f64 / (i32::MAX as f64);
-        v * 24.0 // subtle ~12-bit noise floor
+        v * 24.0
     };
     for i in 0..frames {
         let t = i as f64 / 44100.0;
@@ -348,7 +330,6 @@ fn synth_realistic_pcm_wav(bytes: usize) -> Vec<u8> {
     out
 }
 
-/// Realistic smooth 32-bit IEEE-754 scientific/sensor time series (4 channels x f32).
 fn synth_scientific_floats(bytes: usize) -> Vec<u8> {
     let rows = bytes / 16;
     let mut out = Vec::with_capacity(rows * 16);
@@ -371,7 +352,6 @@ fn synth_scientific_floats(bytes: usize) -> Vec<u8> {
     out
 }
 
-/// Deterministic high-entropy incompressible filler (simulates compressed media in a backup).
 fn synth_incompressible(bytes: usize) -> Vec<u8> {
     let mut out = vec![0u8; bytes];
     let mut s: u64 = 0x1234_5678_9ABC_DEF0;
@@ -387,9 +367,6 @@ fn synth_incompressible(bytes: usize) -> Vec<u8> {
 #[test]
 #[ignore = "comprehensive ARC vs LZMA2 benchmark; run with --release -- --ignored --nocapture"]
 fn arc_specialty_vs_lzma2_matrix() {
-    // ------------------------------------------------------------------------
-    // 1. English Prose / Markdown Docs (~1.84 MiB)
-    // ------------------------------------------------------------------------
     let prose = collect_files(
         &[r"D:\projects\openarc\misc\llm-doc", r"D:\projects\AKR"],
         &["md"],
@@ -425,9 +402,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("1. English Prose / Markdown Docs (real .md)", &prose, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 2. Source Code Corpus: Rust + C/C++ (~3.48 MiB)
-    // ------------------------------------------------------------------------
     let code = collect_files(
         &[r"D:\projects\arcmax\src", r"D:\projects\arcmax\freearc_cpp_lib"],
         &["rs", "cpp", "c", "h", "hpp"],
@@ -453,9 +427,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("2. Source Code Corpus (real .rs/.cpp/.c/.h)", &code, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 3. Compiled x86-64 Windows Executables (~14.06 MiB)
-    // ------------------------------------------------------------------------
     let mut exe_data = Vec::new();
     for p in [
         r"D:\projects\arcmax\target\release\arcmax.exe",
@@ -493,9 +464,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("3. Real Windows x86-64 Executables (arcmax.exe + openarc.exe)", &exe_data, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 4. Structured SQLite Databases (~4.6 MiB real .sqlite files)
-    // ------------------------------------------------------------------------
     let sqlite = collect_files(
         &[
             r"D:\projects\AKR\.akr\cache",
@@ -524,18 +492,11 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("4. Structured SQLite Databases (real .sqlite)", &sqlite, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 5. Long-Range Backup Deduplication (>64 MiB separation â€” beyond LZMA2 dict)
-    //    [14 MiB EXE + 3.5 MiB code] + [64 MiB incompressible media] + [modified copy]
-    // ------------------------------------------------------------------------
     if !exe_data.is_empty() && !code.is_empty() {
         let mut v1 = Vec::new();
         v1.extend_from_slice(&exe_data);
         v1.extend_from_slice(&code);
         let mut v2 = v1.clone();
-        // Simulate an unaligned versioned backup: insert 37 bytes at the start and
-        // mutate ~10% of v2 in contiguous 64 KiB regions, leaving 90% unchanged
-        // >64 MiB away from v1.
         v2.splice(0..0, vec![0xAAu8; 37]);
         let mut pos = 37usize;
         while pos < v2.len() {
@@ -577,9 +538,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         );
     }
 
-    // ------------------------------------------------------------------------
-    // 6A. Uncompressed 16-bit Stereo PCM Audio (4 MiB)
-    // ------------------------------------------------------------------------
     let pcm = synth_realistic_pcm_wav(4 * 1024 * 1024);
     {
         let mut rows = vec![
@@ -613,9 +571,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("6A. Uncompressed 16-bit Stereo PCM Audio (4 MiB WAV payload)", &pcm, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 6B. Structured 32-bit IEEE-754 Scientific Float Table (4 MiB)
-    // ------------------------------------------------------------------------
     let floats = synth_scientific_floats(4 * 1024 * 1024);
     {
         let mut rows = vec![
@@ -644,9 +599,6 @@ fn arc_specialty_vs_lzma2_matrix() {
         print_table("6B. 32-bit IEEE-754 Multi-Channel Float Table (4 MiB)", &floats, &rows);
     }
 
-    // ------------------------------------------------------------------------
-    // 7. Already-Compressed Media Control (JPEG + PNG + Zstd blob)
-    // ------------------------------------------------------------------------
     let mut media = Vec::new();
     for p in [
         r"D:\projects\openarc\screen.jpg",

@@ -19,7 +19,6 @@ fn validate_j_options(options: PpmdOptions) -> Result<()> {
     Ok(())
 }
 
-/// Pure-Rust Shkarin PPMd Variant J rev. 1 encoder (orders `2..=128`, `r0`/`r1`/`r2`).
 pub struct PpmdJEncoder<W: Write> {
     model: PpmdJModel,
     rc: RangeEncoder<W>,
@@ -76,7 +75,6 @@ impl<W: Write> Write for PpmdJEncoder<W> {
     }
 }
 
-/// Pure-Rust Shkarin PPMd Variant J rev. 1 decoder (orders `2..=128`, `r0`/`r1`/`r2`).
 pub struct PpmdJDecoder<R: Read> {
     model: PpmdJModel,
     rc: RangeDecoder<R>,

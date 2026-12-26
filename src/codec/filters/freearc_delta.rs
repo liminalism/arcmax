@@ -5,7 +5,6 @@ use std::io::{Read, Write};
 
 use crate::error::{ArcError, Result};
 
-/// Default block size for FreeArc table-detecting `delta` (8 MiB).
 pub const DEFAULT_FREEARC_DELTA_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 const MAX_DELTA_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DELTA_TABLE_BYTES: usize = 64 * 1024 * 1024;
@@ -222,7 +221,6 @@ fn analyze_table(n: usize, table: &[u8], rows: usize, do_diff: &mut [bool], immu
         do_diff[..n].fill(true);
         return;
     }
-    // Single sequential row-major scan (cache-friendly vs column-major striding).
     let mut neq = [0usize; MAX_ELEMENT_SIZE];
     for i in 0..rows.saturating_sub(1) {
         let cur = &table[i * n..(i + 1) * n];
@@ -528,9 +526,6 @@ fn read_lazy_up_to<R: Read + ?Sized>(
     Ok(total)
 }
 
-/// Compress `input` using FreeArc's table-detecting `delta` filter.
-///
-/// If `block_size == 0`, defaults to `DEFAULT_FREEARC_DELTA_BLOCK_SIZE` (8 MiB).
 pub fn compress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -583,7 +578,6 @@ pub fn compress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
     Ok(())
 }
 
-/// Decompress a FreeArc table-detecting `delta` stream.
 pub fn decompress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
     input: &mut R,
     output: &mut W,
@@ -703,10 +697,6 @@ mod tests {
 
     #[test]
     fn detects_and_roundtrips_binary_tables_with_immutable_columns() {
-        // Build a synthetic binary file containing:
-        // 1) A 4-byte monotonic table (like pointer/offset table)
-        // 2) Random padding
-        // 3) A 12-byte table with immutable columns + monotonic uint32/uint16 columns
         let mut data = Vec::new();
         data.extend_from_slice(b"HEADER_PADDING_0123456789ABCDEF_");
 
@@ -717,7 +707,6 @@ mod tests {
         data.extend_from_slice(&[0x55; 128]);
 
         for i in 0..500u32 {
-            // 12-byte records: [const 0xAA, const 0xBB, u32 ramp, u16 ramp, const 0xCC, const 0xDD, u16 ramp2]
             data.push(0xAA);
             data.push(0xBB);
             data.extend_from_slice(&(10_000 + i * 24).to_le_bytes());
@@ -731,7 +720,6 @@ mod tests {
 
         let mut enc = Vec::new();
         compress_freearc_delta_stream(&mut Cursor::new(&data), &mut enc, 4096).unwrap();
-        // Verify at least one table was actually detected across the blocks!
         let first_table_size = i32::from_le_bytes(enc[4..8].try_into().unwrap());
         assert!(first_table_size > 0, "expected at least one detected table");
 
@@ -747,7 +735,6 @@ mod tests {
             for r in 0..300i32 {
                 let start = data.len();
                 data.resize(start + n, 0);
-                // Put an immutable column at 0 if n >= 5, and a monotonic i16 at end
                 if n >= 5 {
                     data[start] = 0x7F;
                 }
@@ -770,25 +757,22 @@ mod tests {
 
     #[test]
     fn corrupt_headers_return_err_without_panic_or_oom() {
-        // Huge data_size (512 MiB)
         let mut huge_data = Vec::new();
         huge_data.extend_from_slice(&(512i32 * 1024 * 1024).to_le_bytes());
         huge_data.extend_from_slice(&0i32.to_le_bytes());
         assert!(decompress_freearc_delta_stream(&mut Cursor::new(&huge_data), &mut Vec::new()).is_err());
 
-        // Huge table_size (128 MiB)
         let mut huge_table = Vec::new();
         huge_table.extend_from_slice(&16i32.to_le_bytes());
         huge_table.extend_from_slice(&(128i32 * 1024 * 1024).to_le_bytes());
         assert!(decompress_freearc_delta_stream(&mut Cursor::new(&huge_table), &mut Vec::new()).is_err());
 
-        // Table rows * n overflows or exceeds block bounds
         let mut bad_rows = Vec::new();
-        bad_rows.extend_from_slice(&16i32.to_le_bytes()); // data_size = 16
-        bad_rows.extend_from_slice(&4i32.to_le_bytes());  // table_size = 4 (1 table)
-        bad_rows.extend_from_slice(&8i32.to_le_bytes());  // skip = 8
-        bad_rows.extend_from_slice(&(1u32 << 4).to_le_bytes()); // N = 4
-        bad_rows.extend_from_slice(&(i32::MAX).to_le_bytes()); // rows overflows/exceeds
+        bad_rows.extend_from_slice(&16i32.to_le_bytes());
+        bad_rows.extend_from_slice(&4i32.to_le_bytes());
+        bad_rows.extend_from_slice(&8i32.to_le_bytes());
+        bad_rows.extend_from_slice(&(1u32 << 4).to_le_bytes());
+        bad_rows.extend_from_slice(&(i32::MAX).to_le_bytes());
         bad_rows.extend_from_slice(&[0u8; 16]);
         assert!(decompress_freearc_delta_stream(&mut Cursor::new(&bad_rows), &mut Vec::new()).is_err());
     }

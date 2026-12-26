@@ -1,4 +1,3 @@
-//! Integration tests for the unified `AMXF` filter specification and `AMX2` SFX workflow.
 #![cfg(feature = "filters-encode")]
 
 use std::io::Cursor;
@@ -40,7 +39,6 @@ fn pipeline_decompress(method: &str, compressed: &[u8]) -> Vec<u8> {
 
 #[test]
 fn amxf_bf16_safetensors_beats_raw_lzma_and_roundtrips_bit_exact() {
-    // Realistic Gaussian-like BF16 neural weights (exponent concentrated around 0x3B..0x3E, high-entropy mantissa)
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut weights = Vec::with_capacity(256 * 1024);
     for i in 0..131_072usize {
@@ -85,7 +83,6 @@ fn amxf_bf16_safetensors_beats_raw_lzma_and_roundtrips_bit_exact() {
 fn amxf_all_dsl_aliases_roundtrip_inside_arcmax_archive() {
     let dir = temp_dir("dsl_archive");
 
-    // 1. Sparse VM image (4 KiB pages with zeros & duplicates)
     let mut vm = vec![0u8; 4096 * 32];
     for i in 0..4096 {
         vm[4096 * 2 + i] = (i & 0xFF) as u8;
@@ -93,14 +90,12 @@ fn amxf_all_dsl_aliases_roundtrip_inside_arcmax_archive() {
         vm[4096 * 19 + i] = ((i * 3) & 0xFF) as u8;
     }
 
-    // 2. ARM64 code buffer
     let mut arm = Vec::with_capacity(4096);
     for i in 0..1024u32 {
         let bl = 0x9400_0000 | ((0x2000u32.wrapping_sub(i * 4) >> 2) & 0x03FF_FFFF);
         arm.extend_from_slice(&bl.to_le_bytes());
     }
 
-    // 3. Structured 16-byte OFL2 event log
     let mut ofb = b"OFL2\x02\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
     for i in 0..1000u64 {
         ofb.extend_from_slice(&(1_718_000_000_000_000u64 + i * 500).to_le_bytes());
@@ -108,11 +103,10 @@ fn amxf_all_dsl_aliases_roundtrip_inside_arcmax_archive() {
         ofb.extend_from_slice(&100u32.to_le_bytes());
     }
 
-    // Test Method::Auto archive routing + explicit pipelines
     let arc_path = dir.join("mixed_auto.arc");
     {
         let f = std::fs::File::create(&arc_path).unwrap();
-        let mut w = ArchiveWriter::new(f).unwrap().with_method(Method::Auto);
+        let mut w = ArchiveWriter::new(f).unwrap().with_method(Method::Adaptive);
         w.add_file("disk.vhdx", &vm).unwrap();
         w.add_file("session.ofb", &ofb).unwrap();
         w.finish().unwrap();
@@ -123,7 +117,6 @@ fn amxf_all_dsl_aliases_roundtrip_inside_arcmax_archive() {
     assert_eq!(std::fs::read(out_dir.join("disk.vhdx")).unwrap(), vm);
     assert_eq!(std::fs::read(out_dir.join("session.ofb")).unwrap(), ofb);
 
-    // Explicit ARM64 BCJ + LZMA & PageDedup + LZMA pipelines
     let arm_c = pipeline_compress("arm64+lzma:1", &arm);
     assert_eq!(pipeline_decompress("arm64+lzma:1", &arm_c), arm);
     let vm_c = pipeline_compress("pagededup+lzma:1", &vm);
@@ -155,7 +148,6 @@ fn end_to_end_cli_creates_and_executes_real_sfx_executable() {
         "bundle.sfx"
     });
 
-    // 1. Create SFX directly via `arcmax create --sfx` with settable options
     let status = Command::new(arcmax_bin)
         .args([
             "create",
@@ -182,7 +174,6 @@ fn end_to_end_cli_creates_and_executes_real_sfx_executable() {
     assert!(status.success(), "arcmax create --sfx failed");
     assert!(sfx_exe.is_file());
 
-    // 2. Run generated SFX with `--info`
     let info_out = Command::new(&sfx_exe)
         .arg("--info")
         .output()
@@ -193,14 +184,12 @@ fn end_to_end_cli_creates_and_executes_real_sfx_executable() {
     assert!(info_txt.contains("Self-extracting test bundle"), "info: {info_txt}");
     assert!(info_txt.contains("License:      present"), "info: {info_txt}");
 
-    // 3. Run generated SFX with `--verify`
     let ver_out = Command::new(&sfx_exe)
         .arg("--verify")
         .output()
         .expect("run sfx --verify");
     assert!(ver_out.status.success(), "sfx --verify failed");
 
-    // 4. Execute generated SFX in `--silent` mode to extract into custom dir
     let dest = dir.join("extracted");
     let ext_out = Command::new(&sfx_exe)
         .args(["--silent", "-o", dest.to_str().unwrap()])

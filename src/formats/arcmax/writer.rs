@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{ArcError, Result};
-use crate::filetype::SuggestionConfig;
+use crate::filetype::{CompressionTarget, SuggestionConfig};
 use crate::formats::arcmax::index::CentralDirectory;
 use crate::formats::arcmax::wire::{
     BlockHeader, FileEntry, Footer, Locator, FLAG_BLOCK_OFFSETS, FLAG_ENCRYPTED, FLAG_RECOVERY,
@@ -16,73 +16,45 @@ use crate::formats::arcmax::wire::{
 };
 use crate::formats::recovery::write_arcmax_recovery;
 use crate::formats::volume::VolumeWriter;
+use crate::method::pipeline::chunk_size_for;
 use crate::method::{CodecPipeline, Method};
 
-/// Default solid-block size threshold: 64 MiB.
+const MIN_ADAPTIVE_SPLIT: usize = 64 * 1024;
 pub const DEFAULT_BLOCK_THRESHOLD: usize = 64 * 1024 * 1024;
 
-/// Progress event emitted after each solid block is compressed and written.
 #[derive(Debug, Clone)]
 pub struct WriteProgress {
-    /// 0-based index of the block just written.
     pub block_id: u32,
-    /// Number of files packed into this block.
     pub files_in_block: usize,
-    /// Uncompressed size of this block in bytes.
     pub block_uncompressed_bytes: u64,
-    /// Compressed size of this block in bytes (as written to disk).
     pub block_compressed_bytes: u64,
-    /// Total uncompressed bytes flushed so far (including this block).
     pub total_uncompressed_bytes: u64,
-    /// Compression ratio for this block (compressed / uncompressed).
     pub block_ratio: f64,
 }
 
-/// Writes an ArcMax archive to any `Write + Seek` sink.
-///
-/// Call [`add_file`] for each file, then [`finish`] to flush and write the
-/// central directory, footer, and locator.
 pub struct ArchiveWriter<W: Write + Seek> {
     output: W,
     block_threshold: usize,
     default_method: Method,
-    /// Accumulated uncompressed data for the current solid block.
     block_buf: Vec<u8>,
-    /// Per-file slices within `block_buf`.
     pending: Vec<PendingEntry>,
     block_id: u32,
     cd: CentralDirectory,
-    /// Whether content-addressed dedup is enabled.
     dedup: bool,
-    /// Cross-block dedup: hash → (block_id, offset_in_block, size) for files in flushed blocks.
     seen_hashes: HashMap<[u8; 32], (u32, u64, u64)>,
-    /// Within-block dedup: hash → (offset_in_block_buf, len) for files in the current pending block.
     block_hashes: HashMap<[u8; 32], (usize, usize)>,
-    /// Total uncompressed bytes flushed across all blocks so far.
     total_uncompressed: u64,
-    /// Optional callback invoked after each block is compressed and written.
     progress_fn: Option<Box<dyn FnMut(WriteProgress) + Send + 'static>>,
-    /// Reed-Solomon recovery parity percentage (0 = disabled, 1..=100 = enabled).
     recovery_percent: u8,
-    /// Bounded spool of the RS-protected span `[0 .. footer_offset + FOOTER_SIZE]`.
     recovery_spool: Option<ProtectedSpool>,
-    /// Optional password used when encrypting blocks (e.g. `Method::Encryption`).
     password: Option<Vec<u8>>,
-    /// True once any flushed block used an encryption stage.
     encrypted_any_block: bool,
-    /// Optional peak memory budget in bytes (bounds solid block size & parallel queue depth).
     memory_limit: Option<usize>,
-    /// Number of worker threads for independent block compression (1 = sequential).
     threads: usize,
-    /// Optional cooperative cancellation flag.
     cancel_token: Option<Arc<AtomicBool>>,
-    /// Reusable compressed output buffer in sequential mode.
     compressed_buf: Vec<u8>,
-    /// Dedicated thread pool for parallel block compression (created lazily when threads > 1).
     pool: Option<Arc<rayon::ThreadPool>>,
-    /// Ordered FIFO queue of in-flight parallel block compression jobs.
     in_flight: VecDeque<mpsc::Receiver<Result<CompletedBlock>>>,
-    /// Recorded byte offset of each written block header (for O(1) seekable open).
     block_offsets: Vec<u64>,
 }
 
@@ -106,7 +78,6 @@ struct PendingEntry {
 }
 
 impl<W: Write + Seek> ArchiveWriter<W> {
-    /// Create a new archive writer. Writes the stream magic immediately.
     pub fn new(mut output: W) -> Result<Self> {
         output.write_all(STREAM_MAGIC)?;
         Ok(Self {
@@ -136,9 +107,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         })
     }
 
-    /// Enable Reed-Solomon recovery records with `pct`% parity overhead (e.g. `5..=20`).
-    ///
-    /// Must be called before adding files. Passing `0` disables recovery records.
     pub fn with_recovery_percent(mut self, pct: u8) -> Self {
         let clamped = pct.min(100);
         self.recovery_percent = clamped;
@@ -150,26 +118,16 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self
     }
 
-    /// Register a callback invoked after each solid block is compressed and written.
-    ///
-    /// The callback receives a [`WriteProgress`] describing the block that was
-    /// just flushed. Use this to drive a progress bar or log compression ratios.
     pub fn with_progress<F: FnMut(WriteProgress) + Send + 'static>(mut self, f: F) -> Self {
         self.progress_fn = Some(Box::new(f));
         self
     }
 
-    /// Override the solid-block size threshold (default 64 MiB).
-    ///
-    /// Note: setting `0` will be rejected with [`crate::error::ArcError::InvalidMethod`]
-    /// when writing files or finalizing the archive. Use [`Self::try_with_block_threshold`]
-    /// to validate eagerly.
     pub fn with_block_threshold(mut self, bytes: usize) -> Self {
         self.block_threshold = bytes;
         self
     }
 
-    /// Validated variant of [`Self::with_block_threshold`] that rejects zero block sizes immediately.
     pub fn try_with_block_threshold(mut self, bytes: usize) -> Result<Self> {
         if bytes == 0 {
             return Err(crate::error::ArcError::InvalidMethod(
@@ -180,26 +138,21 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(self)
     }
 
-    /// Override the default compression method for blocks.
     pub fn with_method(mut self, method: Method) -> Self {
         self.default_method = method;
         self
     }
 
-    /// Supply a password for encrypted methods (e.g. `zstd:3+aes-256`).
     pub fn with_password(mut self, password: impl Into<Vec<u8>>) -> Self {
         self.password = Some(password.into());
         self
     }
 
-    /// Set a soft peak memory budget (in bytes) used to bound solid block sizing
-    /// and the number of in-flight parallel compression blocks.
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = Some(bytes);
         self
     }
 
-    /// Validated variant of [`Self::with_memory_limit`] that rejects zero budgets.
     pub fn try_with_memory_limit(mut self, bytes: usize) -> Result<Self> {
         if bytes == 0 {
             return Err(ArcError::InvalidMethod(
@@ -210,10 +163,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(self)
     }
 
-    /// Set the number of worker threads for independent block compression.
-    ///
-    /// Pass `0` to auto-detect available CPU parallelism, or `1` for sequential
-    /// compression (default). Output remains strictly deterministic and ordered.
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = if threads == 0 {
             std::thread::available_parallelism()
@@ -225,7 +174,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self
     }
 
-    /// Attach a cooperative cancellation flag checked between files and blocks.
     pub fn with_cancel_token(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel_token = Some(cancel);
         self
@@ -261,25 +209,15 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         }
     }
 
-    /// Enable content-addressed file-level deduplication.
-    ///
-    /// When enabled, adding a file whose BLAKE3 hash matches a previously
-    /// added file stores only a reference — no duplicate bytes are written to
-    /// any block.  Dedup is across blocks as well as within a single block.
     pub fn with_dedup(mut self) -> Self {
         self.dedup = true;
         self
     }
 
-    /// Add a file to the archive.
-    ///
-    /// The data is accumulated in an internal buffer. When the buffer exceeds
-    /// the block threshold, the block is automatically flushed.
     pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<()> {
         self.add_file_with_meta(path, data, 0, 0, 0)
     }
 
-    /// Add a file with metadata (mtime and Unix permissions).
     pub fn add_file_with_meta(
         &mut self,
         path: &str,
@@ -318,17 +256,16 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let data: &[u8] = canonical_owned.as_deref().unwrap_or(data);
 
         let effective_threshold = self.effective_block_threshold();
-        if !self.pending.is_empty()
+        let block_full = !self.pending.is_empty()
             && !self.block_buf.is_empty()
-            && self.block_buf.len().saturating_add(data.len()) > effective_threshold
-        {
+            && self.block_buf.len().saturating_add(data.len()) > effective_threshold;
+        if block_full || self.changes_adaptive_route(path, data) {
             self.flush_block()?;
         }
 
         if self.dedup {
             let hash = *blake3::hash(data).as_bytes();
 
-            // Cross-block hit: identical content was written in a previous block.
             if let Some(&(block_id, offset_in_block, size_in_block)) = self.seen_hashes.get(&hash) {
                 self.cd.push(FileEntry {
                     path: path.to_string(),
@@ -344,7 +281,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 return Ok(());
             }
 
-            // Within-block hit: identical content is already in the current block buffer.
             if let Some(&(existing_offset, existing_len)) = self.block_hashes.get(&hash) {
                 self.pending.push(PendingEntry {
                     path: path.to_string(),
@@ -354,11 +290,9 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                     mtime_nanos,
                     permissions,
                 });
-                // No new data; no size change; no threshold check needed.
                 return Ok(());
             }
 
-            // First occurrence: record before extending the buffer.
             self.block_hashes
                 .insert(hash, (self.block_buf.len(), data.len()));
         }
@@ -380,7 +314,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(())
     }
 
-    /// Add a file from disk by streaming it directly (avoids loading multi-GB files into RAM).
     pub fn add_path(&mut self, disk_path: &Path, archive_path: &str) -> Result<()> {
         let meta = std::fs::metadata(disk_path)?;
         let size_hint = Some(meta.len());
@@ -409,12 +342,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         )
     }
 
-    /// Stream a file from any [`Read`] source into the archive with bounded memory.
-    ///
-    /// Files smaller than the effective solid-block threshold are packed into the
-    /// current solid block buffer; files larger than the threshold are streamed
-    /// directly into their own block using a bounded spool without holding the
-    /// uncompressed file in RAM.
     pub fn add_reader<R: Read>(
         &mut self,
         path: &str,
@@ -442,8 +369,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         #[cfg(not(feature = "glb-encode"))]
         let needs_glb_canon = false;
 
-        // Large single file: stream directly into a dedicated block without buffering
-        // the full uncompressed payload in RAM.
         let stream_direct = !self.dedup
             && !needs_glb_canon
             && size_hint.is_some_and(|sz| sz > effective_threshold as u64);
@@ -459,7 +384,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             );
         }
 
-        // Flush existing solid block before adding a file that would exceed the budget.
         if !self.pending.is_empty()
             && !self.block_buf.is_empty()
             && size_hint.is_some_and(|sz| {
@@ -469,9 +393,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             self.flush_block()?;
         }
 
-        // Fast path when dedup/GLB canonicalization are inactive: read chunks directly
-        // into `self.block_buf` without allocating an extra per-file Vec.
-        if !self.dedup && !needs_glb_canon {
+        let routes_by_type = size_hint.is_some() && method_contains_adaptive(&self.default_method);
+        if !self.dedup && !needs_glb_canon && !routes_by_type {
             let offset = self.block_buf.len();
             if let Some(sz) = size_hint {
                 let reserve = (sz as usize).min(effective_threshold);
@@ -488,8 +411,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 self.block_buf.extend_from_slice(&chunk[..n]);
                 total_read += n;
 
-                // Unknown-size stream that grew past threshold: if this is the only
-                // pending file in the block, continue streaming directly to avoid OOM!
                 if size_hint.is_none()
                     && self.pending.is_empty()
                     && total_read > effective_threshold
@@ -520,7 +441,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             return Ok(());
         }
 
-        // Dedup or GLB canonicalization needs the full file slice first.
         let mut buf = Vec::with_capacity(
             size_hint
                 .map(|s| (s as usize).min(effective_threshold))
@@ -539,11 +459,9 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         mtime_nanos: u32,
         permissions: u32,
     ) -> Result<()> {
-        // Flush any buffered solid block and drain parallel workers to preserve strict block order.
         self.flush_block()?;
         self.drain_all_in_flight()?;
 
-        // Read an initial sample (up to 64 KiB) for Auto filetype & compressibility probing.
         let mut sample = Vec::with_capacity(64 * 1024);
         let mut tmp = [0u8; 16 * 1024];
         while sample.len() < 64 * 1024 {
@@ -571,7 +489,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self.block_id += 1;
         let method_str = format!("{}", MethodDisplay(&method));
 
-        let pipeline_chunk = self.effective_block_threshold().min(8 * 1024 * 1024).max(64 * 1024);
+        let pipeline_chunk =
+            chunk_size_for(&method, self.effective_block_threshold()).max(64 * 1024);
         let mut pipeline = match &self.password {
             Some(pw) => CodecPipeline::with_password(method, pw.clone()),
             None => CodecPipeline::new(method),
@@ -615,7 +534,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             block_header.serialize(rec_spool)?;
         }
 
-        // Copy compressed bytes from the bounded spool in 64 KiB chunks.
         let mut spool_reader = crc_spool.spool.into_reader()?;
         let mut copy_buf = [0u8; 64 * 1024];
         loop {
@@ -657,11 +575,20 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(())
     }
 
-    /// Resolve the concrete method for a block.
-    ///
-    /// Recursively resolves `Method::Auto` (including inside pipelines like
-    /// `auto+aes-256`) using filetype detection, compressibility sampling,
-    /// and early filter rejection.
+    fn changes_adaptive_route(&self, path: &str, data: &[u8]) -> bool {
+        let Some(first) = self.pending.first() else {
+            return false;
+        };
+        let worth_splitting = self.block_buf.len().max(data.len()) >= MIN_ADAPTIVE_SPLIT;
+        if !worth_splitting || !method_contains_adaptive(&self.default_method) {
+            return false;
+        }
+        let kind = |path: &str, bytes: &[u8]| {
+            crate::filetype::detect(path, &bytes[..bytes.len().min(4096)])
+        };
+        kind(&first.path, &self.block_buf) != kind(path, data)
+    }
+
     fn resolve_method(&self, block_buf: &[u8], pending: &[PendingEntry]) -> Method {
         let first_path = pending.first().map(|pe| pe.path.as_str()).unwrap_or("");
         resolve_method_for_sample(
@@ -735,11 +662,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(())
     }
 
-    /// Flush the current solid block (if non-empty) to the output.
-    ///
-    /// Compresses with the configured method, writes a block header, the
-    /// compressed bytes, and records all pending file entries in the central
-    /// directory.
     pub fn flush_block(&mut self) -> Result<()> {
         if self.block_buf.is_empty() && self.pending.is_empty() {
             return Ok(());
@@ -751,7 +673,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
         let max_in_flight = self.max_in_flight();
 
-        // Parallel independent block path (strictly ordered FIFO drain, bounded memory).
         if max_in_flight > 1 {
             let uncompressed = std::mem::take(&mut self.block_buf);
             let pending = std::mem::take(&mut self.pending);
@@ -761,10 +682,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 return Err(ArcError::PasswordRequired);
             }
             let password = self.password.clone();
-            let pipeline_chunk = self
-                .effective_block_threshold()
-                .min(8 * 1024 * 1024)
-                .max(64 * 1024);
+            let pipeline_chunk = chunk_size_for(&method, self.effective_block_threshold()).max(64 * 1024);
 
             let pool = match &self.pool {
                 Some(p) => Arc::clone(p),
@@ -801,7 +719,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             return Ok(());
         }
 
-        // Sequential path with reusable `block_buf` and `compressed_buf`.
         let pending = std::mem::take(&mut self.pending);
         let method = self.resolve_method(&self.block_buf, &pending);
         let encrypted_block = method_contains_encryption(&method);
@@ -809,10 +726,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             return Err(ArcError::PasswordRequired);
         }
         let method_str = format!("{}", MethodDisplay(&method));
-        let pipeline_chunk = self
-            .effective_block_threshold()
-            .min(8 * 1024 * 1024)
-            .max(64 * 1024);
+        let pipeline_chunk = chunk_size_for(&method, self.effective_block_threshold()).max(64 * 1024);
         let mut pipeline = match &self.password {
             Some(pw) => CodecPipeline::with_password(method, pw.clone()),
             None => CodecPipeline::new(method),
@@ -858,7 +772,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             });
         }
 
-        // Register every file that lived in this block.
         for pe in pending {
             let hash_bytes = blake3::hash(&self.block_buf[pe.offset..pe.offset + pe.len]);
             let mut blake3_hash = [0u8; 32];
@@ -891,7 +804,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             self.block_hashes.clear();
         }
 
-        // Reuse `block_buf` and `compressed_buf` allocations, trimming oversized spikes.
         let retain_cap = self.effective_block_threshold().min(64 * 1024 * 1024);
         self.block_buf.clear();
         if self.block_buf.capacity() > retain_cap.saturating_mul(2) {
@@ -905,8 +817,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         Ok(())
     }
 
-    /// Flush all remaining data, write the central directory, footer, and
-    /// locator. Consumes the writer.
     pub fn finish(mut self) -> Result<W> {
         if self.block_threshold == 0 {
             return Err(ArcError::InvalidMethod(
@@ -924,7 +834,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let num_blocks = self.block_id;
         let num_entries = self.cd.len() as u32;
 
-        // Central directory.
         let cd_bytes = self.cd.serialize()?;
         let cd_checksum_hash = blake3::hash(&cd_bytes);
         let mut cd_checksum = [0u8; 16];
@@ -936,7 +845,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             spool.write_all(&cd_bytes)?;
         }
 
-        // Write O(1) seekable block-offset table immediately after central directory.
         let mut offset_table = Vec::with_capacity(self.block_offsets.len() * 8);
         for &off in &self.block_offsets {
             offset_table.extend_from_slice(&off.to_le_bytes());
@@ -959,7 +867,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             flags |= FLAG_ENCRYPTED;
         }
 
-        // Footer.
         let footer_offset = self.output.stream_position()?;
         let footer = Footer {
             version: 1,
@@ -992,7 +899,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             }
         }
 
-        // Locator.
         let locator = Locator {
             footer_offset,
             footer_size: FOOTER_SIZE as u32,
@@ -1004,17 +910,11 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 }
 
 impl ArchiveWriter<VolumeWriter> {
-    /// Create a multi-volume ArcMax archive writer splitting output into
-    /// numbered volumes (`.001`, `.002`, ...) of at most `volume_size` bytes each.
     pub fn create_volumes(base_path: &Path, volume_size: u64) -> Result<Self> {
         let writer = VolumeWriter::new(base_path, volume_size)?;
         Self::new(writer)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bounded spool for RS-protected span (RAM up to 16 MiB, then temp file)
-// ---------------------------------------------------------------------------
 
 const SPOOL_MEM_LIMIT: usize = 16 * 1024 * 1024;
 static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1130,8 +1030,6 @@ impl Drop for SpoolReader {
     }
 }
 
-// We need `Display` for Method to produce the method string. Rather than
-// duplicating logic, use the existing `fmt::Display` impl.
 struct MethodDisplay<'a>(&'a Method);
 
 impl<'a> fmt::Display for MethodDisplay<'a> {
@@ -1164,6 +1062,14 @@ fn method_contains_encryption(method: &Method) -> bool {
     }
 }
 
+fn method_contains_adaptive(method: &Method) -> bool {
+    match method {
+        Method::Adaptive => true,
+        Method::Pipeline(stages) => stages.iter().any(method_contains_adaptive),
+        _ => false,
+    }
+}
+
 fn resolve_method_for_sample(
     configured: &Method,
     first_path: &str,
@@ -1171,15 +1077,17 @@ fn resolve_method_for_sample(
     input_size: u64,
 ) -> Method {
     match configured {
-        Method::Auto => {
+        Method::Adaptive => {
             if sample.is_empty() && first_path.is_empty() {
                 Method::Store
             } else {
-                let cfg = SuggestionConfig::default().with_input_size(input_size);
+                let cfg = SuggestionConfig::default()
+                    .with_target(CompressionTarget::Ratio)
+                    .with_input_size(input_size);
                 crate::auto::select_for_block(first_path, sample, &cfg)
             }
         }
-        Method::Pipeline(stages) if stages.iter().any(|s| matches!(s, Method::Auto)) => {
+        Method::Pipeline(stages) if stages.iter().any(|s| matches!(s, Method::Adaptive)) => {
             let mut flattened = Vec::with_capacity(stages.len());
             for stage in stages {
                 let resolved = resolve_method_for_sample(stage, first_path, sample, input_size);
@@ -1291,5 +1199,41 @@ impl Write for CrcSpoolWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         self.spool.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_method_starts_a_block_when_the_file_type_changes() {
+        let text = b"Plain text belongs with other plain text.\n".repeat(3000);
+        let mut image = b"MZ".to_vec();
+        image.extend((0..100_000u32).flat_map(|i| (i * 7).to_le_bytes()));
+        let files: [(&str, &[u8]); 5] = [
+            ("a.txt", &text),
+            ("b.txt", &text),
+            ("c.exe", &image),
+            ("d.dll", &image),
+            ("e.txt", b"tiny"),
+        ];
+        let method: Method = "adaptive".parse().unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        let mut writer = ArchiveWriter::new(&mut bytes).unwrap().with_method(method);
+        for (path, data) in files {
+            writer
+                .add_reader(path, &mut &data[..], Some(data.len() as u64), 0, 0, 0)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        bytes.set_position(0);
+
+        let mut reader = crate::formats::arcmax::reader::ArchiveReader::open(bytes).unwrap();
+        let blocks: Vec<u32> = reader.entries().iter().map(|e| e.block_id).collect();
+        assert_eq!(blocks, [0, 0, 1, 1, 2]);
+        for (path, data) in files {
+            assert!(reader.extract(path).unwrap() == data, "{path}");
+        }
     }
 }

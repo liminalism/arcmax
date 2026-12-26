@@ -6,12 +6,6 @@ use crate::codec::tornado::options::TornadoOptions;
 use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
 use crate::error::Result;
 
-/// Native Rust Tornado codec.
-///
-/// All three parsers (Greedy, Lazy, Optimal) and all five entropy coders
-/// (Store, Byte, Bit, Huffman, Arithmetic) are implemented natively.
-/// Decompression handles the full Tornado wire format including REPCHAR,
-/// repdist codes, and numeric-table preprocessing commands.
 pub struct TornadoCodec {
     options: TornadoOptions,
 }
@@ -85,9 +79,6 @@ mod roundtrip_tests {
     #[test]
     fn all_levels_roundtrip() {
         let input = corpus();
-        // Levels 1-12 are safe with the hash_size-in-bytes fix applied to
-        // CachingMatchFinder and CycledCachingMatchFinder.  Levels 13-16 use
-        // very large windows (512 MB+) and are left to the benchmark suite.
         for level in 1u8..=12 {
             let opts = TornadoOptions::preset(level).unwrap();
             roundtrip(&input, &opts);
@@ -96,8 +87,6 @@ mod roundtrip_tests {
 
     #[test]
     fn repchar_corpus_roundtrip() {
-        // Data with many runs where the same byte repeats at a recent distance,
-        // exercising the REPCHAR path in the Huffman and arithmetic encoders.
         let mut data = Vec::new();
         for _ in 0..64 {
             data.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaaaa");

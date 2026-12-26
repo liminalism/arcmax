@@ -1,5 +1,3 @@
-//! Encoder wrapper for SREP `-m0` in-memory dictionary mode.
-
 use byteorder::{WriteBytesExt, LE};
 use rand::RngCore;
 use std::io::{Read, Seek, Write};

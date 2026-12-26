@@ -1,0 +1,126 @@
+akr 0.1
+project arcmax
+
+record arcmax.decision.adaptive-default/1 : decision {
+    title "adaptive is the default create method"
+    state active
+    scope [ path "src/auto.rs", path "src/cli.rs", path "src/method/**" ]
+    decision "The per-file-type method is named adaptive and is the default for create when neither a method, preset nor level is given. auto stays as an accepted spelling. A bare level still selects zstd."
+    context """
+        User ruling 2026-12-26: make it the default if it is more than 10 percent smaller, and rename it. Against the former zstd default: mixed set 18.1 percent smaller, 70 Windows DLLs 21.6, DLLs plus source and images 15.1, source tree only about 2.
+        """
+    consequences "Extraction is slower than zstd, about 2 s against 0.2 s on 36 MB, because text uses PPMd or bwt. The enum variant was renamed too, which is acceptable because 0.3.0 is already a breaking release."
+    supported_by [ @arcmax.observation.adaptive-vs-zstd ]
+    author "dk"
+}
+
+record arcmax.decision.auto-text-routing/1 : decision {
+    title "Automatic text routing: ppmdh order 16 below 8 MiB, bwt from 8 MiB"
+    state proposed
+    scope [ path "src/auto.rs" ]
+    topic text-routing
+    decision """
+        select_for_block replaces the default PPMd text choice with ppmdh:o16 using 16 to 128 MiB scaled to block size, or bwt for blocks of 8 MiB and more. An explicitly configured text codec is respected. fot is not chosen automatically.
+        """
+    context """
+        The former default, ppmd order 6 with 16 MiB, was 7 to 20 percent larger. PPMd wins on small blocks and source code; bwt wins at 100 MB and decodes several times faster because its segments are parallel. fot barely helps PPMd and made bwt slightly larger; its gain is with LZ backends.
+        """
+    consequences """
+        Memory is capped at 128 MiB because each parallel worker allocates its own model. Both choices decode far slower than LZ methods; use fot+zstd:19 when decode speed matters.
+        """
+    supported_by [ @arcmax.observation.density-2026-12-26 ]
+    author "dk"
+}
+
+record arcmax.decision.bcj2-for-x86/1 : decision {
+    title "x86 and x64 executables route to bcj2 instead of dispack; ARM64 to arm64"
+    state proposed
+    scope [ path "src/auto.rs", path "src/codec/filters/bcj2.rs", path "src/filetype.rs" ]
+    topic executable-filter
+    decision """
+        bcj2 splits code into decisions, main, calls, jumps and RIP-relative data streams, each compressed separately by the next backend. Bitness comes from PE and ELF headers, not a user option. Data that barely converts passes through raw. SREP, when used, runs before it.
+        """
+    context """
+        One-stream filters leave address bytes mixed into code. Address streams are 32-bit aligned, so they use LZMA lc0 lp2 pb2, or byte planes for other backends. Converting Jcc jumps was best or within 0.2 percent of best.
+        """
+    consequences """
+        SREP must come first because rewriting relative targets breaks long exact matches. Dispack stays readable and selectable but is no longer automatic.
+        """
+    author "dk"
+}
+
+record arcmax.decision.bwt-replaces-grzip/1 : decision {
+    title "ArcMax archives get a native BWT plus context-mixing codec; grzip stays for FreeArc only"
+    state proposed
+    scope [
+        path "src/codec/bitcoder.rs",
+        path "src/codec/bwt/**",
+        path "src/codec/grzip_native.rs"
+    ]
+    topic block-sorting-codec
+    decision """
+        Method bwt codes the transform with a small two-stage model: a same-as-previous flag, then an 8-level bit tree. Five inputs each, one mixer, one APM. The name bsc was not used because the stream is not libbsc compatible.
+        """
+    context """
+        Grzip is a frozen FreeArc format and cannot improve. The advice also asked for an LZP pre-pass and a much larger model. SA-IS is linear time, so LZP is not needed, and four inputs came within 0.1 percent of seven.
+        """
+    consequences """
+        Model tables use only basic arithmetic so they are identical on every platform; the tables_are_pinned test guards that, and changing them needs a new stream version. The 4 MiB segments trade a little size for parallel decode.
+        """
+    author "dk"
+}
+
+record arcmax.decision.chunk-size-from-history/1 : decision {
+    title "Chunk size follows the method's dictionary"
+    state proposed
+    scope [
+        path "src/api.rs",
+        path "src/formats/arcmax/writer.rs",
+        path "src/method/pipeline.rs"
+    ]
+    topic chunk-size
+    decision """
+        Default chunk size is four times the method's usable history, clamped to 8..64 MiB and then to the caller's block limit. block_size 0 means derive it.
+        """
+    context """
+        Each chunk starts with an empty dictionary, so a chunk no larger than the dictionary wastes it. A larger fixed size was rejected because chunks are held in memory whole and drive parallelism.
+        """
+    consequences """
+        Large-dictionary methods use more memory and fewer threads on mid-size inputs.
+        """
+    supported_by [ @arcmax.observation.chunking-capped-dictionary ]
+    author "dk"
+}
+
+record arcmax.decision.fot-text-filter/1 : decision {
+    title "Subword text filter fot uses its own 32,640-entry case-folded vocabulary"
+    state proposed
+    scope [ path "src/codec/filters/fot/**", path "tests/fot/**" ]
+    topic text-filter
+    decision """
+        fot maps text to one or two byte ranks from a frozen vocabulary trained only on public data. Two rank bands, 24-byte tokens, up to 128 adaptive rank swaps.
+        """
+    context """
+        A GPT-2 subset was 0.5 percent smaller on Wikipedia and 1.4 to 1.7 percent larger on source code. Two bands avoid three-byte tokens and simplify validation.
+        """
+    consequences """
+        Changing the vocabulary needs a new wire version and keeping v1. Regenerate with FOT_ENWIK8 and FOT_REGISTRY set: cargo test --release --test fot_bench train::generate -- --ignored.
+        """
+    author "dk"
+}
+
+record arcmax.decision.jxl-optional-filter/1 : decision {
+    title "JPEG XL is an opt-in, byte-exact image filter"
+    state active
+    scope [ path "src/codec/filters/jxl/**" ]
+    topic image-filter
+    decision """
+        Feature jxl, off by default, finds JPEG, PNG, TIFF, BMP and PNM images in a block and keeps a JPEG XL version only when it is smaller and decodes back to the same bytes at encode time. It is never chosen by automatic routing.
+        """
+    context """
+        User asked for an optional lossless filter used only when it gains. jpxl needs Rust 1.97 while the crate promises 1.89, so it cannot be a default dependency. PNG needs preflate to rebuild the original deflate bytes exactly.
+        """
+    consequences "Archives written with jxl need a build with that feature to extract. User confirmed opt-in on 2026-12-26: the gain is modest and it is very slow. A test asserts automatic routing never picks it."
+    supported_by [ @arcmax.observation.density-2026-12-26 ]
+    author "dk"
+}

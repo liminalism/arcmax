@@ -3,10 +3,8 @@ use std::io::{Read, Write};
 use crate::codec::rep::options::RepOptions;
 use crate::error::{ArcError, Result};
 
-// ── Constants ─────────────────────────────────────────────────────────────────
-
 const PRIME: u32 = 153191;
-const MAX_BLOCK: usize = 8 * 1024 * 1024; // 8 MiB — max data encoded per output chunk
+const MAX_BLOCK: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct RepMatch {
@@ -23,9 +21,6 @@ fn codec_err(msg: impl Into<String>) -> ArcError {
     }
 }
 
-// ── Integer helpers ───────────────────────────────────────────────────────────
-
-/// Largest power of 2 ≤ n.  rounddown_pow2(0) == 1 (mirrors C++ `rounddown_to_power_of`).
 pub(crate) fn rounddown_pow2(n: usize) -> usize {
     if n == 0 {
         return 1;
@@ -33,7 +28,6 @@ pub(crate) fn rounddown_pow2(n: usize) -> usize {
     1usize << (usize::BITS - 1 - n.leading_zeros())
 }
 
-/// Smallest power of 2 ≥ n.  roundup_pow2(0) == 0 (mirrors C++ `roundup_to_power_of`).
 pub(crate) fn roundup_pow2(n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -44,7 +38,6 @@ pub(crate) fn roundup_pow2(n: usize) -> usize {
     1usize << (usize::BITS - (n - 1).leading_zeros())
 }
 
-/// PRIME^exp mod 2^32 (wrapping).
 pub(crate) fn power_u32(base: u32, exp: usize) -> u32 {
     let mut result: u32 = 1;
     let mut b = base;
@@ -59,12 +52,7 @@ pub(crate) fn power_u32(base: u32, exp: usize) -> u32 {
     result
 }
 
-// ── Hash parameter calculation ────────────────────────────────────────────────
-
 /// Returns `(hash_size, L)` from `opts` — mirrors `CalcHashSize` in rep.cpp.
-///
-/// `L` is the rolling-hash block length (≥1).
-/// `hash_size` is always a power of 2 and ≥1.
 pub(crate) fn calc_hash_params(opts: &RepOptions) -> (usize, usize) {
     let smallest = (opts.smallest_len.min(opts.min_match_len)) as usize;
     let l: usize = if opts.chunk_size > 0 {
@@ -77,7 +65,6 @@ pub(crate) fn calc_hash_params(opts: &RepOptions) -> (usize, usize) {
     let hash_size: usize = if opts.hash_size_log > 0 {
         1usize << opts.hash_size_log
     } else {
-        // roundup_to_power_of(BlockSize/3*2, 2) / max(L/4, 16)
         let numerator = roundup_pow2(opts.block_size / 3 * 2);
         numerator / l.div_euclid(4).max(16)
     };
@@ -85,11 +72,6 @@ pub(crate) fn calc_hash_params(opts: &RepOptions) -> (usize, usize) {
     (roundup_pow2(hash_size).max(1), l)
 }
 
-// ── Rolling hash helpers ──────────────────────────────────────────────────────
-
-/// Single rolling-hash step: remove `sub`, add `add`.
-///
-/// `hash = hash * PRIME + add - sub * PRIME^L`
 #[inline(always)]
 fn update_hash(hash: u32, sub: u8, add: u8, prime_power_l: u32) -> u32 {
     hash.wrapping_mul(PRIME)
@@ -97,7 +79,6 @@ fn update_hash(hash: u32, sub: u8, add: u8, prime_power_l: u32) -> u32 {
         .wrapping_sub((sub as u32).wrapping_mul(prime_power_l))
 }
 
-/// Compute the initial hash for `buf[start .. start+l]`.
 fn initial_hash(buf: &[u8], start: usize, l: usize) -> u32 {
     let mut h = 0u32;
     for i in 0..l {
@@ -106,9 +87,6 @@ fn initial_hash(buf: &[u8], start: usize, l: usize) -> u32 {
     h
 }
 
-/// Within `buf[start .. start+l]`, find the position with the maximum rolling
-/// hash and return `(max_hash, offset_within_block)`.
-///
 /// Mirrors `Job::process()` from rep.cpp (single-threaded version).
 /// Requires `buf` to have at least `start + 2*l` bytes available.
 pub(crate) fn max_hash_in_block(
@@ -117,13 +95,10 @@ pub(crate) fn max_hash_in_block(
     l: usize,
     prime_power_l: u32,
 ) -> (u32, usize) {
-    // Initial hash = hash(buf[start .. start+l])
     let mut hash = initial_hash(buf, start, l);
     let mut max_hash = hash;
     let mut max_offset = 0usize;
 
-    // Slide the window across the block; at step i the window is
-    // buf[start+i .. start+i+l].
     for i in 0..l {
         if hash > max_hash {
             max_hash = hash;
@@ -136,11 +111,6 @@ pub(crate) fn max_hash_in_block(
     (max_hash, max_offset)
 }
 
-// ── Match boundary helpers ────────────────────────────────────────────────────
-
-/// Walk backward from `(match_pos, cur_pos)` while bytes match, stopping at
-/// `lower`.  Returns the new `cur_pos` (start of the match region).
-///
 /// Mirrors `find_match_start` in rep.cpp.
 pub(crate) fn find_match_start(
     buf: &[u8],
@@ -170,9 +140,6 @@ pub(crate) fn find_match_start(
     q
 }
 
-/// Walk forward from `(match_pos, cur_pos)` while bytes match, stopping at
-/// `upper`.  Returns the new `cur_pos` (end of the match region, exclusive).
-///
 /// Mirrors `find_match_end` in rep.cpp.
 pub(crate) fn find_match_end(buf: &[u8], match_pos: usize, cur_pos: usize, upper: usize) -> usize {
     let mut p = match_pos;
@@ -194,13 +161,9 @@ pub(crate) fn find_match_end(buf: &[u8], match_pos: usize, cur_pos: usize, upper
     q
 }
 
-// ── I/O helpers ───────────────────────────────────────────────────────────────
-
 pub(crate) fn write_u32_le(w: &mut dyn Write, v: u32) -> Result<()> {
     w.write_all(&v.to_le_bytes()).map_err(ArcError::Io)
 }
-
-// ── Block writer ──────────────────────────────────────────────────────────────
 
 fn checked_i32(v: usize, what: &str) -> Result<i32> {
     i32::try_from(v).map_err(|_| codec_err(format!("REP {what} exceeds i32 range: {v}")))
@@ -272,8 +235,6 @@ fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> R
         return Err(codec_err("REP hash parameters resolved to zero"));
     }
 
-    // Cap hash table to what this block can actually populate (wire format is
-    // independent of encoder hash size), and store u32 positions (half memory).
     let max_entries = roundup_pow2((buf.len() / l).saturating_mul(2).max(16));
     let hash_size = base_hash_size.min(max_entries).max(1);
 
@@ -344,7 +305,6 @@ fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> R
     Ok(bytes_out)
 }
 
-/// REP encoder — encodes `input` into the REP wire format and writes to `output`.
 pub fn rep_compress(
     input: &mut dyn Read,
     output: &mut dyn Write,
@@ -386,5 +346,3 @@ pub fn rep_compress(
     write_u32_le(output, 0)?;
     Ok(bytes_out + 4)
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────

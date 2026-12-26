@@ -1,6 +1,33 @@
 akr 0.1
 project arcmax
 
+record arcmax.work.density-codecs/1 : work {
+    title "Implement the density codecs and adaptive default"
+    state completed
+    scope [ path "crates/**", path "src/**", path "tests/**" ]
+    intent """
+        Beat LZMA2 and 7z on text and executables, offer an opt-in lossless image filter, make per-type selection the default create method, and move code comments into the ledger, as the user asked on 2026-12-26.
+        """
+    trace [
+        "Release 0.3.0 because Method gained variants and Auto became Adaptive, both breaking under Cargo semver; the user approved the bump.",
+        "adaptive became the create default after beating zstd by 15 to 22 percent wherever executables were present; pure source gains only 2 percent.",
+        "Fixed 8 MiB chunks had capped every dictionary, so chunk size now follows the method's history; that, not only BCJ2, explained the old loss to 7z.",
+        "Arc.exe interop tests have 5 and 10 second limits and time out on a loaded machine; rerun them alone before suspecting the code."
+    ]
+    acceptance {
+        check suite {
+            statement """
+                The release test suite passes.
+                """
+            method command
+            command "cargo test --release"
+            passed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+        }
+    }
+    part_of [ @arcmax.milestone.density-codecs ]
+    author "dk"
+}
+
 record arcmax.work.glb-lossless-and-gameship/1 : work {
     title "GLBF v2 lossless upgrades and non-default arcmax-gameship crate"
     state completed

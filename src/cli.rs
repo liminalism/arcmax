@@ -1,5 +1,3 @@
-//! arcmax CLI — command dispatch and interactive wizard.
-
 use anyhow::{bail, Context, Result};
 use arcmax::archive::{
     build_sfx, repair_archive, AnyArchiveReader, ArchiveWriter, ExtractProgress, ExtractionLimits,
@@ -12,10 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
-
-// ============================================================================
-// Color + terminal helpers
-// ============================================================================
 
 struct ColorConfig {
     pub bright_green: &'static str,
@@ -72,10 +66,6 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-// ============================================================================
-// 3-line progress renderer (sync, channel-driven)
-// ============================================================================
-
 enum ProgressEvent {
     Writing {
         block_id: u32,
@@ -100,8 +90,6 @@ enum ProgressEvent {
     },
 }
 
-/// Spawn a thread that reads `ProgressEvent`s and redraws a 3-line status block
-/// (or prints a clean single summary line when stdout is not a terminal).
 fn spawn_progress_renderer() -> (mpsc::SyncSender<ProgressEvent>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel::<ProgressEvent>(64);
     let handle = std::thread::spawn(move || {
@@ -134,7 +122,7 @@ fn run_renderer(rx: mpsc::Receiver<ProgressEvent>) {
     print!("\x1b[?25l");
     println!();
     println!();
-    println!(); // reserve 3 lines
+    println!();
     let _ = io::stdout().flush();
 
     let mut last = ("".to_string(), "".to_string(), "".to_string());
@@ -223,7 +211,6 @@ fn run_renderer(rx: mpsc::Receiver<ProgressEvent>) {
             }
         };
 
-        // Only redraw when lines actually changed.
         let new = (l0, l1, l2);
         if (new.0.as_str(), new.1.as_str(), new.2.as_str())
             != (last.0.as_str(), last.1.as_str(), last.2.as_str())
@@ -241,10 +228,6 @@ fn run_renderer(rx: mpsc::Receiver<ProgressEvent>) {
         }
     }
 }
-
-// ============================================================================
-// Argument parsing
-// ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CreateFormat {
@@ -605,18 +588,11 @@ fn parse_create(args: &[String]) -> Result<Command> {
                 p.arcmax_method()
             } else {
                 let raw = method_str.unwrap_or_else(|| {
-                    #[cfg(feature = "zstd")]
-                    {
-                        "zstd".to_string()
-                    }
-                    #[cfg(not(feature = "zstd"))]
-                    {
-                        "lzma".to_string()
-                    }
+                    default_arcmax_method(explicit_level.is_some()).to_string()
                 });
                 build_method(&raw, explicit_level)?
             };
-            if matches!(m, Method::Auto) {
+            if matches!(m, Method::Adaptive) {
                 group_by_type = true;
             }
             if let Some(ref cipher) = encryption {
@@ -1067,7 +1043,6 @@ fn default_sfx_output(input: &Path) -> PathBuf {
     input.with_extension(ext)
 }
 
-/// Parse a size string: accepts plain integers or suffixes K/M/G (case-insensitive).
 fn parse_size_u64(s: &str) -> Result<u64> {
     let s = s.trim();
     let (digits, suffix) = s
@@ -1097,13 +1072,11 @@ fn build_method(name: &str, explicit_level: Option<i32>) -> Result<Method> {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    // Parse full method string first so inline parameters, filters, and pipelines work uniformly.
     let mut method = trimmed
         .parse::<Method>()
         .map_err(|e| anyhow::anyhow!("Unknown method '{trimmed}': {e}"))?;
 
     if let Some(lvl) = explicit_level {
-        // Reject conflicting inline level (e.g. `--method zstd:3 --level 9`) on single stages.
         let stage_count = trimmed.split('+').filter(|s| !s.trim().is_empty()).count();
         if stage_count == 1 && trimmed.contains(':') {
             let mut parts = trimmed.split(':').skip(1);
@@ -1115,7 +1088,6 @@ fn build_method(name: &str, explicit_level: Option<i32>) -> Result<Method> {
         }
         apply_level_to_method(&mut method, lvl, trimmed)?;
     } else if lower == "zstd" || lower == "zst" {
-        // Preserve historical default CLI behavior when bare `--method zstd` is chosen without --level.
         if let Method::Zstd(ref mut opts) = method {
             opts.level = 22;
         }
@@ -1233,10 +1205,6 @@ fn validate_freearc_explicit_level(method_str: &str, level: i32) -> Result<()> {
     Ok(())
 }
 
-// ============================================================================
-// Interactive wizard
-// ============================================================================
-
 fn interactive_wizard() -> Result<()> {
     println!("arcmax — FreeARC-compatible archive utility");
     println!();
@@ -1288,9 +1256,9 @@ fn wizard_create() -> Result<()> {
         bail!("No input paths provided");
     }
 
-    let method_str = prompt("Compression method [zstd/lz4/tornado/store, default zstd]: ")?;
+    let method_str = prompt("Compression method [adaptive/zstd/lz4/tornado/store, default adaptive]: ")?;
     let method_str = if method_str.is_empty() {
-        "zstd".to_string()
+        default_arcmax_method(false).to_string()
     } else {
         method_str
     };
@@ -1305,11 +1273,10 @@ fn wizard_create() -> Result<()> {
     {
         "zstd" => "1-22, default 22",
         "tornado" => "0-16, default 5",
-        "lz4" | "store" => "",
+        "lz4" | "store" | "adaptive" | "auto" => "",
         _ => "codec-specific",
     };
     let level = if level_hint.is_empty() {
-        // method has no level concept
         0
     } else {
         let l = prompt(&format!("Compression level [{level_hint}]: "))?;
@@ -1337,6 +1304,7 @@ fn wizard_create() -> Result<()> {
         Some(level)
     };
     let method = build_method(&method_str, explicit_level)?;
+    let group_by_type = matches!(method, Method::Adaptive);
     cmd_create(CreateOpts {
         output,
         inputs,
@@ -1349,7 +1317,7 @@ fn wizard_create() -> Result<()> {
         block_threshold: 256 * 1024 * 1024,
         memory_limit: None,
         threads: 1,
-        group_by_type: false,
+        group_by_type,
         dry_run: false,
         volume_size: None,
         recovery_percent: 0,
@@ -1420,21 +1388,23 @@ fn wizard_verify() -> Result<()> {
     })
 }
 
-// ============================================================================
-// Command implementations
-// ============================================================================
+fn default_arcmax_method(level_given: bool) -> &'static str {
+    match (level_given, cfg!(feature = "zstd")) {
+        (false, _) => "adaptive",
+        (true, true) => "zstd",
+        (true, false) => "lzma",
+    }
+}
 
 fn cmd_create(opts: CreateOpts) -> Result<()> {
     if opts.block_threshold == 0 {
         bail!("--block must be greater than zero");
     }
 
-    // Single-pass filesystem walk: collects entry paths, sizes, and metadata once.
     let collected = collect_inputs(&opts.inputs, opts.group_by_type)?;
     let total_files = collected.total_files;
     let total_bytes = collected.total_bytes;
 
-    // Estimate block count using u64 arithmetic (avoids 32-bit truncation and div-by-zero).
     let effective_block_u64 = opts
         .memory_limit
         .map(|m| ((m / 2).max(64 * 1024).min(m)).min(opts.block_threshold))
@@ -1483,7 +1453,6 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
         }
     }
 
-    // Print summary before spawning the renderer so it doesn't clobber the 3-line block.
     println!(
         "Packing {total_files} files ({}) into {}",
         format_bytes(total_bytes),
@@ -1916,7 +1885,7 @@ fn cmd_info(opts: InfoOpts) -> Result<()> {
 fn cmd_codecs(opts: CodecsOpts) -> Result<()> {
     let mut codecs: Vec<&'static str> = vec![
         "store", "lzma", "lzma2", "xz", "ppmd", "ppmdh", "ppmd7", "ppmd8", "ppmdj", "ppmdg",
-        "rar3ppmd", "tor/tornado", "grzip", "rep", "dict", "srep", "lzp", "mm", "tta", "4x4",
+        "rar3ppmd", "tor/tornado", "grzip", "bwt", "rep", "dict", "srep", "lzp", "mm", "tta", "4x4",
     ];
     #[cfg(feature = "zstd")]
     codecs.push("zstd");
@@ -1930,11 +1899,13 @@ fn cmd_codecs(opts: CodecsOpts) -> Result<()> {
     codecs.extend(["deflate", "zlib"]);
 
     let mut filters: Vec<&'static str> = vec![
-        "delta", "exe/bcj", "arm64", "dispack", "amxf", "rawbayer", "rowfilter", "floatxor",
+        "delta", "exe/bcj", "bcj2", "arm64", "dispack", "amxf", "rawbayer", "rowfilter", "floatxor",
         "lpc", "tokendict", "sqltemplate",
     ];
     #[cfg(feature = "glb")]
     filters.push("glb");
+    #[cfg(feature = "fot-encode")]
+    filters.push("fot");
     #[cfg(feature = "ooxml")]
     filters.push("ooxml");
 
@@ -2130,10 +2101,6 @@ fn locate_sfx_stub(ui: SfxUiMode, explicit: Option<&Path>) -> Result<PathBuf> {
     );
 }
 
-// ============================================================================
-// Single-pass filesystem collection & streaming feed helpers
-// ============================================================================
-
 struct CollectedEntry {
     disk_path: PathBuf,
     arc_path: String,
@@ -2148,9 +2115,6 @@ struct CollectedInputs {
     total_bytes: u64,
 }
 
-/// Walk all input paths in a single filesystem pass, capturing metadata once
-/// (no redundant second directory walk). Optionally groups files by detected
-/// `FileTypeHint` so similar files share solid blocks.
 fn collect_inputs(inputs: &[PathBuf], group_by_type: bool) -> Result<CollectedInputs> {
     let mut entries = Vec::new();
     let mut total_files = 0u64;
@@ -2267,10 +2231,6 @@ fn add_collected_freearc<W: Write + Seek>(
     Ok(())
 }
 
-// ============================================================================
-// Help / version
-// ============================================================================
-
 fn print_help() {
     println!(
         "arcmax {version} — fast native CLI .arc decompressor & archiver",
@@ -2296,7 +2256,7 @@ fn print_help() {
     println!("  -p, --password     PASS    Password for encrypted archives (or use --password-stdin / ARCMAX_PASSWORD)");
     println!("      --password-stdin       Read password from stdin instead of command-line arguments");
     println!("  -e, --encrypt      CIPHER  Encryption cipher for ArcMax or FreeArc (e.g. aes-256, twofish-256/cfb)");
-    println!("  -m, --method       METHOD  Compression method or AMXF pipeline (e.g. zstd, auto, glb+zstd, safetensors+zstd)");
+    println!("  -m, --method       METHOD  Compression method or AMXF pipeline (default: adaptive, chosen per file type; e.g. zstd, bcj2+lzma2, glb+zstd)");
     println!("  -l, --level        N       Compression level (applied to codecs supporting levels; errors otherwise)");
     println!("  -b, --block        SIZE    Solid block size for create (default: 256M; must be > 0)");
     println!("      --memory-limit SIZE    Soft peak memory budget bounding block size and parallel workers");
@@ -2335,10 +2295,6 @@ fn print_help() {
 fn print_version() {
     println!("arcmax {}", env!("CARGO_PKG_VERSION"));
 }
-
-// ============================================================================
-// Entry point
-// ============================================================================
 
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();

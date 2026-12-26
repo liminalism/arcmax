@@ -1,8 +1,3 @@
-//! The 7 pure-Rust AMXF transform primitives (forward + exact inverse).
-//!
-//! This module compiles under `filters-decode` with **zero** format parsers,
-//! keeping standalone decoders and SFX stubs minimal.
-
 use std::collections::HashMap;
 
 use crate::codec::filters::{BcjArm64Filter, BcjX86Filter, BcjX86Options, Filter};
@@ -10,28 +5,13 @@ use crate::error::{ArcError, Result};
 
 use super::wire::OpId;
 
-// ---------------------------------------------------------------------------
-// 1. FloatPlane (BF16 / FP16 / FP32 / FP64 / generic N-byte byte-shuffle)
-// ---------------------------------------------------------------------------
-
-/// Mode for [`OpId::FloatPlane`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FloatPlaneKind {
-    /// Generic N-byte transpose (byte `b` of all elements grouped together).
     ByteShuffle = 0,
-    /// IEEE-754 BF16 (2 bytes LE): exponent-rotated ZipNN-style bit-plane split:
-    /// rotates sign bit into LSB so `[exp8]` sits in byte 0 and `[mant7 | sign]`
-    /// sits in byte 1, then transposes the two planes.
     Bf16BitPlane = 1,
-    /// IEEE-754 FP16 (2 bytes LE): groups `[high byte: sign+exp5+m2]` and `[low byte: m8]`,
-    /// with sign bit rotated next to mantissa for tighter exponent clustering.
     Fp16BitPlane = 2,
-    /// IEEE-754 FP32 (4 bytes LE): rotates sign bit to LSB so `[exp8]` is a pure
-    /// 8-bit plane, followed by the 3 mantissa+sign planes (4 transposed planes).
     Fp32BitPlane = 3,
-    /// IEEE-754 FP64 (8 bytes LE): rotates sign bit to LSB so exponent bits stay
-    /// contiguous, then transposes all 8 byte planes.
     Fp64BitPlane = 4,
 }
 
@@ -57,7 +37,6 @@ impl FloatPlaneKind {
     }
 }
 
-/// Params encoding for `FloatPlane`: `[kind: u8][elem_size: u8]` (2 bytes).
 pub fn encode_float_plane(
     input: &[u8],
     kind: FloatPlaneKind,
@@ -92,7 +71,6 @@ pub fn encode_float_plane(
                 if canonical && bits == 0x8000 {
                     bits = 0x0000;
                 }
-                // BF16: [sign:1][exp:8][mant:7] -> rotate left by 1 => [exp:8][mant:7][sign:1]
                 let rot = bits.rotate_left(1);
                 p_exp[i] = (rot >> 8) as u8;
                 rest[i] = rot as u8;
@@ -105,7 +83,6 @@ pub fn encode_float_plane(
                 if canonical && bits == 0x8000 {
                     bits = 0x0000;
                 }
-                // FP16: [sign:1][exp:5][mant:10] -> rotate left by 1 => [exp:5][mant_hi:3] | [mant_lo:7][sign:1]
                 let rot = bits.rotate_left(1);
                 p_hi[i] = (rot >> 8) as u8;
                 p_lo[i] = rot as u8;
@@ -125,7 +102,6 @@ pub fn encode_float_plane(
                 if canonical && bits == 0x8000_0000 {
                     bits = 0x0000_0000;
                 }
-                // FP32: [sign:1][exp:8][mant:23] -> rotate left by 1 => [exp:8] in top byte!
                 let rot = bits.rotate_left(1);
                 p0[i] = (rot >> 24) as u8;
                 p1[i] = (rot >> 16) as u8;
@@ -235,20 +211,12 @@ pub fn decode_float_plane(params: &[u8], payload: &[u8], raw_len: usize, out: &m
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 2. BlockSplit (fixed-stride field de-interleaver: GGUF K-quants & GPU BC1-BC7)
-// ---------------------------------------------------------------------------
-
-/// Sub-transform applied to an individual field stream produced by `BlockSplit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FieldMode {
     Raw = 0,
-    /// Byte-wise delta between consecutive blocks for this field.
     Delta8 = 1,
-    /// 16-bit LE delta between consecutive blocks (e.g. BC1/BC3/BC5 endpoints, GGUF fp16 scales).
     Delta16 = 2,
-    /// Byte-shuffle within this field stream (elem_size = field width).
     Shuffle = 3,
 }
 
@@ -264,15 +232,12 @@ impl FieldMode {
     }
 }
 
-/// One field inside a fixed-size block (`offset..offset+len` must tile `0..block_size`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockField {
     pub len: u16,
     pub mode: FieldMode,
 }
 
-/// Params layout for `BlockSplit`:
-/// `[block_size: u16 LE][num_fields: u8] + num_fields * ([len: u16 LE][mode: u8])`
 pub fn encode_block_split(
     input: &[u8],
     block_size: u16,
@@ -366,7 +331,6 @@ pub fn encode_block_split(
         field_off += flen;
     }
 
-    // Copy any trailing partial block verbatim
     out.extend_from_slice(&input[body_len..]);
     Ok((params, out))
 }
@@ -470,10 +434,6 @@ pub fn decode_block_split(params: &[u8], payload: &[u8], raw_len: usize, out: &m
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 3 & 4. BcjX86 and BcjArm64
-// ---------------------------------------------------------------------------
-
 pub fn encode_bcj_x86(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut f = BcjX86Filter::new(BcjX86Options);
     let mut out = Vec::with_capacity(input.len());
@@ -506,32 +466,6 @@ pub fn decode_bcj_arm64(params: &[u8], payload: &[u8], raw_len: usize, out: &mut
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 5. PageMap (zero-page bitmap + identical-page dedup + page permutation!)
-// ---------------------------------------------------------------------------
-//
-// Params layout:
-//   [page_size: u32 LE]
-//   [num_pages: u32 LE]
-//   [unique_pages: u32 LE]
-//   [tail_len: u32 LE]
-//   [page_table: num_pages * u32 LE]
-//     where entry == 0           => all-zero page (NOT stored in payload!)
-//           entry == 1..=U       => copy unique page `(entry - 1)` from payload!
-//
-// Look how unifying this is:
-//   - For VM/RAM images: all-zero 4 KiB pages become `0` (4 bytes instead of 4096!);
-//     identical pages share one `unique_page` slot!
-//   - For MSF/PDB files: unique pages are stored in **contiguous logical stream
-//     order** in `payload`, and `page_table[phys_page] = logical_slot + 1`!
-//     So the downstream compressor sees linearized contiguous PDB streams, and
-//     decoding reconstructs the exact original physical MSF layout in O(N)!
-
-/// Encode a `PageMap` segment with automatic zero-page removal and identical-page dedup.
-///
-/// If `order` is `Some(&[u32])`, unique non-zero pages are emitted in the given
-/// physical page order first (e.g., MSF/PDB logical stream order!), followed by
-/// any remaining unreferenced non-zero pages.
 pub fn encode_page_map(
     input: &[u8],
     page_size: u32,
@@ -548,7 +482,6 @@ pub fn encode_page_map(
     let tail_len = input.len() - num_pages * ps;
 
     let mut page_table = vec![0u32; num_pages];
-    // Hash -> list of (unique_idx, physical_page_idx) to verify exact equality without collisions.
     let mut dedup: HashMap<[u8; 16], Vec<(u32, usize)>> = HashMap::new();
     let mut payload = Vec::new();
     let mut unique_count: u32 = 0;
@@ -591,7 +524,6 @@ pub fn encode_page_map(
         visit_page(p);
     }
 
-    // Append unaligned tail verbatim
     payload.extend_from_slice(&input[num_pages * ps..]);
 
     let mut params = Vec::with_capacity(16 + num_pages * 4);
@@ -637,7 +569,6 @@ pub fn decode_page_map(params: &[u8], payload: &[u8], raw_len: usize, out: &mut 
     for p in 0..num_pages {
         let entry = u32::from_le_bytes(params[16 + p * 4..20 + p * 4].try_into().unwrap()) as usize;
         if entry == 0 {
-            // Already zeroed by resize
             continue;
         }
         let uid = entry - 1;
@@ -662,22 +593,13 @@ fn is_all_zero(slice: &[u8]) -> bool {
         && suffix.iter().all(|&b| b == 0)
 }
 
-// ---------------------------------------------------------------------------
-// 6. ColumnarDelta (fixed-stride record transposition + per-column predictor)
-// ---------------------------------------------------------------------------
-
-/// Per-column predictor mode inside [`OpId::ColumnarDelta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ColPred {
     Raw = 0,
-    /// Byte-wise delta between consecutive records.
     Delta8 = 1,
-    /// Byte-wise XOR between consecutive records.
     Xor8 = 2,
-    /// 32-bit LE delta (for 4-byte columns: timestamps, IDs, prices, offsets).
     Delta32 = 3,
-    /// 64-bit LE delta (for 8-byte columns: nanosecond timestamps, pointers, i64 prices).
     Delta64 = 4,
 }
 
@@ -694,14 +616,12 @@ impl ColPred {
     }
 }
 
-/// Column definition inside a fixed-stride record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnSpec {
     pub width: u8,
     pub pred: ColPred,
 }
 
-/// Params layout: `[stride: u16 LE][num_cols: u8] + num_cols * ([width: u8][pred: u8])`
 pub fn encode_columnar_delta(
     input: &[u8],
     stride: u16,
@@ -927,11 +847,6 @@ pub fn decode_columnar_delta(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Unified inverse dispatch
-// ---------------------------------------------------------------------------
-
-/// Replay a single AMXF segment op, appending `raw_len` reconstructed bytes to `out`.
 pub fn decode_op(
     op: OpId,
     params: &[u8],

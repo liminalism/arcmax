@@ -1,10 +1,3 @@
-//! Pure-Rust, 100% pixel-exact PNG unwrapper (`IDAT` deflate unwrap + SubGreen/MED
-//! spatial prediction -> canonical `flate2` re-encode) for `glb:reorder` and game-ship.
-//!
-//! Uses only `flate2` (`zlib-rs`, behind the `deflate` feature) and `crc32fast`.
-//! Preserves all ancillary PNG chunks (`gAMA`, `sRGB`, `cHRM`, `pHYs`, `tEXt`, etc.)
-//! and restores 100% identical RGBA/RGB/Gray pixel values.
-
 use crate::codec::filters::glb::wire::glb_err;
 #[cfg(feature = "deflate")]
 use crate::codec::filters::glb::wire::{read_slice, read_u8, read_varint, write_varint};
@@ -20,7 +13,6 @@ const MODE_SCANLINES: u8 = 0;
 #[cfg(feature = "deflate")]
 const MODE_SUBGREEN_MED: u8 = 1;
 
-/// Parsed raw PNG pixel image plus preserved non-IDAT chunks.
 #[derive(Debug, Clone)]
 pub struct DecodedPng {
     pub width: u32,
@@ -28,15 +20,11 @@ pub struct DecodedPng {
     pub bit_depth: u8,
     pub color_type: u8,
     pub bpp: usize,
-    /// Raw unfiltered pixel bytes (`width * height * bpp`).
     pub pixels: Vec<u8>,
-    /// Raw PNG chunks before `IDAT` (including `IHDR`), stored as `(chunk_type, chunk_data)`.
     pub pre_chunks: Vec<([u8; 4], Vec<u8>)>,
-    /// Raw PNG chunks after `IDAT` (excluding `IEND`).
     pub post_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
-/// Decode a standard 8-bit non-interlaced PNG (Gray/RGB/GrayA/RGBA) into raw pixels.
 #[cfg(feature = "deflate")]
 pub fn decode_png_pixels(raw: &[u8]) -> Option<DecodedPng> {
     use std::io::Read;
@@ -146,18 +134,11 @@ pub fn decode_png_pixels(raw: &[u8]) -> Option<DecodedPng> {
     })
 }
 
-/// Encode raw pixels + preserved chunks into a deterministic, valid PNG file.
 #[cfg(feature = "deflate")]
 pub fn encode_canonical_png(img: &DecodedPng) -> Result<Vec<u8>> {
     encode_canonical_png_padded(img, None)
 }
 
-/// Encode raw pixels + preserved chunks into a deterministic, valid PNG file,
-/// optionally padding with a zero-filled RFC 2083 ancillary chunk (`aMXp`) before
-/// `IEND` so the total byte length equals `target_len` verbatim.
-///
-/// Returns `Ok(None)` if `target_len` cannot be matched without exceeding it (or
-/// if the gap is `1..=11` bytes, which is smaller than a 12-byte chunk header+CRC).
 #[cfg(feature = "deflate")]
 pub fn encode_canonical_png_exact_len(img: &DecodedPng, target_len: usize) -> Result<Option<Vec<u8>>> {
     let base = encode_canonical_png_padded(img, None)?;
@@ -211,22 +192,15 @@ fn encode_canonical_png_padded(img: &DecodedPng, pad_payload_len: Option<usize>)
     Ok(out)
 }
 
-/// Canonicalize a PNG into its deterministic `flate2` re-encoded form (pixel-identical)
-/// preserving exact byte length via `aMXp` ancillary padding.
-/// Returns `None` if unsupported or if canonical length exceeds original length.
 #[cfg(feature = "deflate")]
 pub fn canonicalize_png_exact_len(raw: &[u8]) -> Option<Vec<u8>> {
     let img = decode_png_pixels(raw)?;
     encode_canonical_png_exact_len(&img, raw.len()).ok()?
 }
 
-/// Unwrap a PNG into a compact `PLO1` payload (`SubGreen + MED` planes or raw filtered
-/// scanlines) for superior downstream LZMA2/Zstd compression, guaranteed to decode
-/// back to exact length `raw.len()`.
 #[cfg(feature = "deflate")]
 pub fn encode_png_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     let img = decode_png_pixels(raw)?;
-    // Verify canonical re-encode fits within `raw.len()` with exact length preservation.
     let canonical = encode_canonical_png_exact_len(&img, raw.len()).ok()??;
     if canonical.len() != raw.len() {
         return None;
@@ -235,10 +209,8 @@ pub fn encode_png_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     let w = img.width as usize;
     let h = img.height as usize;
 
-    // Candidate 0: standard PNG filtered scanlines (fast, works for any color_type)
     let scan_cand = filter_png_scanlines(&img.pixels, w, h, img.bpp);
 
-    // Candidate 1: SubGreen + MED predictor planes (only for RGB/RGBA)
     let (mode, body) = if img.bpp == 3 || img.bpp == 4 {
         let med_cand = encode_subgreen_med(&img.pixels, w, h, img.bpp);
         if quick_byte_entropy_score(&med_cand) < quick_byte_entropy_score(&scan_cand) {
@@ -287,7 +259,6 @@ pub fn encode_png_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Reconstruct a deterministic, 100% pixel-identical PNG from a `PLO1` payload.
 pub fn decode_png_lossless(payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
     #[cfg(not(feature = "deflate"))]
     {
@@ -498,8 +469,6 @@ fn med_predict(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Reversible SubGreen (`G`, `R-G`, `B-G`, `[A]`) + JPEG-LS MED spatial predictor
-/// stored as separate channel planes.
 #[cfg(feature = "deflate")]
 fn encode_subgreen_med(pixels: &[u8], w: usize, h: usize, bpp: usize) -> Vec<u8> {
     let npix = w * h;

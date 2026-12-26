@@ -12,35 +12,24 @@ use arcmax::codec::filters::glb::{GlbFilter, GlbOptions};
 use arcmax::codec::filters::Filter;
 use arcmax::Method;
 
-/// Generate a valid 16×16 grayscale baseline (`SOF0`) JPEG with standard DHT
-/// tables, multiple 8×8 blocks, non-zero DC and AC coefficients, and byte-stuffing
-/// (`0xFF 0x00`) coverage so the bit-exact JPEG DCT transcoder is thoroughly tested.
 fn make_valid_baseline_jpeg() -> Vec<u8> {
     let mut out = Vec::new();
-    // SOI
     out.extend_from_slice(&[0xFF, 0xD8]);
 
-    // APP0 JFIF header
     out.extend_from_slice(&[
         0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00,
         0x01, 0x00, 0x00,
     ]);
 
-    // DQT (table 0, 8-bit)
     out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
     for i in 0..64u8 {
         out.push(8 + (i % 16));
     }
 
-    // SOF0: 8-bit precision, 128x128, 1 component (Y, 1x1 sampling, Q=0) -> 256 MCUs (> 512 bytes)
     out.extend_from_slice(&[
         0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x80, 0x00, 0x80, 0x01, 0x01, 0x11, 0x00,
     ]);
 
-    // DHT DC table 0:
-    // len 1: sym 0 (code 0)
-    // len 2: sym 1 (code 10)
-    // len 3: sym 2 (code 110), sym 3 (code 111)
     let mut dc_counts = [0u8; 16];
     dc_counts[0] = 1;
     dc_counts[1] = 1;
@@ -51,10 +40,6 @@ fn make_valid_baseline_jpeg() -> Vec<u8> {
     out.extend_from_slice(&dc_counts);
     out.extend_from_slice(&dc_vals);
 
-    // DHT AC table 0:
-    // len 1: sym 0x00 EOB (code 0)
-    // len 2: sym 0x01 (run 0, size 1 -> code 10)
-    // len 3: sym 0x02 (run 0, size 2 -> code 110), sym 0x11 (run 1, size 1 -> code 111)
     let mut ac_counts = [0u8; 16];
     ac_counts[0] = 1;
     ac_counts[1] = 1;
@@ -65,11 +50,8 @@ fn make_valid_baseline_jpeg() -> Vec<u8> {
     out.extend_from_slice(&ac_counts);
     out.extend_from_slice(&ac_vals);
 
-    // SOS: 1 component (id=1, DC=0, AC=0), Ss=0, Se=63, Ah/Al=0
     out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
 
-    // Encode 16 blocks (4x4 MCUs for 32x32) with varied DC/AC symbols, including
-    // runs of 1-bits that trigger 0xFF 0x00 byte stuffing.
     struct BitWriter<'a> {
         out: &'a mut Vec<u8>,
         cur: u8,
@@ -106,39 +88,28 @@ fn make_valid_baseline_jpeg() -> Vec<u8> {
     for blk in 0..256u32 {
         match blk % 4 {
             0 => {
-                // DC sym 3 (code 111, 3 bits) + extra bits 111 (triggers 0xFF easily)
                 bw.put(0b111, 3);
                 bw.put(0b111, 3);
-                // AC sym 0x11 (code 111, 3 bits) + extra 1
                 bw.put(0b111, 3);
                 bw.put(1, 1);
-                // AC sym 0x02 (code 110, 3 bits) + extra 10
                 bw.put(0b110, 3);
                 bw.put(0b10, 2);
-                // EOB (code 0, 1 bit)
                 bw.put(0, 1);
             }
             1 => {
-                // DC sym 2 (code 110) + extra 01
                 bw.put(0b110, 3);
                 bw.put(0b01, 2);
-                // AC sym 0x01 (code 10) + extra 0
                 bw.put(0b10, 2);
                 bw.put(0, 1);
-                // EOB
                 bw.put(0, 1);
             }
             2 => {
-                // DC sym 1 (code 10) + extra 1
                 bw.put(0b10, 2);
                 bw.put(1, 1);
-                // EOB
                 bw.put(0, 1);
             }
             _ => {
-                // DC sym 0 (code 0)
                 bw.put(0, 1);
-                // AC sym 0x11 + extra 1, AC sym 0x11 + extra 1, EOB
                 bw.put(0b111, 3);
                 bw.put(1, 1);
                 bw.put(0b111, 3);
@@ -149,12 +120,10 @@ fn make_valid_baseline_jpeg() -> Vec<u8> {
     }
     bw.finish();
 
-    // EOI
     out.extend_from_slice(&[0xFF, 0xD9]);
     out
 }
 
-/// Generate a valid 64×64 RGB PNG with smooth gradients + a custom ancillary `tEXt` chunk.
 fn make_valid_png() -> Vec<u8> {
     let w = 64u32;
     let h = 64u32;
@@ -167,8 +136,6 @@ fn make_valid_png() -> Vec<u8> {
             pixels.extend_from_slice(&[r, g, b]);
         }
     }
-    // Encode with flate2 compression level 1 (non-optimal) so canonicalize_png_exact_len
-    // has slack to shrink and pad with `aMXp`.
     let mut raw = Vec::new();
     raw.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
@@ -185,12 +152,10 @@ fn make_valid_png() -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&w.to_be_bytes());
     ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
     push_chunk(&mut raw, b"IHDR", &ihdr);
     push_chunk(&mut raw, b"tEXt", b"Software\0arcmax-test-padding-bytes-0123456789");
 
-    // Raw unfiltered scanlines stored with zlib level 0 (uncompressed) so canonical PNG
-    // is guaranteed much smaller and exercises the `aMXp` exact-length padding path.
     let mut scanlines = Vec::with_capacity((h as usize) * (1 + (w as usize) * 3));
     for y in 0..(h as usize) {
         scanlines.push(0u8);
@@ -206,7 +171,6 @@ fn make_valid_png() -> Vec<u8> {
     raw
 }
 
-/// Build a synthetic valid GLB 2.0 containing a mesh + embedded JPEG + embedded PNG.
 fn build_glb_with_media(grid: usize) -> Vec<u8> {
     let nverts = grid * grid;
     let mut pos_bytes = Vec::with_capacity(nverts * 12);
@@ -316,11 +280,10 @@ fn jpeg_lossless_bit_exact_roundtrip_and_fallback() {
         "JPEG DCT transcoder must be 100% bit-exact"
     );
 
-    // Non-JPEG or progressive SOF2 should gracefully return None (fallback).
     assert!(encode_jpeg_lossless(b"not a jpeg").is_none());
     let mut fake_prog = jpeg.clone();
     if let Some(p) = fake_prog.windows(2).position(|w| w == [0xFF, 0xC0]) {
-        fake_prog[p + 1] = 0xC2; // SOF2 progressive
+        fake_prog[p + 1] = 0xC2;
     }
     assert!(encode_jpeg_lossless(&fake_prog).is_none());
 }
@@ -348,7 +311,6 @@ fn png_lossless_pixel_exact_and_exact_len_roundtrip() {
         "decoded PLO1 must match canonicalize_png_exact_len byte-for-byte"
     );
 
-    // Also verify standalone encode_canonical_png round-trips cleanly.
     let re = encode_canonical_png(&orig_dec).unwrap();
     let re_dec = decode_png_pixels(&re).unwrap();
     assert_eq!(re_dec.pixels, orig_dec.pixels);
@@ -358,7 +320,6 @@ fn png_lossless_pixel_exact_and_exact_len_roundtrip() {
 fn glbf_v2_bit_exact_and_reorder_archive_roundtrips() {
     let glb = build_glb_with_media(24);
 
-    // 1. Default lossless GLBF v2 (bit-exact JPEG transcoder, raw PNG, IDX_FIFO64 probed)
     let mut filter = GlbFilter::new(GlbOptions::default());
     let mut encoded = Vec::new();
     filter.encode(&glb, &mut encoded).unwrap();
@@ -368,12 +329,10 @@ fn glbf_v2_bit_exact_and_reorder_archive_roundtrips() {
     filter.decode(&encoded, &mut decoded).unwrap();
     assert_eq!(decoded, glb, "default GLBF v2 must be 100% bit-exact");
 
-    // 2. Method parser for :img=lossless and :img=raw
     let m_lossless: Method = "glb:img=lossless+zstd:3".parse().unwrap();
     let m_raw: Method = "glb:reorder:img=raw+zstd:3".parse().unwrap();
     let m_reorder: Method = "glb:reorder+zstd:3".parse().unwrap();
 
-    // 3. ArcMax archive round-trips (BLAKE3 verified) for all three modes
     for (label, method, expect_exact_bytes) in [
         ("glb:img=lossless", m_lossless, true),
         ("glb:reorder", m_reorder, false),
@@ -398,7 +357,6 @@ fn glbf_v2_bit_exact_and_reorder_archive_roundtrips() {
         }
     }
 
-    // 4. FreeArc archive round-trip with glb:reorder+zstd and glb:reorder:img=raw+zstd
     for comp in ["glb+zstd:3", "glb:reorder+zstd:3", "glb:reorder:img=raw+zstd:3"] {
         let mut buf = Cursor::new(Vec::new());
         {
@@ -431,7 +389,6 @@ fn glbf_v2_bit_exact_and_reorder_archive_roundtrips() {
 
 #[test]
 fn arcmax_seekable_block_offsets_o1_and_legacy_fallback() {
-    // Write a multi-block ArcMax archive (4 distinct blocks via small block threshold).
     let mut raw_arc = Cursor::new(Vec::new());
     {
         let mut w = ArchiveWriter::new(&mut raw_arc)
@@ -447,7 +404,6 @@ fn arcmax_seekable_block_offsets_o1_and_legacy_fallback() {
     }
     let arc_bytes = raw_arc.into_inner();
 
-    // Verify FLAG_BLOCK_OFFSETS bit (bit 2 = 0x04) is set in the ArcMax Footer.
     let loc_start = arc_bytes.len() - 16;
     assert_eq!(&arc_bytes[loc_start..loc_start + 4], b"AMXL");
     let footer_offset =
@@ -455,7 +411,6 @@ fn arcmax_seekable_block_offsets_o1_and_legacy_fallback() {
     let flags = arc_bytes[footer_offset + 1];
     assert_ne!(flags & 0b0000_0100, 0, "FLAG_BLOCK_OFFSETS must be set");
 
-    // Open with O(1) block offset table and verify random extraction of last item.
     {
         let mut r = ArchiveReader::open(Cursor::new(arc_bytes.clone())).unwrap();
         assert_eq!(r.entries().len(), 5);
@@ -464,8 +419,6 @@ fn arcmax_seekable_block_offsets_o1_and_legacy_fallback() {
         assert_eq!(out4, expected4);
     }
 
-    // Simulate a legacy ArcMax archive without FLAG_BLOCK_OFFSETS (clear bit 2 in Footer;
-    // reader falls back to sequential block header scan).
     let mut legacy_bytes = arc_bytes.clone();
     legacy_bytes[footer_offset + 1] = flags & !0b0000_0100;
     {

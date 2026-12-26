@@ -4,9 +4,10 @@ use crate::codec::brotli::BrotliOptions;
 use crate::codec::dict::DictOptions;
 use crate::codec::filters::{
     AmxfMode, AmxfOptions, BcjArm64Options, BcjX86Options, DeltaOptions, DispackOptions,
-    FloatPrecision, FloatXorOptions, GlbImageMode, GlbNormalMode, GlbOptions, LpcOptions,
+    FloatPrecision, FloatXorOptions, GlbImageMode, GlbNormalMode, GlbOptions, JxlOptions, LpcOptions,
     RowFilterOptions,
 };
+use crate::codec::bwt::{BwtOptions, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE};
 use crate::codec::grzip::GrzipOptions;
 use crate::codec::lz4::Lz4Options;
 use crate::codec::lzma::LzmaOptions;
@@ -69,7 +70,6 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>();
 
-    // Encryption method names may include the cipher mode: "blowfish-448/ctr", "aes-256/cfb".
     if is_cipher_name(&name) {
         return parse_encryption(&name, &params);
     }
@@ -82,6 +82,7 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "dict" => parse_dict(&params),
         "lzp" => parse_lzp(&params),
         "grzip" => parse_grzip(&params),
+        "bwt" => parse_bwt(&params),
         "lzma" => parse_lzma(false, &params),
         "lzma2" => parse_lzma(true, &params),
         "lz4" => Ok(Method::Lz4(Lz4Options::default())),
@@ -96,6 +97,9 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "tta" => parse_tta(&params),
         "delta" => parse_delta(&params),
         "exe" | "bcj" | "bcj_x86" | "bcj-x86" | "x86" => Ok(Method::BcjX86(BcjX86Options)),
+        "adaptive" | "auto" => Ok(Method::Adaptive),
+        "bcj2" => Ok(Method::Bcj2),
+        "jxl" => parse_jxl(&params),
         "arm64" | "aarch64" | "bcj_arm64" | "bcj-arm64" => parse_bcj_arm64(&params),
         "amxf" => parse_amxf(AmxfMode::Auto, &params),
         "safetensors" | "st" => parse_amxf(AmxfMode::Safetensors, &params),
@@ -129,14 +133,13 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "sqltemplate" | "sqlt" => Ok(Method::SqlTemplate),
         "floatxor" | "float-xor" | "float_xor" => parse_floatxor(&params),
         "lpc" => parse_lpc(&params),
+        "fot" => crate::codec::FotOptions::parse(&params).map(Method::Fot),
         "glb" | "gltf" => parse_glb(&params),
         "encrypt" | "encryption" => parse_encryption(&name, &params),
         _ => Err(ArcError::InvalidMethod(format!("unknown method: {stage}"))),
     }
 }
 
-// Returns true for names that look like cipher specifications
-// ("aes…", "blowfish…", "twofish…", "serpent…").
 fn is_cipher_name(name: &str) -> bool {
     name.starts_with("aes")
         || name.starts_with("blowfish")
@@ -178,7 +181,6 @@ fn parse_lzma(lzma2: bool, params: &[&str]) -> Result<Method, ArcError> {
                     ArcError::InvalidMethod(format!("invalid LZMA level: {param}"))
                 })?);
         } else if let Ok(level) = param.parse::<u8>() {
-            // Bare number treated as compression level preset.
             options.level = Some(level);
         } else {
             return Err(ArcError::InvalidMethod(format!(
@@ -228,7 +230,6 @@ fn parse_srep(params: &[&str]) -> Result<Method, ArcError> {
 fn parse_rep(params: &[&str]) -> Result<Method, ArcError> {
     let mut options = RepOptions::default();
     for param in params {
-        // "mem" must be checked before 'm' to avoid partial prefix match.
         if let Some(v) = param.strip_prefix("mem") {
             options.block_size = parse_size(v)?;
         } else if let Some(v) = param.strip_prefix('b') {
@@ -253,8 +254,6 @@ fn parse_rep(params: &[&str]) -> Result<Method, ArcError> {
         } else if *param == "f" {
             options.amplifier = 99;
         } else {
-            // C++ parse_REP treats an unnamed numeric parameter as MinMatchLen,
-            // otherwise it tries to parse it as BlockSize (e.g. "rep:64m").
             match param.parse::<i32>() {
                 Ok(n) => options.min_match_len = n,
                 Err(_) => options.block_size = parse_size(param)?,
@@ -293,8 +292,6 @@ fn parse_dict(params: &[&str]) -> Result<Method, ArcError> {
             let n = param.trim_end_matches('%');
             options.min_compression = parse_i32(n, param)?;
         } else {
-            // C++ parse_DICT treats an unnamed numeric parameter as MinWeakChars,
-            // otherwise it tries to parse it as BlockSize (e.g. "dict:64m").
             match param.parse::<i32>() {
                 Ok(n) => options.min_weak_chars = n,
                 Err(_) => options.block_size = parse_size(param)?,
@@ -305,7 +302,6 @@ fn parse_dict(params: &[&str]) -> Result<Method, ArcError> {
 }
 
 fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
-    // Name may embed the mode: "blowfish-448/ctr", "aes-256/cfb", "twofish-256/ctr", "serpent-128/cfb".
     let (cipher_part, mode_part) = match name.find('/') {
         Some(pos) => (&name[..pos], Some(&name[pos + 1..])),
         None => (name, None),
@@ -462,6 +458,34 @@ fn parse_lzp(params: &[&str]) -> Result<Method, ArcError> {
     Ok(Method::Lzp(options))
 }
 
+fn parse_jxl(params: &[&str]) -> Result<Method, ArcError> {
+    let mut options = JxlOptions::default();
+    for param in params {
+        options.effort = param
+            .strip_prefix('e')
+            .and_then(|effort| effort.parse().ok())
+            .filter(|effort| (1..=9).contains(effort))
+            .ok_or_else(|| ArcError::InvalidMethod(format!("jxl effort must be e1..e9: {param}")))?;
+    }
+    Ok(Method::Jxl(options))
+}
+
+fn parse_bwt(params: &[&str]) -> Result<Method, ArcError> {
+    let mut opts = BwtOptions::default();
+    for param in params {
+        let size = param.strip_prefix(['b', 'B']).ok_or_else(|| {
+            ArcError::InvalidMethod(format!("unknown bwt parameter: {param}"))
+        })?;
+        opts.block_size = parse_size(size)?;
+    }
+    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&opts.block_size) {
+        return Err(ArcError::InvalidMethod(
+            "bwt block size must be between 64k and 256m".to_string(),
+        ));
+    }
+    Ok(Method::Bwt(opts))
+}
+
 fn parse_grzip(params: &[&str]) -> Result<Method, ArcError> {
     let mode = params
         .first()
@@ -502,7 +526,6 @@ fn parse_ppmd(variant: PpmdVariant, params: &[&str]) -> Result<Method, ArcError>
                 .parse::<u8>()
                 .map_err(|_| ArcError::InvalidMethod(format!("invalid PPMD order: {param}")))?;
         } else if let Some(value) = lower.strip_prefix('c') {
-            // Optional FreeArc chunk-size hint (validated as size, ignored by codec).
             let _ = parse_size(value)?;
         } else if let Ok(order) = lower.parse::<u8>() {
             options.order = order;
@@ -822,7 +845,6 @@ fn parse_brotli(params: &[&str]) -> Result<Method, ArcError> {
                 )));
             }
         } else if let Ok(q) = param.parse::<u32>() {
-            // Bare number is treated as quality.
             if q > 11 {
                 return Err(ArcError::InvalidMethod(format!(
                     "brotli quality must be 0..=11, got {q}"
@@ -927,6 +949,18 @@ fn parse_size_u32(value: &str) -> Result<u32, ArcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bwt_parses_and_displays_canonically() {
+        for (spec, canonical) in [("bwt", "bwt:b33554432"), ("bwt:b1m", "bwt:b1048576")] {
+            let method = Method::from_str(spec).unwrap();
+            assert_eq!(method.to_string(), canonical);
+            assert_eq!(Method::from_str(canonical).unwrap(), method);
+        }
+        for bad in ["bwt:b0", "bwt:b512m", "bwt:x"] {
+            assert!(Method::from_str(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_lzma_fast_bytes() {

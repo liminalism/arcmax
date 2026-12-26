@@ -1,30 +1,4 @@
 //! Pure Rust port of SREP — huge-dictionary LZ77 preprocessor.
-//!
-//! SREP finds long-range repeated byte sequences across gigabyte-scale input
-//! and encodes them as a compact match list, reducing entropy before a second-
-//! stage compressor (LZMA, Tornado, zstd, etc.) finishes the job.
-//!
-//! ## Module layout
-//!
-//! ```text
-//! srep/
-//!   error.rs    — SrepError
-//!   types.rs    — Offset, Stat, ChunkId, NOT_FOUND
-//!   config.rs   — SrepConfig, Method, HashKind, PerfCounters
-//!   format/     — on-disk format: ArchiveHeader, BlockHeader, StatCodec
-//! ```
-//!
-//! ## Implementation stages
-//! A – foundations (done)
-//! B – format layer (done)
-//! C – decompressor (done)
-//! D – literal encoder (done)
-//! E – rolling hashes + block digests (done)
-//! F – HashTable + SliceHash (done)
-//! G – FixedMatcher -m3/-m4/-m5 (done)
-//! H – InMemDeduplicator -m0 (done)
-//! I – CDC matchers -m1/-m2 (done)
-//! J – pipeline integration (done)
 
 pub mod compress;
 pub mod config;

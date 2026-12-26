@@ -4,10 +4,6 @@ use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
 use crate::codec::zstd::ZstdOptions;
 use crate::error::{ArcError, Result};
 
-/// Zstd codec backed by the pure-Rust `mzstd` crate.
-///
-/// Zstd frames are self-describing (magic `0xFD2FB528`); no size-prepend header
-/// is needed. Levels `-131072..=22` are supported (default level 3).
 pub struct ZstdCodec {
     #[cfg_attr(not(feature = "zstd"), allow(dead_code))]
     options: ZstdOptions,

@@ -1,26 +1,3 @@
-//! Self-Extractor (SFX) wire format (`AMXS` v1 & `AMX2` v2), versioned TLV
-//! configuration block, packaging, and safe runtime extraction helpers.
-//!
-//! ## Wire Layout
-//!
-//! ### `AMX2` (v2 — ArcMax & FreeArc, with optional TLV `SfxConfig`)
-//! ```text
-//! [sfx_stub executable]
-//! [archive payload: ArcMax (`ARCMAX\x01\x00`) or FreeArc (`ArC\x01`)]
-//! [SfxConfig TLV block (optional, 0 bytes when default/empty)]
-//! [AMX2 Trailer (32 bytes)]:
-//!   archive_offset: u64 LE
-//!   archive_len:    u64 LE
-//!   config_offset:  u64 LE   (0 if no config block)
-//!   config_len:     u32 LE   (0 if no config block)
-//!   magic:          b"AMX2"  (last 4 bytes of file)
-//! ```
-//!
-//! ### `AMXS` (v1 — backward-compatible 20-byte trailer)
-//! ```text
-//! [sfx_stub][ArcMax archive][archive_offset: u64 LE][archive_len: u64 LE][b"AMXS"]
-//! ```
-
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -32,24 +9,17 @@ use crate::error::{ArcError, Result};
 use crate::formats::arcmax::wire::STREAM_MAGIC;
 use crate::formats::freearc::constants::ARC_SIGNATURE;
 
-/// 4-byte magic at `EOF - 4` for v1 ArcMax SFX trailer.
 pub const SFX_V1_MAGIC: &[u8; 4] = b"AMXS";
-/// Fixed size of the v1 SFX trailer.
 pub const SFX_V1_TRAILER_SIZE: usize = 20;
 
-/// 4-byte magic at `EOF - 4` for v2 SFX trailer (supports both ArcMax & FreeArc + `SfxConfig`).
 pub const SFX_V2_MAGIC: &[u8; 4] = b"AMX2";
-/// Fixed size of the v2 SFX trailer: `8 + 8 + 8 + 4 + 4 = 32`.
 pub const SFX_V2_TRAILER_SIZE: usize = 32;
 
-/// 4-byte magic at start of the binary TLV `SfxConfig` block.
 pub const SFX_CONFIG_MAGIC: &[u8; 4] = b"ASFX";
 pub const SFX_CONFIG_VERSION: u8 = 1;
 
-/// Maximum permitted SFX Config TLV block size (16 MiB, allowing embedded icons & license text).
 pub const MAX_SFX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 
-// TLV tags inside `SfxConfig`
 const TAG_END: u16 = 0x0000;
 const TAG_DEFAULT_DIR: u16 = 0x0001;
 const TAG_OVERWRITE: u16 = 0x0002;
@@ -61,13 +31,11 @@ const TAG_ICON: u16 = 0x0007;
 const TAG_RUN_CMD: u16 = 0x0008;
 const TAG_RUN_ARG: u16 = 0x0009;
 
-// Bitflags for TAG_FLAGS
 const FLAG_SILENT: u32 = 1 << 0;
 const FLAG_AUTO_CLOSE: u32 = 1 << 1;
 const FLAG_RUN_WAIT: u32 = 1 << 2;
 const FLAG_DELETE_TEMP: u32 = 1 << 3;
 
-/// Overwrite policy enforced during SFX extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum SfxOverwriteMode {
@@ -111,37 +79,23 @@ impl SfxOverwriteMode {
     }
 }
 
-/// Settable configuration baked into the `AMX2` SFX Config TLV block.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SfxConfig {
-    /// Default extraction directory template (supports `{cwd}`, `{exe_dir}`, `{temp}`, `{desktop}`).
     pub default_dir: Option<String>,
-    /// File overwrite behavior (`prompt`, `always`, `skip`, `newer`).
     pub overwrite: SfxOverwriteMode,
-    /// Unattended extraction without interactive prompts.
     pub silent: bool,
-    /// Automatically close the GUI window when extraction finishes.
     pub auto_close: bool,
-    /// Window / banner title.
     pub title: Option<String>,
-    /// Introductory message or banner shown before extraction.
     pub banner: Option<String>,
-    /// Optional license text requiring user acceptance before extraction.
     pub license: Option<String>,
-    /// Optional raw `.ico` or `.png` icon bytes for GUI branding.
     pub icon_bytes: Vec<u8>,
-    /// Optional executable or script to launch after verified extraction.
     pub run_cmd: Option<String>,
-    /// Arguments passed to `run_cmd`.
     pub run_args: Vec<String>,
-    /// Wait for `run_cmd` to exit before returning/closing.
     pub run_wait: bool,
-    /// Extract into a temporary directory, run `run_cmd`, and clean up afterward.
     pub delete_temp: bool,
 }
 
 impl SfxConfig {
-    /// Returns `true` when all fields are at their default empty state.
     pub fn is_empty(&self) -> bool {
         self.default_dir.is_none()
             && self.overwrite == SfxOverwriteMode::Prompt
@@ -157,7 +111,6 @@ impl SfxConfig {
             && !self.delete_temp
     }
 
-    /// Serialize into deterministic `ASFX` TLV binary format.
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SFX_CONFIG_MAGIC);
@@ -204,13 +157,11 @@ impl SfxConfig {
             push_tlv(&mut out, TAG_RUN_ARG, arg.as_bytes());
         }
 
-        // Terminator tag
         out.extend_from_slice(&TAG_END.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out
     }
 
-    /// Deserialize from `ASFX` TLV binary bytes.
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 5 || &bytes[0..4] != SFX_CONFIG_MAGIC {
             return Err(ArcError::InvalidArchive("bad SFX config magic"));
@@ -255,14 +206,12 @@ impl SfxConfig {
                 TAG_RUN_CMD => cfg.run_cmd = Some(utf8_field(val)?),
                 TAG_RUN_ARG => cfg.run_args.push(utf8_field(val)?),
                 _ => {
-                    // Forward-compatible: ignore unknown tags
                 }
             }
         }
         Ok(cfg)
     }
 
-    /// Human-readable summary printed by `archive.exe --info`.
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
         if let Some(t) = &self.title {
@@ -311,7 +260,6 @@ fn utf8_field(bytes: &[u8]) -> Result<String> {
         .map_err(|_| ArcError::InvalidArchive("non-UTF-8 string in SFX config"))
 }
 
-/// Byte offsets discovered by [`probe_sfx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SfxLayout {
     pub archive_offset: u64,
@@ -321,7 +269,6 @@ pub struct SfxLayout {
     pub format: ArchiveFormat,
 }
 
-/// Summary produced when wrapping an archive into a self-extractor executable.
 #[derive(Debug, Clone)]
 pub struct SfxReport {
     pub format: ArchiveFormat,
@@ -332,12 +279,9 @@ pub struct SfxReport {
     pub total_bytes: u64,
 }
 
-/// Probe whether `source` ends with an `AMX2` (v2) or `AMXS` (v1) SFX trailer.
-/// Always restores stream position to `0`.
 pub fn probe_sfx<R: Read + Seek>(source: &mut R) -> Option<SfxLayout> {
     let file_len = source.seek(SeekFrom::End(0)).ok()?;
 
-    // Try v2 (`AMX2`, 32 bytes) first
     if file_len >= (SFX_V2_TRAILER_SIZE + 8) as u64 {
         if source
             .seek(SeekFrom::End(-(SFX_V2_TRAILER_SIZE as i64)))
@@ -376,7 +320,6 @@ pub fn probe_sfx<R: Read + Seek>(source: &mut R) -> Option<SfxLayout> {
         }
     }
 
-    // Fallback: try v1 (`AMXS`, 20 bytes — ArcMax only)
     if file_len >= (SFX_V1_TRAILER_SIZE + STREAM_MAGIC.len()) as u64 {
         if source
             .seek(SeekFrom::End(-(SFX_V1_TRAILER_SIZE as i64)))
@@ -422,7 +365,6 @@ fn probe_payload_format<R: Read + Seek>(source: &mut R, offset: u64) -> Option<A
     }
 }
 
-/// Read the embedded [`SfxConfig`] from an SFX file (returns `Ok(None)` if none present).
 pub fn read_sfx_config<R: Read + Seek>(source: &mut R) -> Result<Option<SfxConfig>> {
     let Some(layout) = probe_sfx(source) else {
         return Ok(None);
@@ -437,13 +379,11 @@ pub fn read_sfx_config<R: Read + Seek>(source: &mut R) -> Result<Option<SfxConfi
     Ok(Some(SfxConfig::deserialize(&buf)?))
 }
 
-/// Read [`SfxConfig`] from an SFX executable on disk.
 pub fn read_sfx_config_file(path: &Path) -> Result<Option<SfxConfig>> {
     let mut f = File::open(path)?;
     read_sfx_config(&mut f)
 }
 
-/// A bounded `Read + Seek` view over `[start..start + len]` inside an outer stream.
 pub struct SfxSliceReader<R> {
     inner: R,
     start: u64,
@@ -496,8 +436,6 @@ impl<R: Read + Seek> Seek for SfxSliceReader<R> {
     }
 }
 
-/// Package an existing `.arc` file (`ArcMax` or `FreeArc`) together with an SFX
-/// stub executable and an [`SfxConfig`] block into a standalone self-extractor.
 pub fn build_sfx(
     stub_path: &Path,
     archive_path: &Path,
@@ -563,7 +501,6 @@ pub fn build_sfx(
     };
     let config_len = cfg_bytes.len() as u32;
 
-    // Write 32-byte AMX2 trailer
     out_file.write_all(&stub_bytes.to_le_bytes())?;
     out_file.write_all(&archive_bytes.to_le_bytes())?;
     out_file.write_all(&config_offset.to_le_bytes())?;
@@ -591,8 +528,6 @@ pub fn build_sfx(
     })
 }
 
-/// Resolve an SFX destination directory template containing tokens `{cwd}`,
-/// `{exe_dir}`, `{temp}`, or `{desktop}`.
 pub fn resolve_sfx_dir(template: Option<&str>, exe_path: &Path, delete_temp: bool) -> PathBuf {
     if delete_temp && template.is_none() {
         let stamp = SystemTime::now()
@@ -646,8 +581,6 @@ fn user_desktop_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Decision returned by a prompt callback when [`SfxOverwriteMode::Prompt`] encounters
-/// an existing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverwriteDecision {
     Overwrite,
@@ -657,11 +590,6 @@ pub enum OverwriteDecision {
     Abort,
 }
 
-/// Extract all entries from `reader` into `dest_dir` while enforcing zip-slip
-/// path sanitization and `overwrite` policy.
-///
-/// Note: BLAKE3 (ArcMax) or CRC-32 (FreeArc) integrity is verified by `reader.extract_all`
-/// as each entry is decoded; any mismatch returns an error before extraction succeeds.
 pub fn extract_sfx_entries<R, P, C>(
     reader: &mut AnyArchiveReader<R>,
     dest_dir: &Path,
@@ -693,7 +621,6 @@ where
                     return Ok(());
                 }
                 SfxOverwriteMode::Newer => {
-                    // Without archive mtime comparison on all formats, overwrite only if sizes differ
                     if let Ok(meta) = std::fs::metadata(&target) {
                         if meta.len() == data.len() as u64 {
                             on_progress(progress);
@@ -731,10 +658,6 @@ where
     Ok(written)
 }
 
-/// Launch the configured post-extract command from `work_dir`.
-///
-/// If `cmd` resolves to a file inside `work_dir` (relative path), it is executed
-/// directly via its canonical path inside `work_dir`.
 pub fn run_post_extract(cmd: &str, args: &[String], work_dir: &Path, wait: bool) -> Result<Option<i32>> {
     let candidate = work_dir.join(cmd);
     let program = if candidate.is_file() {
@@ -812,7 +735,6 @@ mod tests {
             ..SfxConfig::default()
         };
 
-        // 1. ArcMax SFX
         let amx_arc = dir.join("test_amx.arc");
         {
             let mut w = ArchiveWriter::new(File::create(&amx_arc).unwrap())
@@ -845,7 +767,6 @@ mod tests {
             b"Hello from ArcMax SFX!"
         );
 
-        // 2. FreeArc SFX
         let fa_arc = dir.join("test_fa.arc");
         {
             let mut w = FreeArcWriter::new(
@@ -880,7 +801,6 @@ mod tests {
             b"Hello from FreeArc SFX!"
         );
 
-        // 3. Backward-compatible v1 AMXS probe
         let mut v1 = b"MZSTUB".to_vec();
         let off = v1.len() as u64;
         let amx_bytes = std::fs::read(&amx_arc).unwrap();

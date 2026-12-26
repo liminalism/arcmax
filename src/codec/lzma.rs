@@ -5,9 +5,6 @@ pub struct LzmaOptions {
     pub lp: u32,
     pub pb: u32,
     pub level: Option<u8>,
-    /// LZMA "fast bytes" / nice match length. 7-Zip exposes this as
-    /// "Word size"; preset 9 in `lzma-rust2` defaults to 64, while 7-Zip
-    /// Ultra commonly uses 273.
     pub nice_len: Option<u32>,
     pub lzma2: bool,
 }

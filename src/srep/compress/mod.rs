@@ -9,7 +9,6 @@ use std::io::{Read, Seek, Write};
 use crate::srep::config::{Method, SrepConfig};
 use crate::srep::error::SrepError;
 
-/// Statistics returned after a successful compression run.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompressionReport {
     pub bytes_in: u64,
@@ -18,7 +17,6 @@ pub struct CompressionReport {
     pub matches_written: u64,
 }
 
-/// Compress `input` into `output` as an SREP archive using `config`.
 pub fn compress<R, W>(
     input: R,
     output: W,

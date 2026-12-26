@@ -6,43 +6,23 @@ pub(crate) mod rar3;
 
 use crate::error::{ArcError, Result};
 
-/// Which PPMd variant to use for encoding/decoding.
-///
-/// - `I`: FreeArc-compatible PPMd Variant I rev. 1 (orders `2..=128`, `r0`/`r1`/`r2`).
-/// - `H`: Shkarin PPMdH / 7z PPMd7a with Subbotin carryless range coder (orders `2..=64`).
-/// - `Seven`: 7-Zip PPMd7 (orders `2..=64`, 7-Zip carry range coder).
-/// - `Eight`: ZIP method 98 / PPMd8 (PPMdI rev. 1 with 7-Zip range coder, orders `2..=16`).
-/// - `J`: Shkarin PPMd Variant J rev. 1 (orders `2..=128`, `r0`/`r1`/`r2`).
-/// - `Rar3`: RAR3 (RAR 2.9–4.x) PPMd Variant H-derived model (orders `2..=64`).
-/// - `G`: Shkarin PPMd Variant G (orders `2..=128`, `r0`/`r1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PpmdVariant {
-    /// FreeArc-compatible PPMd Variant I rev. 1 (orders 2..=128, r0/r1/r2). Default for FreeArc `ppmd`.
     #[default]
     I,
-    /// Shkarin PPMdH / 7z PPMd7a with Subbotin carryless range coder (orders 2..=64).
     H,
-    /// 7-Zip PPMd7 (orders 2..=64, 7-Zip carry range coder).
     Seven,
-    /// ZIP method 98 / PPMd8 (PPMdI rev. 1 with 7-Zip range coder, orders 2..=16).
     Eight,
-    /// Shkarin PPMd Variant J rev. 1 (orders 2..=128, r0/r1/r2).
     J,
-    /// RAR3 (RAR 2.9-4.x) PPMd Variant H-derived model (orders 2..=64).
     Rar3,
-    /// Shkarin PPMd Variant G (orders 2..=128, r0/r1).
     G,
 }
 
-/// Model restoration method used when PPMd sub-allocator memory is exhausted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PpmdRestoreMethod {
-    /// `r0`: Restart model from scratch (default).
     #[default]
     Restart = 0,
-    /// `r1`: Cut off low-frequency contexts to reclaim memory.
     CutOff = 1,
-    /// `r2`: Freeze context tree when memory is exhausted.
     Freeze = 2,
 }
 
@@ -143,12 +123,6 @@ impl Default for PpmdOptions {
     }
 }
 
-/// Pack `PpmdOptions` into the 2-byte little-endian ZIP method 98 (PPMd) header.
-///
-/// Format (PKWARE APPNOTE §5.7.1):
-/// - Bits 0..=3: `order - 1` (orders `2..=16`)
-/// - Bits 4..=11: `(memory_size_mib - 1)` (`1..=256` MiB)
-/// - Bits 12..=15: `restore_method` (`0` = Restart, `1` = CutOff)
 pub fn pack_zip_method98_header(options: &PpmdOptions) -> Result<[u8; 2]> {
     if !(2..=16).contains(&options.order) {
         return Err(ArcError::InvalidMethod(format!(
@@ -182,7 +156,6 @@ pub fn pack_zip_method98_header(options: &PpmdOptions) -> Result<[u8; 2]> {
     Ok(packed.to_le_bytes())
 }
 
-/// Unpack a 2-byte little-endian ZIP method 98 (PPMd) header into `PpmdOptions`.
 pub fn unpack_zip_method98_header(bytes: [u8; 2]) -> Result<PpmdOptions> {
     let val = u16::from_le_bytes(bytes);
     let order = ((val & 0x0F) + 1) as u8;

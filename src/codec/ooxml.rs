@@ -1,25 +1,3 @@
-//! OOXML / ODF ZIP unwrapper codec.
-//!
-//! `.docx`, `.xlsx`, `.pptx` (OOXML) and `.odt`, `.ods`, `.odp` (ODF) are ZIP
-//! containers whose XML parts are independently deflate-compressed. That
-//! prevents cross-part dedup and severely limits the entropy coder's view.
-//!
-//! This codec strips the ZIP layer, exposing raw XML bytes to the downstream
-//! compressor (typically PPMd or LZMA), and reconstructs a valid stored ZIP on
-//! the other side. The result is semantically identical to the original (all
-//! content preserved), but not bit-for-bit identical because entries are
-//! re-stored without deflate (lossy mode).
-//!
-//! ## Wire format (output of `compress`)
-//!
-//! ```text
-//! [magic: b"OOXML"][version: u8 = 1][entry_count: u32 LE]
-//! For each entry:
-//!   [name_len: u16 LE][name: UTF-8 bytes]
-//!   [crc32: u32 LE]
-//!   [data_len: u32 LE][data: raw uncompressed bytes]
-//! ```
-
 use std::io::{Read, Write};
 
 use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
@@ -58,7 +36,6 @@ impl Codec for OoxmlCodec {
                 return Err(ooxml_err("empty ZIP archive".into()));
             }
 
-            // Require the OOXML or ODF content-type marker.
             let is_ooxml = archive.by_name("[Content_Types].xml").is_ok();
             let is_odf = archive.by_name("mimetype").is_ok();
             if !is_ooxml && !is_odf {
@@ -67,12 +44,10 @@ impl Codec for OoxmlCodec {
                 ));
             }
 
-            // Collect filenames first to avoid overlapping borrows.
             let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
 
             let mut out: Vec<u8> = Vec::new();
 
-            // Write stream header.
             out.extend_from_slice(MAGIC);
             out.push(VERSION);
             out.extend_from_slice(&(names.len() as u32).to_le_bytes());
@@ -84,7 +59,6 @@ impl Codec for OoxmlCodec {
 
                 let crc32 = entry.crc32();
 
-                // read_to_end transparently decompresses deflated entries.
                 let mut data = Vec::with_capacity(entry.size() as usize);
                 entry
                     .read_to_end(&mut data)
@@ -131,7 +105,6 @@ impl Codec for OoxmlCodec {
             let bytes_in = input.read_to_end(&mut buf)? as u64;
             let mut cur = Cursor::new(buf.as_slice());
 
-            // Verify magic and version.
             let mut magic = [0u8; 5];
             cur.read_exact(&mut magic)?;
             if &magic != MAGIC {
@@ -149,7 +122,6 @@ impl Codec for OoxmlCodec {
             cur.read_exact(&mut count_buf)?;
             let n_entries = u32::from_le_bytes(count_buf) as usize;
 
-            // Reconstruct as a STORED ZIP (no re-compression).
             let zip_cursor: Cursor<Vec<u8>> = Cursor::new(Vec::new());
             let mut writer = ZipWriter::new(zip_cursor);
             let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -164,7 +136,6 @@ impl Codec for OoxmlCodec {
                 let name = String::from_utf8(name_bytes)
                     .map_err(|_| ooxml_err("invalid UTF-8 in filename".into()))?;
 
-                // crc32 field is preserved but ZipWriter recomputes it from data.
                 let mut crc32_buf = [0u8; 4];
                 cur.read_exact(&mut crc32_buf)?;
 

@@ -1,17 +1,3 @@
-//! Reproducible benchmark suite for ArcMax across representative workloads.
-//!
-//! Run with:
-//! ```bash
-//! cargo test --release --test benchmark_suite -- --ignored --nocapture
-//! ```
-//!
-//! Measures:
-//! - Compression throughput (MiB/s)
-//! - Decompression throughput (MiB/s)
-//! - Compression ratio (%)
-//! - Random single-entry access latency (ms)
-//! - Multi-block streaming throughput under a bounded `--memory-limit`
-
 use std::io::Cursor;
 use std::time::Instant;
 
@@ -148,7 +134,7 @@ fn reproducible_benchmark_suite() {
         rows.push(run_workload(label, "fast (1t)", Preset::Fast.arcmax_method(), files, 1024 * 1024, 1));
         rows.push(run_workload(label, "balanced (1t)", Preset::Balanced.arcmax_method(), files, 1024 * 1024, 1));
         rows.push(run_workload(label, "balanced (4t)", Preset::Balanced.arcmax_method(), files, 1024 * 1024, 4));
-        rows.push(run_workload(label, "auto (4t)", Method::Auto, files, 1024 * 1024, 4));
+        rows.push(run_workload(label, "adaptive (4t)", Method::Adaptive, files, 1024 * 1024, 4));
     }
 
     println!();

@@ -64,7 +64,6 @@ enum SeeTarget {
     Table(usize, usize),
 }
 
-/// Pure-Rust Shkarin PPMd Variant J rev. 1 model using `Vec<u8>` + `u32` offsets.
 pub(crate) struct PpmdJModel {
     ns2bs_indx: [u8; 256],
     q_table: [u8; 260],
@@ -569,7 +568,6 @@ impl PpmdJModel {
         if new_sym >= 0x40 {
             ct_flags |= 0x08;
         }
-        // PPMd-J rev. 1 successor frequency scaling
         let ct_freq = if self.alloc.ctx_num_stats(pc_off) != 0 {
             let mut p = self.alloc.ctx_stats(pc_off);
             while self.alloc.st_symbol(p) != new_sym {

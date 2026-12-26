@@ -7,17 +7,8 @@ use crate::error::{ArcError, Result};
 
 const MATCH_FLAG: u8 = 0xF2;
 const RUN_FLAG: u8 = 0xF3;
-const XOR_FLAG: u8 = 0xFF ^ RUN_FLAG; // 0x0C
+const XOR_FLAG: u8 = 0xFF ^ RUN_FLAG;
 
-/// Native LZP context-based literal suppressor.
-///
-/// LZP is a prefilter that replaces repeated byte sequences found via a
-/// context-hash table with short match tokens. Compatible with the FFI LZP
-/// codec; uses the same size-prepend framing as `LzpFfiCodec`.
-///
-/// When the encoder's output would equal or exceed the input length, it returns
-/// `ArcError::Codec` with `message == "not compressible"`. Callers may detect
-/// this and fall back to storing the raw bytes.
 pub struct LzpCodec {
     options: LzpOptions,
 }
@@ -80,19 +71,15 @@ impl Codec for LzpCodec {
     }
 }
 
-/// Encode `input` with LZP. Returns compressed bytes, or `ArcError::Codec`
-/// with message "not compressible" if compressed length >= input length.
 pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<Vec<u8>> {
     if input.len() < 4 {
         return Ok(input.to_vec());
     }
 
     let mask = ((1u32 << hash_size_log) - 1) as usize;
-    // Table stores absolute input positions (1-based: 0 == no entry).
     let mut table = vec![0u32; mask + 1];
 
     let mut out = Vec::with_capacity(input.len());
-    // First 4 bytes verbatim.
     out.extend_from_slice(&input[..4]);
 
     let mut ctx = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
@@ -111,11 +98,9 @@ pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<V
         table[hash] = in_pos as u32;
 
         if hist != 0 {
-            // Count matching bytes from hist and in_pos.
             let match_len = count_match(input, in_pos, hist);
 
             if match_len >= min_match {
-                // Encode match.
                 in_pos += match_len;
                 ctx = read_ctx(input, in_pos);
 
@@ -139,7 +124,6 @@ pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<V
                 continue;
             }
 
-            // No match: literal, but escape MATCH_FLAG so decoder can tell.
             let ch = input[in_pos];
             in_pos += 1;
             ctx = (ctx << 8) | ch as u32;
@@ -148,7 +132,6 @@ pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<V
                 out.push(XOR_FLAG);
             }
         } else {
-            // No history entry: literal copied verbatim (no escape needed).
             let ch = input[in_pos];
             in_pos += 1;
             ctx = (ctx << 8) | ch as u32;
@@ -159,7 +142,6 @@ pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<V
     Ok(out)
 }
 
-/// Decode `input` (produced by `lzp_encode`) back to its original form.
 pub fn lzp_decode(
     input: &[u8],
     expected_len: usize,
@@ -171,7 +153,6 @@ pub fn lzp_decode(
     }
 
     let mask = ((1u32 << hash_size_log) - 1) as usize;
-    // Table stores absolute output positions (0 == no entry).
     let mut table = vec![0u32; mask + 1];
 
     let mut out = Vec::with_capacity(expected_len);
@@ -186,7 +167,6 @@ pub fn lzp_decode(
         table[hash] = out.len() as u32;
 
         if hist != 0 {
-            // History exists: MATCH_FLAG is a match token; any other byte is literal.
             let byte = input[in_pos];
             in_pos += 1;
 
@@ -194,7 +174,6 @@ pub fn lzp_decode(
                 ctx = (ctx << 8) | byte as u32;
                 out.push(byte);
             } else {
-                // Decode run-length.
                 let mut count: usize = 0;
                 loop {
                     if in_pos >= input.len() {
@@ -211,7 +190,6 @@ pub fn lzp_decode(
                     }
                 }
                 if count == 0 {
-                    // Escaped MATCH_FLAG literal.
                     ctx = (ctx << 8) | MATCH_FLAG as u32;
                     out.push(MATCH_FLAG);
                 } else {
@@ -231,7 +209,6 @@ pub fn lzp_decode(
                 }
             }
         } else {
-            // No history: byte is verbatim (no MATCH_FLAG ambiguity).
             let byte = input[in_pos];
             in_pos += 1;
             ctx = (ctx << 8) | byte as u32;
@@ -256,7 +233,6 @@ fn count_match(input: &[u8], a: usize, b: usize) -> usize {
         .count()
 }
 
-/// Read the context (big-endian u32 of the last 4 bytes) at `pos`.
 #[inline]
 fn read_ctx(buf: &[u8], pos: usize) -> u32 {
     if pos < 4 {

@@ -1,16 +1,3 @@
-//! Zero-JSON GPU-ready binary game asset format (`AMXG` v1) and seekable
-//! `AmxgPackage` container built on top of ArcMax `.arc` archives.
-//!
-//! Designed for direct consumption by a custom Rust game engine:
-//! - **Zero JSON parsing on load**: fixed binary headers + meshlet arrays.
-//! - **64K-vertex `u16` meshlets**: every sub-mesh uses 2-byte `u16` GPU indices.
-//! - **12–14 B/vertex GPU buffers**: quantized `[u16; 3]` positions + octahedral
-//!   `[i8; 2]` / `[i16; 2]` normals + `[u16; 2]` UVs ready for direct upload.
-//! - **Cross-asset deduplicated textures**: stored as standalone entries
-//!   (`textures/<blake3>.tex`) in PNG, JPEG, BC1 (4 bpp), or BC5 (8 bpp) format.
-//! - **O(1) seekable random access**: opens in <1 ms via ArcMax's `FLAG_BLOCK_OFFSETS`
-//!   table and loads individual meshes/textures in milliseconds without unpacking.
-
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufReader;
@@ -38,14 +25,11 @@ use crate::vcache::{optimize_vertex_cache_tipsify, split_into_u16_meshlets};
 pub const AMXG_MAGIC: &[u8; 6] = b"AMXG\x01\x00";
 pub const AMXT_MAGIC: &[u8; 6] = b"AMXT\x01\x00";
 
-/// Encoded pixel/block format of a texture inside an [`AmxgPackage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmxgTextureFormat {
     Png = 0,
     Jpeg = 1,
-    /// GPU-native BC1 / DXT1 RGB (8 bytes per 4×4 block = 4 bpp).
     Bc1 = 2,
-    /// GPU-native BC5 / RGTC2 two-channel normal map (16 bytes per 4×4 block = 8 bpp).
     Bc5 = 3,
 }
 
@@ -61,7 +45,6 @@ impl AmxgTextureFormat {
     }
 }
 
-/// Reference from an [`AmxgAsset`] to a deduplicated texture entry in the `.arc` package.
 #[derive(Debug, Clone)]
 pub struct AmxgTextureRef {
     pub index: u32,
@@ -69,11 +52,9 @@ pub struct AmxgTextureRef {
     pub width: u32,
     pub height: u32,
     pub blake3_hash: [u8; 32],
-    /// Archive entry path inside the `.arc` package (e.g. `"textures/<hex>.amxt"`).
     pub archive_path: String,
 }
 
-/// Decoded standalone texture payload loaded from an [`AmxgPackage`].
 #[derive(Debug, Clone)]
 pub struct AmxgTexture {
     pub format: AmxgTextureFormat,
@@ -82,7 +63,6 @@ pub struct AmxgTexture {
     pub data: Vec<u8>,
 }
 
-/// A GPU-ready quantized sub-mesh (`<= 65,535` vertices, `u16` indices).
 #[derive(Debug, Clone)]
 pub struct AmxgMeshlet {
     pub aabb_min: [f32; 3],
@@ -92,24 +72,17 @@ pub struct AmxgMeshlet {
     pub pos_bits: u8,
     pub uv_bits: u8,
     pub normal_mode: GlbShipNormalMode,
-    /// Local `u16` triangle indices (2 bytes/index, GPU-ready).
     pub indices: Vec<u16>,
-    /// Quantized `[u16; 3]` positions relative to `aabb_min`/`aabb_span` (6 bytes/vertex).
     pub positions_q: Vec<[u16; 3]>,
-    /// Optional octahedral quantized normals (`[i16; 2]` holding 8/10/16-bit signed values).
-    /// Empty when `normal_mode` is `RecomputeArea` / `RecomputeAngle` or mesh had no normals.
     pub normals_oct: Vec<[i16; 2]>,
-    /// Optional quantized `[u16; 2]` UVs relative to `uv_min`/`uv_span` (4 bytes/vertex).
     pub uvs_q: Vec<[u16; 2]>,
 }
 
 impl AmxgMeshlet {
-    /// Dequantize positions to `[f32; 3]` (or upload `positions_q` directly to a vertex shader).
     pub fn unpack_positions_f32(&self) -> Vec<[f32; 3]> {
         dequantize_aabb_vec3(self.aabb_min, self.aabb_span, self.pos_bits, &self.positions_q)
     }
 
-    /// Unpack or recompute vertex normals to normalized `[f32; 3]`.
     pub fn unpack_normals_f32(&self) -> Vec<[f32; 3]> {
         match self.normal_mode {
             GlbShipNormalMode::Oct8 => self
@@ -145,12 +118,10 @@ impl AmxgMeshlet {
         }
     }
 
-    /// Dequantize UVs to `[f32; 2]`.
     pub fn unpack_uvs_f32(&self) -> Vec<[f32; 2]> {
         dequantize_aabb_vec2(self.uv_min, self.uv_span, self.uv_bits, &self.uvs_q)
     }
 
-    /// Total GPU VRAM footprint (bytes) of this meshlet's quantized VBO + `u16` IBO.
     pub fn gpu_vram_bytes(&self) -> usize {
         let idx_b = self.indices.len() * 2;
         let pos_b = self.positions_q.len() * 6;
@@ -166,7 +137,6 @@ impl AmxgMeshlet {
     }
 }
 
-/// Complete zero-JSON cooked 3D asset ready for direct GPU upload.
 #[derive(Debug, Clone)]
 pub struct AmxgAsset {
     pub meshlets: Vec<AmxgMeshlet>,
@@ -174,12 +144,10 @@ pub struct AmxgAsset {
 }
 
 impl AmxgAsset {
-    /// Total GPU VRAM footprint across all meshlets in this asset.
     pub fn total_mesh_vram_bytes(&self) -> usize {
         self.meshlets.iter().map(AmxgMeshlet::gpu_vram_bytes).sum()
     }
 
-    /// Serialize this cooked asset into its compact delta/parallelogram-predicted `AMXG` bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_mesh_vram_bytes() / 2 + 128);
         out.extend_from_slice(AMXG_MAGIC);
@@ -224,7 +192,6 @@ impl AmxgAsset {
             write_varint(&mut out, vdata.len() as u64);
             out.extend_from_slice(&vdata);
 
-            // Parallelogram-predicted quantized positions (2 byte planes per axis).
             let para = build_parallelogram_plan(&idxs_u32, nverts);
             let mut zz = Vec::with_capacity(nverts);
             for c in 0..3 {
@@ -255,7 +222,6 @@ impl AmxgAsset {
                 pack_u32_planes(&zz, 2, &mut out);
             }
 
-            // Octahedral normals (delta-coded byte planes).
             if !m.normals_oct.is_empty() {
                 let nb = if m.normal_mode == GlbShipNormalMode::Oct8 { 1 } else { 2 };
                 for c in 0..2 {
@@ -274,7 +240,6 @@ impl AmxgAsset {
                 }
             }
 
-            // Parallelogram-predicted quantized UVs.
             if !m.uvs_q.is_empty() {
                 for c in 0..2 {
                     zz.clear();
@@ -309,7 +274,6 @@ impl AmxgAsset {
         out
     }
 
-    /// Deserialize an [`AmxgAsset`] directly from memory with zero JSON parsing.
     pub fn from_bytes(input: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
         let magic = read_slice(input, &mut pos, 6)?;
@@ -472,7 +436,6 @@ impl AmxgAsset {
     }
 }
 
-/// Extracted deduplicatable texture ready to be stored inside an [`AmxgPackage`].
 #[derive(Debug, Clone)]
 pub struct ExtractedAmxgTexture {
     pub tex_ref: AmxgTextureRef,
@@ -509,7 +472,6 @@ pub fn deserialize_amxt(bytes: &[u8]) -> Result<AmxgTexture> {
     })
 }
 
-/// Cook a raw `.glb` file into a zero-JSON GPU-ready [`AmxgAsset`] + standalone textures.
 pub fn cook_glb_to_amxg(
     raw_glb: &[u8],
     opts: GlbShipOptions,
@@ -633,7 +595,6 @@ pub fn cook_glb_to_amxg(
                 indices
             };
 
-            // Split into <= 65,535-vertex GPU meshlets with u16 indices.
             let splits = split_into_u16_meshlets(&opt_idxs, u16::MAX as usize);
             for sp in splits {
                 let m_pos: Vec<[f32; 3]> = sp
@@ -690,7 +651,6 @@ pub fn cook_glb_to_amxg(
         }
     }
 
-    // Extract & optionally cook/BCn-encode textures as deduplicatable standalone entries.
     let mut tex_refs = Vec::new();
     let mut extracted_tex = Vec::new();
     for (ti, im) in glb.meta.images.iter().enumerate() {
@@ -715,11 +675,9 @@ pub fn cook_glb_to_amxg(
                     }
                 }
                 if is_png {
-                    // Normal / data map -> BC5 (8 bpp, 2-channel)
                     let bc5 = encode_bc5_rg(&raster.pixels, raster.width, raster.height, raster.bpp);
                     (AmxgTextureFormat::Bc5, raster.width, raster.height, bc5)
                 } else {
-                    // Albedo / color map -> BC1 (4 bpp)
                     let bc1 = encode_bc1(&raster.pixels, raster.width, raster.height, raster.bpp);
                     (AmxgTextureFormat::Bc1, raster.width, raster.height, bc1)
                 }
@@ -783,17 +741,12 @@ pub fn cook_glb_to_amxg(
     ))
 }
 
-/// Options for building a seekable [`AmxgPackage`] `.arc` game archive.
 #[derive(Debug, Clone)]
 pub struct PackageBuildOptions {
     pub ship: GlbShipOptions,
-    /// Compression method for mesh & texture blocks (e.g. `zstd:19`, `lzma2:9:d64m`).
     pub method: Method,
-    /// Solid block size threshold (smaller blocks like `1 MiB` give faster random streaming).
     pub block_size: usize,
-    /// Parallel worker threads (`0` = auto).
     pub threads: usize,
-    /// Enable cross-asset BLAKE3 deduplication.
     pub dedup: bool,
 }
 
@@ -809,7 +762,6 @@ impl Default for PackageBuildOptions {
     }
 }
 
-/// Statistics returned after building an [`AmxgPackage`].
 #[derive(Debug, Clone)]
 pub struct PackageBuildReport {
     pub mesh_count: usize,
@@ -819,14 +771,11 @@ pub struct PackageBuildReport {
     pub total_gpu_vram_bytes: u64,
 }
 
-/// O(1) seekable game-asset package backed by an ArcMax `.arc` file.
 pub struct AmxgPackage {
     reader: ArcMaxReader<BufReader<File>>,
 }
 
 impl AmxgPackage {
-    /// Cook one or more `.glb` files/directories into a seekable, deduplicated
-    /// ArcMax `.arc` game package.
     pub fn build(
         out_arc: &Path,
         inputs: &[PathBuf],
@@ -911,14 +860,12 @@ impl AmxgPackage {
         })
     }
 
-    /// Open a cooked `AMXG` `.arc` package in O(1) time (via `FLAG_BLOCK_OFFSETS`).
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let reader = ArcMaxReader::open(BufReader::new(file))?;
         Ok(Self { reader })
     }
 
-    /// List all cooked `.amxg` mesh entry paths in this package.
     pub fn list_meshes(&self) -> Vec<&str> {
         self.reader
             .entries()
@@ -928,7 +875,6 @@ impl AmxgPackage {
             .collect()
     }
 
-    /// List all deduplicated `.amxt` texture entry paths in this package.
     pub fn list_textures(&self) -> Vec<&str> {
         self.reader
             .entries()
@@ -938,13 +884,11 @@ impl AmxgPackage {
             .collect()
     }
 
-    /// Load and decode a single cooked mesh by entry path (decompresses only its block).
     pub fn load_mesh(&mut self, path: &str) -> Result<AmxgAsset> {
         let bytes = self.reader.extract(path)?;
         AmxgAsset::from_bytes(&bytes)
     }
 
-    /// Load a single standalone texture by [`AmxgTextureRef`] (or path).
     pub fn load_texture(&mut self, tex_ref: &AmxgTextureRef) -> Result<AmxgTexture> {
         let bytes = self.reader.extract(&tex_ref.archive_path)?;
         deserialize_amxt(&bytes)

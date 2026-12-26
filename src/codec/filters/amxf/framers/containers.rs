@@ -1,11 +1,3 @@
-//! Mixed container pass-through framers:
-//! - `.zip` / `.whl`: passes compressed entries through as `Raw`, routes stored (method 0)
-//!   entries recursively through `Auto` content framing (e.g. uncompressed DLLs/models).
-//! - Riot `.wad` / `.wad.client` (`RW\x03`): passes gzip/zstd entries through as `Raw`,
-//!   routes uncompressed (`type == 0`) entries recursively through `Auto`.
-//! - Generic mixed blobs (`.pak` / `.ucas`): routes low-entropy/zero-page windows through
-//!   `PageMap` and passes high-entropy compressed chunks through as `Raw`.
-
 use crate::codec::filters::amxf::ops::encode_page_map;
 use crate::codec::filters::amxf::wire::OpId;
 use crate::error::Result;
@@ -20,8 +12,6 @@ pub fn looks_like_riot_wad(data: &[u8]) -> bool {
     data.len() >= 272 && &data[0..2] == b"RW" && data[2] == 3
 }
 
-/// Frame a mixed container by leaving already-compressed entries `Raw` and applying
-/// recursive `Auto` framing only to uncompressed entries.
 pub fn frame_container(
     data: &[u8],
     canonical: bool,
@@ -34,8 +24,6 @@ pub fn frame_container(
     if looks_like_riot_wad(data) {
         return frame_riot_wad_uncompressed(data, canonical, chunk_limit, window_bytes);
     }
-    // Generic mixed game pack (.pak / .ucas): keep high-entropy compressed windows Raw,
-    // deduplicate sparse/zero-page uncompressed windows with PageMap.
     frame_entropy_gated_pack(data)
 }
 
@@ -56,7 +44,6 @@ fn frame_zip_stored_entries(
         let name_len = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
         let extra_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
 
-        // Data descriptor (bit 3) or ZIP64 sentinel: stop local walk safely
         if (flags & 0x0008) != 0 || comp_size == u32::MAX as usize {
             break;
         }
@@ -100,15 +87,6 @@ fn frame_riot_wad_uncompressed(
     chunk_limit: usize,
     window_bytes: usize,
 ) -> Result<Vec<SegmentOut>> {
-    // Riot WAD v3.0..3.4 header:
-    //   0..2:   "RW"
-    //   2:      major (3)
-    //   3:      minor (0..=4)
-    //   4..260: ECDSA signature (256B)
-    //   260..268: checksum (8B)
-    //   268..272: entry_count (u32 LE)
-    //   272..:  entries (32 bytes each: hash:u64, offset:u32, comp_size:u32, uncomp_size:u32,
-    //           type:u8, is_dup:u8, pad:u16, sha256_prefix:u64)
     let entry_count = u32::from_le_bytes(data[268..272].try_into().unwrap()) as usize;
     if entry_count == 0 || entry_count > 500_000 || 272 + entry_count * 32 > data.len() {
         return Ok(vec![SegmentOut::raw(data)]);
@@ -120,7 +98,6 @@ fn frame_riot_wad_uncompressed(
         let data_off = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize;
         let comp_size = u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap()) as usize;
         let entry_type = data[off + 20] & 0x0F;
-        // Type 0 = uncompressed payload
         if entry_type == 0 && comp_size >= 4096 {
             if let Some(end) = data_off.checked_add(comp_size) {
                 if end <= data.len() && data_off >= 272 + entry_count * 32 {
@@ -138,7 +115,7 @@ fn frame_riot_wad_uncompressed(
     let mut cur = 0usize;
     for (start, end) in raw_ranges {
         if start < cur {
-            continue; // skip duplicate/overlapping WAD entries
+            continue;
         }
         let sub = &data[start..end];
         let sub_segs = frame_auto_inner(sub, canonical, chunk_limit, window_bytes, 1)?;

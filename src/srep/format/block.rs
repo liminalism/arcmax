@@ -3,23 +3,14 @@ use std::io::{Read, Write};
 
 use crate::srep::error::SrepError;
 
-/// The per-block header written before each compressed block in the archive.
-///
-/// On-disk layout (all little-endian u32):
-///   [0] literal_bytes   — unmatched input bytes in this block
-///   [1] original_len    — total uncompressed bytes in this block
-///   [2] stat_size       — bytes of STAT stream that follow (0 for INDEX_LZ/FUTURE_LZ)
-///   [3..3+digest_len]   — block integrity hash (digest_len bytes, may be 0)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockHeader {
     pub literal_bytes: u32,
     pub original_len: u32,
-    /// Bytes of inline STAT data (0 for INDEX_LZ and FUTURE_LZ modes).
     pub stat_size: u32,
 }
 
 impl BlockHeader {
-    /// Returns true when this is the two-zero-word EOF sentinel.
     pub fn is_eof_sentinel(self) -> bool {
         self.literal_bytes == 0 && self.original_len == 0
     }
@@ -54,7 +45,6 @@ impl BlockHeader {
         Ok(())
     }
 
-    /// Size of the on-disk block header in bytes.
     pub fn on_disk_size(digest_len: usize) -> usize {
         3 * size_of::<u32>() + digest_len
     }

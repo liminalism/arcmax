@@ -17,7 +17,6 @@ fn validate_rar3_options(options: PpmdOptions) -> Result<()> {
     Ok(())
 }
 
-/// Pure-Rust RAR3 (RAR 2.9–4.x) PPMd encoder (orders `2..=64`).
 pub struct Rar3PpmdEncoder<W: Write> {
     model: Rar3PpmdModel,
     rc: RangeEncoder<W>,
@@ -70,7 +69,6 @@ impl<W: Write> Write for Rar3PpmdEncoder<W> {
     }
 }
 
-/// Pure-Rust RAR3 (RAR 2.9–4.x) PPMd decoder (orders `2..=64`).
 pub struct Rar3PpmdDecoder<R: Read> {
     model: Rar3PpmdModel,
     rc: RangeDecoder<R>,

@@ -1,8 +1,3 @@
-//! Brotli codec — pure-Rust `brotli` crate.
-//!
-//! Brotli frames are self-describing (no external size header needed). We use
-//! the stream API with bounded 64 KiB buffers.
-
 use std::io::{Read, Write};
 #[cfg(feature = "brotli")]
 use std::io;

@@ -5,12 +5,6 @@ use crate::srep::error::SrepError;
 use crate::srep::format::{BlockHeader, StatCodec};
 use crate::srep::types::{Offset, Stat};
 
-/// Accumulates matches found in a single block, then drains them as the on-disk
-/// representation for one SREP block (stats + literals).
-///
-/// The literal-only encoder (Stage D) never calls `record_match`. Real matchers
-/// (Stage G+) advance `last_match_end` by calling `record_match` for each hit,
-/// then call `finish()` to drain the remaining tail literals.
 pub struct MatchSink<'b> {
     block: &'b [u8],
     codec: StatCodec,
@@ -34,7 +28,6 @@ impl<'b> MatchSink<'b> {
         self.codec.round_matches
     }
 
-    /// Extend the literal buffer with all bytes from `last_match_end` up to `end`.
     pub fn flush_literals_through(&mut self, end: usize) {
         if end > self.last_match_end {
             self.literals
@@ -43,11 +36,6 @@ impl<'b> MatchSink<'b> {
         }
     }
 
-    /// Record a confirmed match starting at `dest_in_block` in the current block,
-    /// referencing `len` bytes at global offset `src`.
-    ///
-    /// All bytes before `dest_in_block` that haven't been claimed by a previous
-    /// match are first flushed to the literal buffer.
     pub fn record_match(
         &mut self,
         dest_in_block: usize,
@@ -55,8 +43,6 @@ impl<'b> MatchSink<'b> {
         len: u32,
         block_start: u64,
     ) -> Result<(), SrepError> {
-        // Save position before flush so lit_len reflects bytes between the
-        // previous match end and this match start.
         let lits_start = self.last_match_end;
         self.flush_literals_through(dest_in_block);
         let lit_len = (dest_in_block - lits_start) as u32;
@@ -67,7 +53,6 @@ impl<'b> MatchSink<'b> {
         Ok(())
     }
 
-    /// Flush any remaining tail bytes and return `(stats, literals)`.
     pub fn finish(mut self) -> (Vec<Stat>, Vec<u8>) {
         let end = self.block.len();
         self.flush_literals_through(end);
@@ -75,7 +60,6 @@ impl<'b> MatchSink<'b> {
     }
 }
 
-/// Writes one fully-prepared block to `w` in IO_LZ format (stats inline, literals follow).
 pub fn write_io_lz_block<W: Write>(
     w: &mut W,
     stats: &[Stat],
@@ -98,7 +82,6 @@ pub fn write_io_lz_block<W: Write>(
     Ok(())
 }
 
-/// Writes one fully-prepared block to `w` in INDEX_LZ format (stat_size=0, stats deferred).
 pub fn write_index_lz_block<W: Write>(
     w: &mut W,
     literals: &[u8],

@@ -1,18 +1,3 @@
-//! INDEX_LZ decompression: per-block headers carry only literal data, while
-//! the full match list lives in the footer of the archive. Format version 4.
-//!
-//! On-disk archive layout (after the archive header):
-//!
-//! ```text
-//! [block_0_header (3 u32 + digest)] [block_0_literals]
-//! [block_1_header                  ] [block_1_literals]
-//! ...
-//! [block_N_header                  ] [block_N_literals]
-//! [all stats concatenated  (footer.stat_size bytes)]
-//! [per-block stat sizes    (4 bytes × total_blocks)]
-//! [6-word footer           (24 bytes)]
-//! ```
-
 use byteorder::{ReadBytesExt, LE};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -38,11 +23,8 @@ where
         chunk_len: header.base_len,
     };
 
-    // 1) Read the 6-word footer at the very end of the file.
     let footer = IndexLzFooter::read(input, file_size)?;
 
-    // 2) Read the concatenated stat data: footer.stat_size bytes located just
-    //    before the per-block sizes + footer trailer.
     if footer.stat_size as usize % size_of::<u32>() != 0 {
         return Err(SrepError::Format("footer.stat_size not multiple of 4"));
     }
@@ -61,7 +43,6 @@ where
         *s = input.read_u32::<LE>()?;
     }
 
-    // 3) Read the per-block stat sizes (immediately following stat data).
     let trailer_size = footer.footer_size as usize;
     let sizes_bytes = trailer_size
         .checked_sub(IndexLzFooter::ON_DISK_SIZE)
@@ -75,7 +56,6 @@ where
         *s = input.read_u32::<LE>()?;
     }
 
-    // Sanity check: sum of per-block sizes must equal footer.stat_size.
     let summed: u64 = block_stat_sizes.iter().map(|&n| n as u64).sum();
     if summed != footer.stat_size {
         return Err(SrepError::Format(
@@ -83,8 +63,6 @@ where
         ));
     }
 
-    // 4) Seek back to the first block (right after the archive header) and
-    //    decode each block in turn.
     input.seek(SeekFrom::Start(header.on_disk_size() as u64))?;
 
     let mut block_start: Offset = 0;
@@ -92,7 +70,6 @@ where
     let mut blocks_decoded: u64 = 0;
 
     for &per_block_size in &block_stat_sizes {
-        // Read block header (literal_bytes, original_len, stat_size=0).
         let (block_hdr, digest) = BlockHeader::read(input, header.digest_len)?;
         if block_hdr.stat_size != 0 {
             return Err(SrepError::Format(
@@ -100,13 +77,11 @@ where
             ));
         }
 
-        // Read literal payload.
         let mut literals = vec![0u8; block_hdr.literal_bytes as usize];
         if !literals.is_empty() {
             input.read_exact(&mut literals)?;
         }
 
-        // Slice off this block's stat entries from the global array.
         let count = per_block_size as usize / size_of::<u32>();
         if stat_cursor + count > all_stats.len() {
             return Err(SrepError::Format("stat array exhausted prematurely"));
@@ -114,7 +89,6 @@ where
         let stats_slice = &all_stats[stat_cursor..stat_cursor + count];
         stat_cursor += count;
 
-        // Decode the block.
         let mut block = vec![0u8; block_hdr.original_len as usize];
         decode_block(
             block_start,
@@ -125,10 +99,8 @@ where
             output,
         )?;
 
-        // Verify block integrity digest against decoded content.
         verify_block_digest(header.hash, &header.seed, &block, &digest)?;
 
-        // Append decoded block to output.
         output.seek(SeekFrom::Start(block_start))?;
         output.write_all(&block)?;
 

@@ -1,6 +1,3 @@
-//! Pure-Rust GLB filter encoder (scanner, canonical index coder, adaptive
-//! attribute predictors, and optional in-place `glb:reorder` canonicalizer).
-
 use std::collections::HashMap;
 
 use crate::codec::filters::glb::jpeg_lossless::encode_jpeg_lossless;
@@ -13,12 +10,10 @@ use crate::error::Result;
 const MIN_BIN_BYTES_TO_TRANSFORM: usize = 256;
 const SAMPLE_VERTS: usize = 16_384;
 
-/// Encode an arbitrary byte stream (single `.glb`, solid block of multiple `.glb`s,
-/// or mixed content) into a self-describing `GLBF` stream.
 pub fn encode_stream(input: &[u8], opts: GlbOptions, output: &mut Vec<u8>) -> Result<()> {
     output.extend_from_slice(GLBF_MAGIC);
     output.push(GLBF_VERSION);
-    output.push(0u8); // flags
+    output.push(0u8);
 
     let mut pos = 0usize;
     let mut raw_start = 0usize;
@@ -48,22 +43,10 @@ pub fn encode_stream(input: &[u8], opts: GlbOptions, output: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-/// Reorder a `.glb` file's uniquely-owned triangle primitives into canonical
-/// discovery vertex order in-place (exact same vertex permutation omitted by
-/// `GlbOptions { reorder: true }`).
-///
-/// The returned `.glb` has identical byte length, identical JSON chunk, and
-/// identical geometry/normals/UVs per triangle, while allowing `glb` encoding
-/// to achieve `PERM_IDENTITY` (0 bytes for vertex permutations) and pass
-/// BLAKE3/CRC-32 integrity checks cleanly inside `.arc` archives.
-///
-/// Non-GLB inputs or GLBs without reorderable primitives are returned unchanged.
 pub fn canonicalize_glb(input: &[u8]) -> Vec<u8> {
     canonicalize_glb_with_opts(input, &GlbOptions::default())
 }
 
-/// Canonicalize a `.glb` honoring [`GlbOptions::image_mode`]: when
-/// `GlbImageMode::Raw` is set, embedded PNG bytes are left completely untouched.
 pub fn canonicalize_glb_with_opts(input: &[u8], opts: &GlbOptions) -> Vec<u8> {
     let Some(glb) = parse_glb(input) else {
         return input.to_vec();
@@ -100,7 +83,6 @@ pub fn canonicalize_glb_with_opts(input: &[u8], opts: &GlbOptions) -> Vec<u8> {
                 continue;
             }
 
-            // Rewrite index buffer with canonical indices.
             let idx_dst = &mut bin_mut[plan.idx_offset..plan.idx_offset + plan.idx_len];
             if plan.idx_is_u32 {
                 for (k, &ci) in canon_idxs.iter().enumerate() {
@@ -112,7 +94,6 @@ pub fn canonicalize_glb_with_opts(input: &[u8], opts: &GlbOptions) -> Vec<u8> {
                 }
             }
 
-            // Rewrite every attribute buffer into canonical vertex order.
             for attr in &plan.attrs {
                 let src = &bin[attr.bin_offset..attr.bin_offset + attr.bin_len];
                 let dst = &mut bin_mut[attr.bin_offset..attr.bin_offset + attr.bin_len];
@@ -126,9 +107,6 @@ pub fn canonicalize_glb_with_opts(input: &[u8], opts: &GlbOptions) -> Vec<u8> {
         }
     }
 
-    // Also canonicalize embedded PNGs in-place (exact byte length via `aMXp`
-    // ancillary chunk) so `glb:reorder` archives match BLAKE3/CRC-32 verbatim
-    // when `REGION_PNG_LOSSLESS` unwraps PNG scanlines.
     #[cfg(feature = "deflate")]
     if opts.image_mode != GlbImageMode::Raw {
         for im in &glb.meta.images {
@@ -187,8 +165,6 @@ fn count_bv_refs(glb: &ParsedGlb<'_>) -> Vec<usize> {
     counts
 }
 
-// ── Disjoint Interval Claimer ─────────────────────────────────────────────────
-
 fn can_claim(claimed: &[(usize, usize)], start: usize, end: usize, limit: usize) -> bool {
     if start >= end || end > limit {
         return false;
@@ -205,8 +181,6 @@ fn claim_interval(claimed: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     claimed.push((start, end));
     claimed.sort_unstable();
 }
-
-// ── Primitive Inspection & Planning ───────────────────────────────────────────
 
 struct InspectedAttr {
     bin_offset: usize,
@@ -235,7 +209,6 @@ fn inspect_primitive(
     bv_ref_counts: &[usize],
     claimed: &mut Vec<(usize, usize)>,
 ) -> Option<InspectedPrim> {
-    // Only triangle lists (mode 4) with explicit index buffers.
     if prim.mode != 4 {
         return None;
     }
@@ -271,7 +244,6 @@ fn inspect_primitive(
         return None;
     }
 
-    // Require a valid POSITION attribute to establish nverts.
     let pos_acc_id = prim
         .attributes
         .iter()
@@ -283,7 +255,6 @@ fn inspect_primitive(
         return None;
     }
 
-    // Read & bounds-check all indices against nverts.
     let idx_slice = &bin[idx_offset..idx_offset + idx_len];
     let mut raw_indices = Vec::with_capacity(idx_acc.count);
     if idx_is_u32 {
@@ -304,12 +275,10 @@ fn inspect_primitive(
         }
     }
 
-    // Tentatively collect uniquely-owned tight attributes of this primitive.
     let mut staged_claims = vec![(idx_offset, idx_offset + idx_len)];
     let mut attrs = Vec::new();
     let mut all_prim_attrs_claimed = true;
 
-    // Order: POSITION first, NORMAL second, then remaining attributes.
     let mut ordered_attrs: Vec<&(String, usize)> = prim.attributes.iter().collect();
     ordered_attrs.sort_by_key(|(k, _)| match k.as_str() {
         "POSITION" => 0u8,
@@ -379,7 +348,6 @@ fn inspect_primitive(
         return None;
     }
 
-    // Commit all claimed intervals.
     for (s, e) in staged_claims {
         claim_interval(claimed, s, e);
     }
@@ -414,7 +382,6 @@ fn build_canonical_order(raw_indices: &[u32], nverts: usize) -> (Vec<u32>, Vec<u
     }
     let nref = full_perm.len();
 
-    // Append any unreferenced vertices so full_perm is always a full bijection 0..nverts.
     if nref < nverts {
         for v in 0..nverts {
             if orig_to_canon[v] == u32::MAX {
@@ -426,8 +393,6 @@ fn build_canonical_order(raw_indices: &[u32], nverts: usize) -> (Vec<u32>, Vec<u
     let is_identity = full_perm.iter().enumerate().all(|(i, &o)| i == o as usize);
     (canon_idxs, full_perm, is_identity, nref)
 }
-
-// ── Single-GLB Encoder ────────────────────────────────────────────────────────
 
 struct EncodedPrimAttr {
     bin_offset: usize,
@@ -479,7 +444,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
     let mut claimed: Vec<(usize, usize)> = Vec::new();
     let mut encoded_prims: Vec<EncodedPrim> = Vec::new();
 
-    // 1. Claim & encode triangle mesh primitives.
     for mesh in &glb.meta.meshes {
         for prim in &mesh.primitives {
             let Some(ip) = inspect_primitive(glb, bin, prim, &bv_ref_counts, &mut claimed) else {
@@ -490,8 +454,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         }
     }
 
-    // 2. Claim embedded image bufferViews -> transcode baseline JPEGs (bit-exact)
-    //    and canonical PNGs (pixel-exact in reorder mode) when image_mode == Lossless.
     let mut image_regions: Vec<(usize, usize)> = Vec::new();
     let mut jpeg_regions: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let mut png_regions: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -531,7 +493,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         }
     }
 
-    // 3. Claim remaining unclaimed structured accessors (animations, skins, interleaved BVs).
     let mut standalones: Vec<EncodedStandalone> = Vec::new();
     for acc in &glb.meta.accessors {
         let Some(bvi) = acc.buffer_view else { continue };
@@ -593,7 +554,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         }
     }
 
-    // If nothing in this GLB benefited from structured transforms, pass through as TAG_RAW.
     if encoded_prims.is_empty()
         && standalones.is_empty()
         && jpeg_regions.is_empty()
@@ -602,7 +562,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         return Ok(None);
     }
 
-    // 4. Collect all unclaimed gaps in [0..bin.len()] as REGION_RAW so BIN is an exact partition.
     let mut raw_gaps: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     for &(s, e) in &claimed {
@@ -615,7 +574,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         raw_gaps.push((cursor, bin.len() - cursor));
     }
 
-    // 5. Serialize GlbPayload (GLBF v2).
     let total_regions = encoded_prims.len()
         + standalones.len()
         + raw_gaps.len()
@@ -624,16 +582,14 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         + image_regions.len();
     let mut out = Vec::with_capacity(bin.len() / 2 + glb.json_bytes.len() + 256);
 
-    // Shell
     out.extend_from_slice(&glb.version.to_le_bytes());
     write_varint(&mut out, glb.json_bytes.len() as u64);
     out.extend_from_slice(glb.json_bytes);
-    out.push(1u8); // has_bin
+    out.push(1u8);
     write_varint(&mut out, bin.len() as u64);
     write_varint(&mut out, glb.extra_chunks.len() as u64);
     out.extend_from_slice(glb.extra_chunks);
 
-    // Region table
     write_varint(&mut out, total_regions as u64);
     for ep in &encoded_prims {
         out.push(REGION_PRIM);
@@ -689,7 +645,6 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         write_varint(&mut out, len as u64);
     }
 
-    // Section A: Canonical index streams
     for ep in &encoded_prims {
         write_varint(&mut out, ep.codes.len() as u64);
         out.extend_from_slice(&ep.codes);
@@ -697,29 +652,24 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         out.extend_from_slice(&ep.vdata);
     }
 
-    // Section B: Vertex permutations
     for ep in &encoded_prims {
         out.extend_from_slice(&ep.perm_data);
     }
 
-    // Section C: Primitive attributes
     for ep in &encoded_prims {
         for a in &ep.attrs {
             out.extend_from_slice(&a.data);
         }
     }
 
-    // Section D: Standalone BVs
     for sa in &standalones {
         out.extend_from_slice(&sa.data);
     }
 
-    // Section E: Raw gaps
     for &(off, len) in &raw_gaps {
         out.extend_from_slice(&bin[off..off + len]);
     }
 
-    // Section F1: Transcoded lossless JPEG & PNG payloads (compressible)
     for (_, _, payload) in &jpeg_regions {
         out.extend_from_slice(payload);
     }
@@ -727,15 +677,12 @@ fn encode_one_glb(glb: &ParsedGlb<'_>, opts: GlbOptions) -> Result<Option<Vec<u8
         out.extend_from_slice(payload);
     }
 
-    // Section F2: Untouched embedded image blobs (incompressible tail)
     for &(off, len) in &image_regions {
         out.extend_from_slice(&bin[off..off + len]);
     }
 
     Ok(Some(out))
 }
-
-// ── Primitive Encoder ─────────────────────────────────────────────────────────
 
 fn encode_primitive(ip: &InspectedPrim, bin: &[u8], opts: GlbOptions) -> EncodedPrim {
     let (canon_idxs, full_perm, is_identity, nref) =
@@ -789,7 +736,6 @@ fn encode_primitive(ip: &InspectedPrim, bin: &[u8], opts: GlbOptions) -> Encoded
 
     for attr in &ip.attrs {
         let raw_orig = &bin[attr.bin_offset..attr.bin_offset + attr.bin_len];
-        // Gather canonical vertex order buffer.
         let canon_buf: Vec<u8> = if is_identity {
             raw_orig.to_vec()
         } else {
@@ -862,9 +808,6 @@ fn select_and_encode_attr(
     let eb = attr.elem_bytes;
     let raw_baseline = if use_reorder { canon_buf } else { raw_orig };
 
-    // Estimate both local (sample) and global (whole-mesh stride) tuple uniqueness
-    // so duplicate-heavy attributes (e.g., flat/quantized normals or hard-edge positions)
-    // accurately reflect LZMA's multi-megabyte dictionary matches.
     let sample_unique = if eb >= 4 && sample_n >= 64 {
         count_unique_tuples(&raw_baseline[..sample_n * eb], eb)
     } else {
@@ -877,7 +820,6 @@ fn select_and_encode_attr(
     };
     let sample_unique_ratio = (sample_unique as f64) / (sample_n.max(1) as f64);
 
-    // Baseline score: RAW passthrough (adjusted for whole-mesh duplicate matches).
     let mut best_mode = ATTR_RAW;
     let mut best_submode = 0u8;
     let mut best_order_canon = use_reorder;
@@ -889,7 +831,6 @@ fn select_and_encode_attr(
         raw_sample_score
     };
 
-    // Also test RAW in canonical order if not already canonical.
     if !use_reorder && canon_buf.as_ptr() != raw_orig.as_ptr() {
         let sc = estimate_lz_entropy(&canon_buf[..sample_n * eb]);
         let adj = if global_unique_ratio < 0.70 && sample_unique_ratio > 0.01 {
@@ -906,7 +847,6 @@ fn select_and_encode_attr(
         }
     }
 
-    // Candidate 1: DELTA_PLANES (canonical order).
     {
         let mut tmp = Vec::with_capacity(sample_n * eb);
         encode_delta_planes(
@@ -925,7 +865,6 @@ fn select_and_encode_attr(
         }
     }
 
-    // Candidate 2: PARALLELOGRAM (f32 VEC2/VEC3/VEC4 in canonical order).
     if attr.comp_type == COMP_F32 && (2..=4).contains(&attr.num_comps) {
         if let Some(plan) = para_plan {
             let mut tmp = Vec::with_capacity(sample_n * eb);
@@ -946,7 +885,6 @@ fn select_and_encode_attr(
         }
     }
 
-    // Candidate 3: FACE_NORMAL (only for NORMAL:VEC3:f32 when POSITION is available).
     let mut cached_face_preds: Option<(u8, Vec<[u32; 3]>)> = None;
     if attr.is_normal
         && attr.comp_type == COMP_F32
@@ -962,8 +900,6 @@ fn select_and_encode_attr(
             for &sm in submodes {
                 let preds = compute_face_normals(pc, canon_idxs, sm);
                 let med_zz = median_normal_zz_error(&canon_buf[..sample_n * 12], &preds[..sample_n]);
-                // Reject noisy face-normal predictions (e.g., flat/quantized normals)
-                // that would destroy exact tuple repeats with floating-point rounding noise.
                 if med_zz > 16_384 {
                     continue;
                 }
@@ -977,14 +913,13 @@ fn select_and_encode_attr(
                     best_order_canon = true;
                     cached_face_preds = Some((sm, preds));
                     if med_zz <= 32 {
-                        break; // Already near-exact (<=16 ULP median); skip AngleWeighted probe.
+                        break;
                     }
                 }
             }
         }
     }
 
-    // Candidate 4: DICT_PALETTE (when global mesh has high exact tuple duplication).
     if !opts.fast && eb >= 8 && sample_n >= 256 && global_unique_ratio < 0.55 {
         let mut tmp = Vec::new();
         let idx_b = encode_dict_palette(&canon_buf[..sample_n * eb], sample_n, eb, &mut tmp);
@@ -998,7 +933,6 @@ fn select_and_encode_attr(
     }
     let _ = best_score;
 
-    // Materialize the winning mode across all `nverts`.
     let mut data = Vec::new();
     let mut final_submode = best_submode;
     match best_mode {
@@ -1045,8 +979,6 @@ fn select_and_encode_attr(
         data,
     }
 }
-
-// ── Index FIFO Encoder ────────────────────────────────────────────────────────
 
 fn encode_indices_fifo(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
     let ntris = canon_idxs.len() / 3;
@@ -1140,8 +1072,6 @@ fn encode_indices_fifo(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
     (codes, vdata)
 }
 
-/// Upgraded GLBF v2 index coder: 64-entry edge FIFO + 64-entry vertex FIFO with
-/// 1-byte fast-path opcodes whenever an edge matches and the third vertex is `hwm`.
 fn encode_indices_fifo64(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
     let ntris = canon_idxs.len() / 3;
     let mut codes = Vec::with_capacity(ntris + ntris / 2);
@@ -1207,7 +1137,6 @@ fn encode_indices_fifo64(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
             };
             if third == hwm {
                 hwm = hwm.wrapping_add(1);
-                // Single-byte fast path: rot in 0..=2, k in 0..=63 -> 0x00..=0xBF!
                 codes.push((rot << 6) | (k as u8));
             } else {
                 let vc = encode_v(third, &vf, vf_pos, &mut hwm, &mut vdata);
@@ -1240,8 +1169,6 @@ fn encode_indices_fifo64(canon_idxs: &[u32]) -> (Vec<u8>, Vec<u8>) {
 
     (codes, vdata)
 }
-
-// ── Attribute Encoders ────────────────────────────────────────────────────────
 
 fn encode_delta_planes(
     src: &[u8],
@@ -1459,11 +1386,6 @@ fn encode_dict_palette(src: &[u8], nverts: usize, elem_bytes: usize, out: &mut V
     idx_bytes
 }
 
-// ── Fast Zero-Dep LZ + Order-0 Entropy Estimator ──────────────────────────────
-
-/// Fast (~0.5 ms on 192 KB) combined LZ77-match + order-0 Shannon entropy
-/// estimator used to select the best per-attribute predictor mode without
-/// running the full downstream compressor.
 fn estimate_lz_entropy(data: &[u8]) -> usize {
     if data.is_empty() {
         return 0;

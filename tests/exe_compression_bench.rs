@@ -1,24 +1,3 @@
-//! Long-running real-EXE compression benchmark.
-//!
-//! Goals:
-//! - Compare max-compression LZMA2, PPMd-H, and Tornado with and without Dispack.
-//! - Keep dictionary/window sizes tied to available memory instead of fixed presets.
-//! - Print progress often enough for hour-scale runs.
-//!
-//! Run:
-//! ```sh
-//! cargo test --release --test exe_compression_bench -- --ignored --nocapture
-//! ```
-//!
-//! Useful overrides:
-//! - `ARCMAX_EXE_BENCH_PATH=D:\path\app.exe`
-//! - `ARCMAX_EXE_BENCH_MEMORY_MIB=12000`
-//! - `ARCMAX_EXE_BENCH_PROGRESS_MIB=16`
-//! - `ARCMAX_EXE_BENCH_ROUNDTRIP=0`
-//! - `ARCMAX_EXE_BENCH_STRICT=1`
-//! - `ARCMAX_EXE_BENCH_7Z_DICT_MIB=128`
-//! - `ARCMAX_EXE_BENCH_7Z_WORD=273`
-
 use std::env;
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -347,19 +326,12 @@ impl AdaptiveSizing {
         let input_mib = input_len.div_ceil(MIB).max(1);
         let useful_window_mib = input_mib.next_power_of_two().max(16);
 
-        // LZMA2 encoder memory is roughly several times dictionary size. Keep
-        // the default aggressive, but cap it to the useful whole-file window.
-        // lzma-rust2 also asserts internally with dictionaries far larger than
-        // the input, while such windows cannot improve a one-file benchmark.
         let lzma2_dict_mib = pow2_floor((budget_mib / 3).max(64))
             .min(1536)
             .min(useful_window_mib);
 
-        // PPMd-H uses the model memory directly; leave room for buffers and OS.
         let ppmd_mem_mib = pow2_floor((budget_mib / 2).max(64)).min(2048);
 
-        // Tornado level 16 allocates binary-tree state proportional to window.
-        // It is much more memory-expensive than LZMA2 per dictionary byte.
         let tornado_window_mib = pow2_floor((budget_mib / 10).max(16))
             .min(1024)
             .min(useful_window_mib);

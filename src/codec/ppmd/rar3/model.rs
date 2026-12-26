@@ -59,7 +59,6 @@ enum SeeTarget {
     Table(usize, usize),
 }
 
-/// Pure-Rust RAR3 (RAR 2.9–4.x) PPMd Variant H-derived model using `Vec<u8>` + `u32` offsets.
 pub(crate) struct Rar3PpmdModel {
     ns2bs_indx: [u8; 256],
     ns2_indx: [u8; 256],

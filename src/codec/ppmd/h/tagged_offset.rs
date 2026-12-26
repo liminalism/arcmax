@@ -158,7 +158,6 @@ impl TaggedOffset {
 
     #[inline(always)]
     pub(crate) unsafe fn is_real_context<A: MemoryAllocator>(&self, allocator: &A) -> bool {
-        // A "real" context must be in the unit area and not in the text buffer area.
         let ptr = allocator
             .base_memory_ptr()
             .offset(self.get_offset() as isize)

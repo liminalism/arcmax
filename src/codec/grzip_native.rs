@@ -1,5 +1,3 @@
-// Native Rust GRZip compressor and decompressor.
-//
 // Ports GRZip_CompressBlock / GRZip_DecompressBlock and all sub-functions from:
 //   freearc_cpp_lib/Compression/GRZip/{C_GRZip.cpp,BWT.c,ST4.c,
 //   MTF_Ari.c,WFC_Ari.c,Rec_Flt.c}
@@ -14,9 +12,7 @@ use crate::codec::lzp_codec::{lzp_decode, lzp_encode};
 use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
 use crate::error::{ArcError, Result};
 
-// ---------------------------------------------------------------------------
 // Constants (from libGRZip.h)
-// ---------------------------------------------------------------------------
 
 const GRZ_MAX_BLOCK_SIZE: usize = 8 * 1024 * 1024 - 512;
 const MAX_DECOMPRESS_BLOCK_SIZE: usize = 64 * 1024 * 1024;
@@ -27,8 +23,8 @@ const GRZ_BWT_SORTING_FAST: i32 = 0x8;
 const STRONG_BWT_FLAG: i32 = 0x40000000;
 const ST_INDIRECT: u32 = 0x800000;
 
-const MODEL_MAX_FREQ: u32 = 1 << 11; // 2048
-const LOG2_MAX: usize = 24; // GRZ_Log2MaxBlockSize=23, +1
+const MODEL_MAX_FREQ: u32 = 1 << 11;
+const LOG2_MAX: usize = 24;
 
 // From WFC_MTF.h
 const WFCMTF_RANK2GRNUM: [u8; 256] = [
@@ -78,9 +74,7 @@ const WFCMTF_LOG2RLESIZE: [u32; LOG2_MAX] = [
     65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
 ];
 
-// ---------------------------------------------------------------------------
 // LZP mode helpers (from libGRZip.h macros)
-// ---------------------------------------------------------------------------
 
 #[inline(always)]
 fn lzp_enabled(mode: i32) -> bool {
@@ -97,10 +91,6 @@ fn get_lzp_hash_size_log(mode: i32) -> u8 {
     ((mode / 256) % 256) as u8
 }
 
-// ---------------------------------------------------------------------------
-// Error helpers
-// ---------------------------------------------------------------------------
-
 #[cold]
 fn err_corrupt(msg: &'static str) -> ArcError {
     ArcError::Codec {
@@ -108,10 +98,6 @@ fn err_corrupt(msg: &'static str) -> ArcError {
         message: msg.into(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Record filter decode (Rec_Flt.c: GRZip_Rec_Decode)
-// ---------------------------------------------------------------------------
 
 fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
     if input.len() < size {
@@ -123,7 +109,6 @@ fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
     let mut out = vec![0u8; size];
 
     if mode == 3 {
-        // 2-byte delta decode
         let num_records = size >> 1;
         let mut pred: u16 = 0;
         for r in 0..num_records {
@@ -141,12 +126,10 @@ fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
             out[2 * r] = bytes[0];
             out[2 * r + 1] = bytes[1];
         }
-        // copy tail beyond even boundary
         for i in (2 * num_records)..size {
             out[i] = input[i];
         }
     } else if mode == 4 {
-        // 4-byte delta decode
         let num_records = size >> 2;
         let p1 = num_records;
         let p2 = 2 * num_records;
@@ -178,7 +161,6 @@ fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
             out[i] = input[i];
         }
     } else if mode == 1 {
-        // de-interleave 2 channels
         let mut in_pos = 0;
         let mut i = 0;
         while i < size {
@@ -193,7 +175,6 @@ fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
             i += 2;
         }
     } else if mode == 2 {
-        // de-interleave 4 channels
         let mut in_pos = 0;
         let mut i = 0;
         while i < size {
@@ -224,10 +205,6 @@ fn rec_decode(input: &[u8], size: usize, mode: i32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// BWT inverse (BWT.c: GRZip_FastBWT_Decode / GRZip_StrongBWT_Decode)
-// ---------------------------------------------------------------------------
-
 fn bwt_fast_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     let size = data.len();
     if size == 0 {
@@ -245,7 +222,6 @@ fn bwt_fast_decode(data: &mut [u8], fbp: usize) -> Result<()> {
         count[c] += 1;
     }
 
-    // prefix sum (0-based)
     let mut sum: u32 = 0;
     for i in 0..256 {
         let cnt = count[i];
@@ -272,7 +248,6 @@ fn bwt_strong_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     if fbp > size {
         return Err(err_corrupt("BWT strong fbp out of bounds"));
     }
-    // T has size+1 entries; T[fbp] is left zero (the virtual slot).
     let mut count = [0u32; 256];
     let mut t: Vec<u32> = vec![0u32; size + 1];
 
@@ -287,7 +262,6 @@ fn bwt_strong_decode(data: &mut [u8], fbp: usize) -> Result<()> {
         count[c] += 1;
     }
 
-    // prefix sum (1-based, so Sum starts at 1)
     let mut sum: u32 = 1;
     for i in 0..256 {
         let cnt = count[i];
@@ -295,7 +269,6 @@ fn bwt_strong_decode(data: &mut [u8], fbp: usize) -> Result<()> {
         sum += cnt;
     }
 
-    // cursor starts at 0 (not at fbp)
     let mut cursor: usize = 0;
     for i in (0..size).rev() {
         if cursor >= t.len() {
@@ -321,10 +294,6 @@ fn bwt_decode(data: &mut [u8], fbp: i32) -> Result<()> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ST4 inverse (ST4.c: GRZip_ST4_Decode)
-// ---------------------------------------------------------------------------
-
 fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     let size = data.len();
     if size == 0 {
@@ -339,7 +308,6 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     let mut flag = vec![0u8; flag_size];
     let mut table: Vec<u32> = vec![0u32; size + 1];
 
-    // T[c] = start index for char c; initially count then prefix sum
     let mut t = [0i32; 256];
     let mut s = [0i32; 256];
     let mut last_seen = [-1i32; 256];
@@ -348,14 +316,12 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
         t[data[i] as usize] += 1;
     }
 
-    // Build prefix sums and simultaneously count context2 pairs
     let mut j: usize = 0;
     let mut sum: i32 = 0;
     for i in 0..256usize {
         let cnt = t[i];
         t[i] = sum;
         sum += cnt;
-        // for positions j..j+cnt, context2[(data[j]<<8)|i]++
         for k in j..(j + cnt as usize) {
             let pair = ((data[k] as usize) << 8) | i;
             context2[pair] += 1;
@@ -364,8 +330,7 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     }
     s.copy_from_slice(&t);
 
-    // Build flag bits: mark positions that start a new context block
-    last_seen.fill(0xFF_u8 as i8 as i32); // -1 as i32
+    last_seen.fill(0xFF_u8 as i8 as i32);
     j = 0;
     sum = 0;
     let mut i2: usize = 0;
@@ -378,7 +343,6 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
             let tc = t[c];
             if last_seen[c] != c_start {
                 last_seen[c] = c_start;
-                // ST_SetBit(T[c])
                 let bit = tc as usize;
                 flag[bit >> 3] |= 1 << (bit & 7);
             }
@@ -390,11 +354,9 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
 
     last_seen.fill(0);
 
-    // Build Table entries: direct or indirect pointers
     let mut c_start: usize = 0;
     for i in 0..size {
         let c = data[i] as usize;
-        // ST_GetBit(i)
         if flag[i >> 3] & (1 << (i & 7)) != 0 {
             c_start = i;
         }
@@ -408,7 +370,6 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     }
     table[size] = ST_INDIRECT;
 
-    // Walk the chain to reconstruct
     let mut j = fbp;
     let mut sum_val = table[fbp];
     for slot in data.iter_mut() {
@@ -433,10 +394,6 @@ fn st4_decode(data: &mut [u8], fbp: usize) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Range coder
-// ---------------------------------------------------------------------------
-
 struct AriDecoder<'a> {
     input: &'a [u8],
     pos: usize,
@@ -452,7 +409,6 @@ impl<'a> AriDecoder<'a> {
             code: 0,
             range: u32::MAX,
         };
-        // Read 5 bytes: byte0..3 shift left, byte4 stays
         s.code |= s.read_byte() as u32;
         s.code <<= 8;
         s.code |= s.read_byte() as u32;
@@ -476,7 +432,6 @@ impl<'a> AriDecoder<'a> {
         }
     }
 
-    // ARI_GetFreq: modifies range (range /= tot), returns code/range.
     #[inline(always)]
     fn get_freq(&mut self, tot: u32) -> Result<u32> {
         if tot == 0 || self.range < tot {
@@ -486,7 +441,6 @@ impl<'a> AriDecoder<'a> {
         Ok(self.code / self.range)
     }
 
-    // ARI_Decode: consumes a symbol (range already modified by get_freq).
     #[inline(always)]
     fn decode(&mut self, freq: u32, cum: u32) -> Result<()> {
         if freq == 0 {
@@ -510,13 +464,11 @@ impl<'a> AriDecoder<'a> {
         Ok(())
     }
 
-    // Decode bit 0 (freq0 = given, cum=0).
     #[inline(always)]
     fn decode0(&mut self, freq0: u32) -> Result<()> {
         self.decode(freq0, 0)
     }
 
-    // Decode bit 1 (freq0 = given threshold, so freq1 = MaxFreq-freq0, cum=freq0).
     #[inline(always)]
     fn decode1(&mut self, freq0: u32) -> Result<()> {
         if freq0 >= MODEL_MAX_FREQ {
@@ -526,19 +478,15 @@ impl<'a> AriDecoder<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared model state for MTF/WFC decoders
-// ---------------------------------------------------------------------------
-
 struct Models {
     l0_0: [u32; 5],
-    l0_1: Vec<[u32; 5]>, // [256][5]
-    l0_2: Vec<[u32; 5]>, // [1024][5]
+    l0_1: Vec<[u32; 5]>,
+    l0_2: Vec<[u32; 5]>,
     l1_0: [u32; 8],
     l1_1: [[u32; 8]; 8],
     l2_0: [[u32; 128]; 8],
-    log2rle_0: Vec<[u32; LOG2_MAX]>, // [64][24]
-    log2rle_1: Vec<[u32; LOG2_MAX]>, // [256][24]
+    log2rle_0: Vec<[u32; LOG2_MAX]>,
+    log2rle_1: Vec<[u32; LOG2_MAX]>,
     log2rle_2: [[u32; LOG2_MAX]; LOG2_MAX],
     ctx_rle: usize,
     ctx_l0: usize,
@@ -592,17 +540,9 @@ impl Models {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The shared decode loop body (used by both MTF and WFC)
-//
-// `resolve_and_update(actual_rank, raw_wfcmtf_rank) -> char` does both the
-// list lookup AND the list update in one call, letting callers hold exclusive
-// access to their list state via a single closure.
-// ---------------------------------------------------------------------------
-
 fn ari_decode_inner<F>(input: &[u8], max_output: usize, mut resolve_and_update: F) -> Result<Vec<u8>>
 where
-    F: FnMut(usize, u32) -> u8, // (actual_rank, wfcmtf_rank) -> char
+    F: FnMut(usize, u32) -> u8,
 {
     let mut ari = AriDecoder::new(input);
     let mut m = Models::new();
@@ -617,7 +557,6 @@ where
         let tot = m.l0_0[4] + m.l0_1[v_row][4] + m.l0_2[u_row][4];
         let frq = ari.get_freq(tot)?;
 
-        // Find which L0 bucket
         let mut cum: u32 = 0;
         let mut rank: usize = 0;
         while rank < 4 {
@@ -643,17 +582,14 @@ where
         m.l0_2[u_row][4] += 2;
         m.update_l0(v_row, u_row);
 
-        // rank == 3 means "higher group" (extended encoding)
         let mut wfcmtf_rank: u32 = rank as u32;
 
         if rank == 3 {
-            // Decode L1 (group number) and L2 (group position)
             let mut gr_num: usize = 0;
             let ctx_l1 = m.ctx_l1;
             {
                 let v1 = &mut m.l1_0;
                 let u1 = &mut m.l1_1[ctx_l1];
-                // Use raw indexing to avoid simultaneous borrows
                 while gr_num != 6 {
                     let thresh = (v1[gr_num] + u1[gr_num]) >> 1;
                     let f = ari.get_freq(MODEL_MAX_FREQ)?;
@@ -671,7 +607,6 @@ where
             }
             m.ctx_l1 = gr_num;
 
-            // L2: binary tree decode within group
             let mut gr_pos: u32 = 0;
             let mut ctx_l2: usize = 1;
             for _ in 0..=gr_num {
@@ -690,7 +625,6 @@ where
                 }
             }
 
-            // Check end-of-stream sentinel: GrNum==6, GrPos==127
             if gr_num == 6 && gr_pos == 127 {
                 break;
             }
@@ -704,7 +638,6 @@ where
         let rank_clamped = wfcmtf_rank.min(3) as usize;
         m.ctx_l0 = ((m.ctx_l0 << 2) | rank_clamped) & 0xFF;
 
-        // Decode Log2RLE run length
         let log2rle_0_row = m.ctx_rle + 16 * rank_clamped;
         let log2rle_1_row = char_val as usize;
 
@@ -739,7 +672,6 @@ where
             m.ctx_rle = ((m.ctx_rle << 1) | 1) & 0xF;
         }
 
-        // Decode the mantissa bits of the run
         let mut run_size: u32 = 0;
         for k in 0..log2_run_size {
             let thresh = m.log2rle_2[log2_run_size][k];
@@ -772,10 +704,6 @@ where
     Ok(output)
 }
 
-// ---------------------------------------------------------------------------
-// MTF + Arithmetic decoder (MTF_Ari.c: GRZip_MTF_Ari_Decode)
-// ---------------------------------------------------------------------------
-
 fn mtf_ari_decode(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
     let mut mtf_list: [u8; 256] = core::array::from_fn(|i| i as u8);
 
@@ -789,10 +717,6 @@ fn mtf_ari_decode(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// WFC + Arithmetic decoder (WFC_Ari.c: GRZip_WFC_Ari_Decode)
-// ---------------------------------------------------------------------------
-
 const WFC_VALS: [i64; 13] = [
     131072, 114688, 7272, 4240, 2364, 1263, 649, 320, 153, 70, 31, 14, 8,
 ];
@@ -802,9 +726,8 @@ fn wfc_ari_decode(input: &[u8], size: usize) -> Result<Vec<u8>> {
     let mut wfc_list: [u16; 257] = core::array::from_fn(|i| i as u16);
     let mut char2index: [u16; 257] = core::array::from_fn(|i| i as u16);
     let mut char_weight: [i32; 257] = [0i32; 257];
-    char_weight[256] = -1; // sentinel
+    char_weight[256] = -1;
 
-    // WFC_POSES max offset is 2048 — a 2 KiB stack ring buffer replaces an 8 MiB heap Vec.
     let mut wfc_ring = [0u8; 2048];
     let mut wfc_buf_pos: usize = 0;
 
@@ -812,7 +735,6 @@ fn wfc_ari_decode(input: &[u8], size: usize) -> Result<Vec<u8>> {
         let c = wfc_list[actual_rank] as usize;
         let char_val = c as u8;
 
-        // Update_Weight0(c): add WFC_Val0=131072, move to front
         char_weight[c] += WFC_VALS[0] as i32;
         let j = char2index[c] as usize;
         for k in (1..=j).rev() {
@@ -823,7 +745,6 @@ fn wfc_ari_decode(input: &[u8], size: usize) -> Result<Vec<u8>> {
         wfc_list[0] = c as u16;
         char2index[c] = 0;
 
-        // Weight decay for previous occurrences in history ring buffer
         for (idx, &pos) in WFC_POSES.iter().enumerate() {
             if wfc_buf_pos >= pos {
                 let prev_c = wfc_ring[(wfc_buf_pos - pos) & 2047] as usize;
@@ -851,10 +772,6 @@ fn wfc_ari_decode(input: &[u8], size: usize) -> Result<Vec<u8>> {
         char_val
     })
 }
-
-// ---------------------------------------------------------------------------
-// Main block decompressor (C_GRZip.cpp: GRZip_DecompressBlock)
-// ---------------------------------------------------------------------------
 
 pub(crate) fn decompress_block(input: &[u8]) -> Result<Vec<u8>> {
     decompress_block_depth(input, 0)
@@ -893,7 +810,6 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
         return Err(err_corrupt("body_size exceeds input"));
     }
 
-    // --- Stored / LZP-only block (mode == -1) ---
     if mode == -1 {
         let lzp_mode = lzp_size_or_mode;
         let body = &input[28..28 + body_size as usize];
@@ -909,7 +825,6 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
         return Ok(decoded);
     }
 
-    // --- Delta sub-blocks (mode == -2) ---
     if mode == -2 {
         let rec_mode = lzp_size_or_mode;
         if !(1..=4).contains(&rec_mode) {
@@ -917,7 +832,6 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
         }
         let size = original_size as usize;
 
-        // Decompress sub-blocks into a flat buffer
         let mut buf: Vec<u8> = Vec::with_capacity(size.min(65536));
         let mut pos = 28usize;
         let num_parts = if rec_mode & 1 != 0 { 2 } else { 4 };
@@ -946,7 +860,6 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
         return rec_decode(&buf, size, rec_mode);
     }
 
-    // --- Normal block ---
     if lzp_size_or_mode < 0 || (lzp_size_or_mode as usize) > MAX_DECOMPRESS_BLOCK_SIZE {
         return Err(err_corrupt("invalid lzp_size"));
     }
@@ -954,20 +867,17 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
     let expected_lzp_size = (lzp_size + 7) & !7;
     let body = &input[28..28 + body_size as usize];
 
-    // Step 1: Entropy decode (MTF/WFC + arithmetic coding)
     let mut decoded: Vec<u8> = if mode & GRZ_COMPRESSION_MTF != 0 {
         mtf_ari_decode(body, expected_lzp_size)?
     } else {
         wfc_ari_decode(body, expected_lzp_size)?
     };
 
-    // Verify entropy output size (should match lzp_size, rounded up to 8)
     if decoded.len() < lzp_size {
         return Err(err_corrupt("entropy decode produced too few bytes"));
     }
     decoded.truncate(expected_lzp_size);
 
-    // Step 2: Inverse sort (BWT or ST4)
     if mode & GRZ_COMPRESSION_ST4 != 0 {
         if fbp < 0 {
             return Err(err_corrupt("negative ST4 fbp"));
@@ -977,10 +887,8 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
         bwt_decode(&mut decoded, fbp)?;
     }
 
-    // Truncate back to lzp_size after inverse sort
     decoded.truncate(lzp_size);
 
-    // Step 3: Optional LZP decode
     if lzp_enabled(mode) {
         let min_match = get_lzp_min_match_len(mode);
         let hash_size_log = get_lzp_hash_size_log(mode);
@@ -995,11 +903,6 @@ fn decompress_block_depth(input: &[u8], depth: u8) -> Result<Vec<u8>> {
     }
 }
 
-/// Decode a FreeArc GRZip byte stream.
-///
-/// FreeArc stores GRZip data as a concatenation of raw GRZip blocks. Each
-/// block carries its own 28-byte header whose `body_size` field determines
-/// how many following bytes belong to that block.
 pub fn decompress_stream(input: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0usize;
     let mut output = Vec::new();
@@ -1028,10 +931,6 @@ pub fn decompress_stream(input: &[u8]) -> Result<Vec<u8>> {
 
     Ok(output)
 }
-
-// ---------------------------------------------------------------------------
-// Record filter encode (Rec_Flt.c: GRZip_Rec_Test / GRZip_Rec_Encode)
-// ---------------------------------------------------------------------------
 
 fn rec_test(input: &[u8]) -> i32 {
     let size = input.len();
@@ -1219,10 +1118,6 @@ fn rec_encode(input: &[u8], mode: i32) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// ST4 forward transform (ST4.c: GRZip_ST4_Encode)
-// ---------------------------------------------------------------------------
-
 fn st4_encode(data: &mut [u8]) -> i32 {
     let size = data.len();
     let mut counter = vec![0i32; 65536];
@@ -1277,11 +1172,7 @@ fn st4_encode(data: &mut [u8]) -> i32 {
     fbp
 }
 
-// ---------------------------------------------------------------------------
-// Safe Rust in-place i32 SA-IS BWT forward transform (compatible with StrongBWT_Decode)
-// ---------------------------------------------------------------------------
-
-trait SaisSymbol: Copy + Eq + Ord {
+pub(crate) trait SaisSymbol: Copy + Eq + Ord {
     fn idx(self) -> usize;
 }
 
@@ -1340,7 +1231,7 @@ fn place_s_entry<S: SaisSymbol>(t: &[S], sa: &mut [i32], bkt: &mut [i32], j: usi
     sa[bkt[idx] as usize] = val;
 }
 
-fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Vec<i32>) {
+pub(crate) fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Vec<i32>) {
     let n = t.len();
     match n {
         0 => return,
@@ -1357,7 +1248,6 @@ fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Ve
         _ => {}
     }
 
-    // Stage 1: count symbols, scatter LMS suffixes, induce LMS order without TypeBits.
     sa[..n].fill(0);
     if scratch.len() < k * 2 {
         scratch.resize(k * 2, 0);
@@ -1419,7 +1309,6 @@ fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Ve
         }
     }
 
-    // Stage 2: name LMS substrings and recursively sort in-place into sa[0..m].
     if m > 1 {
         sa[m..n].fill(0);
         let mut is_s = false;
@@ -1493,7 +1382,6 @@ fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Ve
         }
     }
 
-    // Stage 3: scatter sorted LMS suffixes and induce final suffix array.
     sa[m..n].fill(0);
     if scratch.len() < k * 2 {
         scratch.resize(k * 2, 0);
@@ -1536,8 +1424,6 @@ fn sais_slice<S: SaisSymbol>(t: &[S], sa: &mut [i32], k: usize, scratch: &mut Ve
     }
 }
 
-/// Non-destructive StrongBWT forward transform into a fresh output buffer
-/// (avoids cloning `src` and preserves `src` for entropy-fallback paths).
 fn bwt_strong_encode_to_vec(src: &[u8]) -> (Vec<u8>, i32) {
     let n = src.len();
     if n == 0 {
@@ -1548,7 +1434,6 @@ fn bwt_strong_encode_to_vec(src: &[u8]) -> (Vec<u8>, i32) {
     sais_slice(src, &mut sa, 256, &mut scratch);
 
     let mut out = vec![0u8; n];
-    // Virtual sentinel at index n is always first in SA, emitting src[n - 1].
     out[0] = src[n - 1];
     let mut out_idx = 1usize;
     let mut fbp = 0usize;
@@ -1569,10 +1454,6 @@ fn bwt_strong_encode(data: &mut [u8]) -> i32 {
     data.copy_from_slice(&out);
     fbp
 }
-
-// ---------------------------------------------------------------------------
-// Range encoder & MTF/WFC entropy encoders (MTF_Ari.c / WFC_Ari.c)
-// ---------------------------------------------------------------------------
 
 struct AriEncoder {
     output: Vec<u8>,
@@ -1814,7 +1695,6 @@ where
         }
     }
 
-    // Encode end-of-stream sentinel: rank=3, GrNum=6, GrPos=127
     let v_row = char_val as usize;
     let u_row = 4 * m.ctx_l0 + (m.ctx_rle & 3);
     let tot = m.l0_0[4] + m.l0_1[v_row][4] + m.l0_2[u_row][4];
@@ -1874,7 +1754,6 @@ fn wfc_ari_encode(input: &[u8]) -> Option<Vec<u8>> {
     let mut char_weight: [i32; 257] = [0i32; 257];
     char_weight[256] = -1;
 
-    // WFC_POSES max offset is 2048 — a 2 KiB stack ring buffer replaces an 8 MiB heap Vec.
     let mut wfc_ring = [0u8; 2048];
     let mut wfc_buf_pos: usize = 0;
 
@@ -1882,7 +1761,6 @@ fn wfc_ari_encode(input: &[u8]) -> Option<Vec<u8>> {
         let c = char_val as usize;
         let rank = char2index[c] as u32;
 
-        // Update_Weight0(c)
         char_weight[c] += WFC_VALS[0] as i32;
         let j = char2index[c] as usize;
         for k in (1..=j).rev() {
@@ -1921,10 +1799,6 @@ fn wfc_ari_encode(input: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Main block & stream compressor (C_GRZip.cpp: GRZip_CompressBlock)
-// ---------------------------------------------------------------------------
-
 fn make_header(
     orig_size: i32,
     mode: i32,
@@ -1938,7 +1812,6 @@ fn make_header(
     hdr[8..12].copy_from_slice(&lzp_size_or_mode.to_le_bytes());
     hdr[12..16].copy_from_slice(&fbp.to_le_bytes());
     hdr[16..20].copy_from_slice(&body_size.to_le_bytes());
-    // reserved1 = 0, reserved2 = 0
     hdr
 }
 
@@ -2016,7 +1889,7 @@ pub(crate) fn compress_block(input: &[u8], mut mode: i32) -> Vec<u8> {
                 lzp_applied = true;
             }
             _ => {
-                mode &= 0xFF; // Disable_LZP(Mode)
+                mode &= 0xFF;
                 lzp_buf = input.to_vec();
             }
         }
@@ -2034,8 +1907,6 @@ pub(crate) fn compress_block(input: &[u8], mut mode: i32) -> Vec<u8> {
     } else {
         mode &= !GRZ_BWT_SORTING_FAST;
         let (bwt_buf, fbp) = bwt_strong_encode_to_vec(&lzp_buf);
-        // If entropy encoding fails and LZP was applied, lzp_buf is still intact
-        // so we avoid re-running lzp_encode on fallback.
         let body = if (mode & GRZ_COMPRESSION_MTF) != 0 {
             mtf_ari_encode(&bwt_buf)
         } else {
@@ -2101,7 +1972,6 @@ pub(crate) fn compress_block(input: &[u8], mut mode: i32) -> Vec<u8> {
     }
 }
 
-/// Encode `input` into a raw FreeArc GRZip stream (concatenated 28-byte-header blocks).
 pub fn compress_stream(input: &[u8], options: GrzipOptions) -> Result<Vec<u8>> {
     if input.is_empty() {
         return Ok(Vec::new());
@@ -2121,7 +1991,6 @@ pub fn compress_stream(input: &[u8], options: GrzipOptions) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Chunked streaming GRZip encoder writing raw FreeArc GRZip blocks to `output`.
 pub fn compress_reader<R: Read, W: Write>(
     mut input: R,
     mut output: W,
@@ -2153,10 +2022,6 @@ pub fn compress_reader<R: Read, W: Write>(
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// GrzipCodec — implements Codec trait with native compression & decompression
-// ---------------------------------------------------------------------------
 
 pub struct GrzipCodec {
     options: GrzipOptions,
@@ -2224,10 +2089,6 @@ impl Codec for GrzipCodec {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2265,7 +2126,6 @@ mod tests {
 
     #[test]
     fn compress_roundtrips_st4_and_bwt_all_entropy_modes() {
-        // 512 bytes (< 1024 -> forces ST4), and 4096 bytes (uses BWT unless ST4 requested)
         let small: Vec<u8> = b"The quick brown fox jumps over the lazy dog. \n"
             .iter()
             .copied()
@@ -2280,12 +2140,12 @@ mod tests {
             .collect();
 
         let modes = [
-            0,                                      // BWT + WFC
-            GRZ_COMPRESSION_MTF,                    // BWT + MTF
-            GRZ_COMPRESSION_ST4,                    // ST4 + WFC
-            GRZ_COMPRESSION_ST4 | GRZ_COMPRESSION_MTF, // ST4 + MTF
-            (16 << 16) | (12 << 8) | GRZ_DISABLE_DELTA_FLT, // LZP + BWT + WFC
-            (16 << 16) | (12 << 8) | GRZ_COMPRESSION_MTF | GRZ_DISABLE_DELTA_FLT, // LZP + BWT + MTF
+            0,
+            GRZ_COMPRESSION_MTF,
+            GRZ_COMPRESSION_ST4,
+            GRZ_COMPRESSION_ST4 | GRZ_COMPRESSION_MTF,
+            (16 << 16) | (12 << 8) | GRZ_DISABLE_DELTA_FLT,
+            (16 << 16) | (12 << 8) | GRZ_COMPRESSION_MTF | GRZ_DISABLE_DELTA_FLT,
         ];
 
         for &mode in &modes {
@@ -2299,7 +2159,6 @@ mod tests {
 
     #[test]
     fn compress_roundtrips_rec_flt_modes_with_odd_tails() {
-        // Mode 3 (16-bit delta ramp) with odd tail byte
         let mut ramp16 = Vec::new();
         for i in 0..1024u16 {
             ramp16.extend_from_slice(&i.wrapping_mul(37).to_le_bytes());
@@ -2308,7 +2167,6 @@ mod tests {
         let c16 = compress_stream(&ramp16, GrzipOptions { mode: 0 }).unwrap();
         assert_eq!(decompress_stream(&c16).unwrap(), ramp16);
 
-        // Mode 4 (32-bit delta ramp) with 3 tail bytes
         let mut ramp32 = Vec::new();
         for i in 0..512u32 {
             ramp32.extend_from_slice(&i.wrapping_mul(12345).to_le_bytes());
@@ -2320,7 +2178,6 @@ mod tests {
 
     #[test]
     fn compress_incompressible_falls_back_cleanly() {
-        // Deterministic PRNG data
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut data = vec![0u8; 4096];
         for b in &mut data {
@@ -2354,27 +2211,23 @@ mod tests {
 
     #[test]
     fn corrupt_headers_and_streams_return_err_without_panic_or_oom() {
-        // 1. Negative / oversized original_size
         let neg_orig = make_header(-1, 0, 16, 0, 0);
         assert!(decompress_block(&neg_orig).is_err());
 
         let huge_orig = make_header(128 * 1024 * 1024, 0, 16, 0, 0);
         assert!(decompress_block(&huge_orig).is_err());
 
-        // 2. Negative / oversized lzp_size in normal block
         let neg_lzp = make_header(64, 0, -5, 0, 0);
         assert!(decompress_block(&neg_lzp).is_err());
 
         let huge_lzp = make_header(64, 0, 128 * 1024 * 1024, 0, 0);
         assert!(decompress_block(&huge_lzp).is_err());
 
-        // 3. Corrupt hash_size_log (> 26) in LZP stored block
         let bad_lzp_mode = (16 << 16) | (40 << 8);
         let mut bad_lzp_stored = make_header(64, -1, bad_lzp_mode, 0, 8).to_vec();
         bad_lzp_stored.extend_from_slice(&[0u8; 8]);
         assert!(decompress_block(&bad_lzp_stored).is_err());
 
-        // 4. Short sub-blocks in mode == -2 (rec_decode bounds)
         let mut short_rec = make_header(100, -2, 3, 0, 64).to_vec();
         short_rec.extend_from_slice(&stored_block(b"1234"));
         short_rec.extend_from_slice(&stored_block(b"5678"));
@@ -2382,14 +2235,12 @@ mod tests {
         short_rec[16..20].copy_from_slice(&bad_rec_len.to_le_bytes());
         assert!(decompress_block(&short_rec).is_err());
 
-        // 5. Out-of-bounds fbp for BWT fast, BWT strong, and ST4
         let mut buf = vec![b'a'; 16];
         assert!(bwt_decode(&mut buf, 16).is_err());
         assert!(bwt_decode(&mut buf, -1).is_err());
         assert!(bwt_decode(&mut buf, 17 | STRONG_BWT_FLAG).is_err());
         assert!(st4_decode(&mut buf, 16).is_err());
 
-        // 6. Corrupt arithmetic stream (all 0xFF bytes)
         let sample = b"hello world hello world hello world hello world!".to_vec();
         let mut valid = compress_stream(&sample, GrzipOptions { mode: GRZ_COMPRESSION_MTF }).unwrap();
         for b in &mut valid[28..] {

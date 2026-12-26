@@ -19,7 +19,6 @@ fn validate_i_options(options: PpmdOptions) -> Result<()> {
     Ok(())
 }
 
-/// Pure-Rust FreeArc PPMd Variant I rev. 1 encoder (orders `2..=128`, `r0`/`r1`/`r2`).
 pub struct PpmdIEncoder<W: Write> {
     model: PpmdIModel,
     rc: RangeEncoder<W>,
@@ -45,7 +44,6 @@ impl<W: Write> PpmdIEncoder<W> {
         self.model.encode_symbol(&mut self.rc, sym)
     }
 
-    /// Finish encoding by writing the EOF escape path (`-1`) and flushing the 4-byte range state.
     pub fn finish(mut self) -> io::Result<W> {
         if !self.finished {
             let _ = self.model.encode_symbol(&mut self.rc, SYM_END)?;
@@ -87,7 +85,6 @@ impl<W: Write> Write for PpmdIEncoder<W> {
     }
 }
 
-/// Pure-Rust FreeArc PPMd Variant I rev. 1 decoder (orders `2..=128`, `r0`/`r1`/`r2`).
 pub struct PpmdIDecoder<R: Read> {
     model: PpmdIModel,
     rc: RangeDecoder<R>,

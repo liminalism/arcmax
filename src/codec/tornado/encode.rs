@@ -10,11 +10,9 @@ use crate::codec::tornado::options::{
 use crate::codec::tornado::table::{detect_and_apply_tables, TableRegion};
 use crate::error::{ArcError, Result};
 
-// Length VLE tables (bit coder)
 const LC_EXTRA: [u32; 8] = [0, 0, 0, 1, 2, 4, 8, 30];
 const LC_BASE: [u32; 8] = [0, 1, 2, 3, 5, 9, 25, 281];
 
-// Optimal parser block size (32 KB, matching FreeArc OPTIMAL_WINDOW).
 const OPTIMAL_WINDOW: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +38,6 @@ pub fn compress(
     compress_owned(source, output, opts)
 }
 
-/// Zero-copy slice entry point used by `FreeArcWriter` when input is already in memory.
 pub(crate) fn compress_slice(
     source: &[u8],
     output: &mut dyn Write,
@@ -61,9 +58,6 @@ fn compress_owned(
     output: &mut dyn Write,
     opts: &TornadoOptions,
 ) -> Result<u64> {
-    // Detect numeric tables, apply delta transform in-place, record regions.
-    // Optimal parser is incompatible with table preprocessing (matches FreeArc
-    // OptimalParser::support_tables = FALSE).
     let tables = if opts.find_tables
         && opts.parser != ParserKind::Optimal
         && matches!(opts.entropy, EntropyKind::Huffman | EntropyKind::Arithmetic)
@@ -220,7 +214,6 @@ fn run_encode<C: LzTokenCoder, P: ParseStrategy>(
     let mut table_idx = 0usize;
 
     while pos < input.len() {
-        // Emit table commands for any region that starts exactly at this position.
         while table_idx < tables.len() && tables[table_idx].start == pos {
             let t = &tables[table_idx];
             coder.encode_table(t.n, t.items)?;
@@ -255,17 +248,11 @@ fn run_encode<C: LzTokenCoder, P: ParseStrategy>(
     Ok(coder.finish())
 }
 
-// ── MatchFinder trait ─────────────────────────────────────────────────────────
-
 trait MatchFinder {
     fn min_match(&self) -> usize;
     fn find_best(&mut self, buf: &[u8], pos: usize, window: usize) -> Option<Match>;
     fn update(&mut self, buf: &[u8], pos: usize);
 
-    /// Append all valid matches at `pos` into `out`, sorted by increasing length.
-    /// `max_match` caps how far match_len extends — callers should pass the
-    /// maximum length they will actually use to avoid O(n²) on repetitive data.
-    /// The default delegates to `find_best`; override to expose all hash slots.
     fn find_all_into(
         &mut self,
         buf: &[u8],
@@ -295,8 +282,6 @@ trait MatchFinder {
         }
     }
 }
-
-// ── Parser strategies ─────────────────────────────────────────────────────────
 
 trait ParseStrategy {
     fn step(
@@ -358,10 +343,8 @@ impl ParseStrategy for LazyParser {
             }
         };
 
-        // Update hash for pos so pos+1 lookup sees it.
         mf.update_range(buf, pos, 1);
 
-        // One-position lookahead: prefer a strictly longer match one byte ahead.
         if pos + 1 < buf.len() {
             if let Some(next) = mf.find_best(buf, pos + 1, window) {
                 if next.len > m.len {
@@ -371,14 +354,10 @@ impl ParseStrategy for LazyParser {
             }
         }
 
-        // Use current match; update the interior positions.
         mf.update_range(buf, pos + 1, m.len.saturating_sub(1));
         Some(m)
     }
 }
-
-// ── SimpleHashMatcher ─────────────────────────────────────────────────────────
-// Single entry per hash bucket. Used for MatchFinderKind::NonCaching.
 
 struct SimpleHashMatcher {
     table: Vec<u32>,
@@ -388,7 +367,6 @@ struct SimpleHashMatcher {
 
 impl SimpleHashMatcher {
     fn new(hash_size_bytes: usize) -> Self {
-        // hash_size_bytes is in bytes; each table entry is 4 bytes (u32).
         let size = (hash_size_bytes / 4).next_power_of_two().max(16);
         let bits = size.trailing_zeros();
         Self {
@@ -443,9 +421,6 @@ impl MatchFinder for SimpleHashMatcher {
     }
 }
 
-// ── CachingMatchFinder ────────────────────────────────────────────────────────
-// row_width entries per hash bucket, front-insert (MRU order).
-
 struct CachingMatchFinder {
     table: Vec<u32>,
     row_width: usize,
@@ -457,7 +432,6 @@ struct CachingMatchFinder {
 impl CachingMatchFinder {
     fn new(hash_size: usize, row_width: usize, min_len: usize) -> Self {
         let rw = row_width.max(1);
-        // hash_size is in bytes; each entry is 4 bytes (u32).
         let num_buckets = (hash_size / 4 / rw).next_power_of_two().max(16);
         let bits = num_buckets.trailing_zeros();
         Self {
@@ -556,16 +530,12 @@ impl MatchFinder for CachingMatchFinder {
         let h = self.hash(buf, pos);
         let row_start = h * self.row_width;
         let end = row_start + self.row_width;
-        // Front-insert: shift existing entries right by 1, overwrite slot 0.
         if self.row_width > 1 {
             self.table.copy_within(row_start..end - 1, row_start + 1);
         }
         self.table[row_start] = pos as u32;
     }
 }
-
-// ── CycledCachingMatchFinder ──────────────────────────────────────────────────
-// row_width entries per bucket, cycled (round-robin) eviction.
 
 struct CycledCachingMatchFinder {
     table: Vec<u32>,
@@ -579,7 +549,6 @@ struct CycledCachingMatchFinder {
 impl CycledCachingMatchFinder {
     fn new(hash_size: usize, row_width: usize, min_len: usize) -> Self {
         let rw = row_width.max(1);
-        // hash_size is in bytes; each entry is 4 bytes (u32).
         let num_buckets = (hash_size / 4 / rw).next_power_of_two().max(16);
         let bits = num_buckets.trailing_zeros();
         Self {
@@ -691,19 +660,18 @@ impl MatchFinder for CycledCachingMatchFinder {
 // longest match.
 
 struct BinaryTreeMatchFinder {
-    htable: Vec<u32>, // hash → most-recent matching position (u32::MAX = empty)
-    tree: Vec<u32>,   // 2 * dict_size; [2*(pos & mask)] = left, +1 = right child
-    dict_mask: usize, // dict_size - 1 (dict_size is a power of 2)
+    htable: Vec<u32>,
+    tree: Vec<u32>,
+    dict_mask: usize,
     hash_shift: u32,
     hash_mask: usize,
     max_depth: usize,
-    min_len: usize, // 4 or 5 — hash bytes and minimum returned match length
+    min_len: usize,
 }
 
 impl BinaryTreeMatchFinder {
     fn new(hash_size_bytes: usize, dict_size: usize, max_depth: usize, min_len: usize) -> Self {
         let dict_size = dict_size.next_power_of_two().max(16);
-        // hash_size_bytes is in bytes; each table entry is 4 bytes (u32).
         let hash_entries = (hash_size_bytes / 4).next_power_of_two().max(16);
         let bits = hash_entries.trailing_zeros();
         Self {
@@ -743,8 +711,8 @@ impl BinaryTreeMatchFinder {
         self.htable[h] = pos as u32;
 
         let pos_idx = (pos & self.dict_mask) * 2;
-        let mut ptr1 = pos_idx; // left ("smaller") child slot for pos
-        let mut ptr0 = pos_idx + 1; // right ("larger") child slot for pos
+        let mut ptr1 = pos_idx;
+        let mut ptr0 = pos_idx + 1;
 
         let mut len0 = 0usize;
         let mut len1 = 0usize;
@@ -771,7 +739,6 @@ impl BinaryTreeMatchFinder {
             let pair_left = self.tree[cand_idx];
             let pair_right = self.tree[cand_idx + 1];
 
-            // Extend from the known common prefix (binary-tree invariant).
             let common = len0.min(len1);
             let len = common + match_len(buf, cand + common, pos + common, len_limit - common);
 
@@ -802,8 +769,6 @@ impl BinaryTreeMatchFinder {
         best
     }
 
-    /// Like `find_and_insert` but collects every new-longest match found during
-    /// the walk into `matches`. Used by `find_all_into` for the optimal parser.
     fn find_all_and_insert_into(
         &mut self,
         buf: &[u8],
@@ -901,15 +866,10 @@ impl MatchFinder for BinaryTreeMatchFinder {
     }
 
     fn update(&mut self, buf: &[u8], pos: usize) {
-        // Insert pos without caring about the match; window = full dict.
         let window = self.dict_mask + 1;
         let _ = self.find_and_insert(buf, pos, window);
     }
 }
-
-// ── Hash3Mf ───────────────────────────────────────────────────────────────────
-// Wraps any match finder; adds a secondary short-match (3- or 2-byte) table.
-// `row_width` entries per hash bucket (MRU eviction, same as CachingMatchFinder).
 
 struct Hash3Mf {
     inner: Box<dyn MatchFinder>,
@@ -928,7 +888,6 @@ impl Hash3Mf {
         short_min: usize,
     ) -> Self {
         let rw = row_width.max(1);
-        // table_size_bytes is in bytes; each entry is 4 bytes (u32).
         let num_buckets = (table_size_bytes / 4 / rw).next_power_of_two().max(64);
         let bits = num_buckets.trailing_zeros();
         Self {
@@ -1058,11 +1017,6 @@ impl MatchFinder for Hash3Mf {
     }
 }
 
-// ── SteppedMf ─────────────────────────────────────────────────────────────────
-// Wraps any match finder and applies update_step to update_range calls.
-// When step > 1, only every step-th position inside a match is inserted into
-// the hash, matching FreeArc's HashCoder update_step behaviour for low levels.
-
 struct SteppedMf {
     inner: Box<dyn MatchFinder>,
     step: usize,
@@ -1113,11 +1067,7 @@ impl MatchFinder for SteppedMf {
     }
 }
 
-// ── Match finder construction ─────────────────────────────────────────────────
-
 fn build_match_finder(opts: &TornadoOptions, input_len: usize) -> Box<dyn MatchFinder> {
-    // Clamp hash and binary-tree sizes to the actual input length so small/medium
-    // blocks don't allocate hundreds of MiB of empty hash/tree slots.
     let hash_cap_bytes = input_len
         .saturating_mul(4)
         .next_power_of_two()
@@ -1166,16 +1116,12 @@ fn build_match_finder(opts: &TornadoOptions, input_len: usize) -> Box<dyn MatchF
         Hash3Mode::Hash2 => Box::new(Hash3Mf::new(base, aux_size, aux_rw, 2)),
     };
 
-    // Apply update_step: wrap the complete match finder (primary + aux) so that
-    // interior-of-match hash updates honour the preset's skip factor.
     if opts.update_step > 1 {
         Box::new(SteppedMf::new(mf, opts.update_step))
     } else {
         mf
     }
 }
-
-// ── Shared utilities ──────────────────────────────────────────────────────────
 
 #[inline(always)]
 fn read_u32_le(buf: &[u8], pos: usize) -> u32 {
@@ -1245,9 +1191,6 @@ fn lc2_extra_bits(raw_len: u32) -> u32 {
     LC2_EXTRA[lcode]
 }
 
-/// Forward DP optimal parser: processes input in OPTIMAL_WINDOW blocks,
-/// evaluates all match candidates per position, reconstructs the cheapest
-/// token path, then emits it via `coder`.
 fn run_encode_optimal<C: LzTokenCoder>(
     input: &[u8],
     window_size: usize,
@@ -1259,13 +1202,11 @@ fn run_encode_optimal<C: LzTokenCoder>(
 ) -> Result<Vec<u8>> {
     const MAX_P: u32 = u32::MAX / 2;
 
-    // Precompute LC2 extra-bit cost LUT for dense DP lengths (0..=fast_bytes).
     let mut lc2_lut = vec![0u32; fast_bytes + 1];
     for (raw, slot) in lc2_lut.iter_mut().enumerate() {
         *slot = lc2_extra_bits(raw as u32);
     }
 
-    // Reuse DP scratch buffers across all 32 KiB windows (zero per-block reallocations).
     let init_cap = input.len().min(OPTIMAL_WINDOW) + 1;
     let mut prices = vec![MAX_P; init_cap];
     let mut arrivals: Vec<(u32, u32)> = vec![(1, 0); init_cap];
@@ -1300,7 +1241,6 @@ fn run_encode_optimal<C: LzTokenCoder>(
                 continue;
             }
 
-            // Evaluate encoding as a literal.
             let lp = cur_price + 9;
             if lp < prices[src + 1] {
                 prices[src + 1] = lp;
@@ -1342,7 +1282,6 @@ fn run_encode_optimal<C: LzTokenCoder>(
             mf.update(input, p);
         }
 
-        // ── Path reconstruction: trace back from block_end to block_start ─────
         path.clear();
         let mut i = block_len;
         while i > 0 {
@@ -1352,7 +1291,6 @@ fn run_encode_optimal<C: LzTokenCoder>(
         }
         path.reverse();
 
-        // ── Emit tokens in forward order ──────────────────────────────────────
         let mut emit_pos = block_start;
         for &(len, dist) in &path {
             let len = len as usize;
@@ -1392,30 +1330,21 @@ fn run_encode_optimal<C: LzTokenCoder>(
     Ok(coder.finish())
 }
 
-// ── LzTokenCoder trait ────────────────────────────────────────────────────────
-
 trait LzTokenCoder {
     fn encode_literal(&mut self, b: u8) -> Result<()>;
     fn encode_match(&mut self, len: usize, dist: usize) -> Result<()>;
-    /// Emit a table preprocessing command (only supported by Huffman/Arith coders).
     fn encode_table(&mut self, _type_n: usize, _items: usize) -> Result<()> {
         Err(codec_err("encode_table not supported by this coder"))
     }
     fn encode_eof(&mut self) -> Result<()>;
     fn finish(self) -> Vec<u8>;
-    /// Return the most-recent match distance, or None if no match emitted yet.
-    /// Coders that support REPCHAR override this.
     fn prevdist_last(&self) -> Option<u32> {
         None
     }
-    /// Emit REPCHAR symbol (1-byte match at the previous distance).
-    /// Only valid when prevdist_last() returns Some.
     fn encode_repchar(&mut self) -> Result<()> {
         Err(codec_err("encode_repchar not supported by this coder"))
     }
 }
-
-// ── ByteLzCoder ───────────────────────────────────────────────────────────────
 
 struct ByteLzCoder {
     out: Vec<u8>,
@@ -1525,8 +1454,6 @@ impl LzTokenCoder for ByteLzCoder {
     }
 }
 
-// ── BitLzCoder ────────────────────────────────────────────────────────────────
-
 struct BitLzCoder {
     writer: BitWriter,
     min_match: usize,
@@ -1625,8 +1552,6 @@ impl BitWriter {
     }
 }
 
-// ── HuffLzCoder ───────────────────────────────────────────────────────────────
-
 struct HuffLzCoder {
     enc: Lz77HuffEncoder<Vec<u8>>,
     min_match: u32,
@@ -1676,8 +1601,6 @@ impl LzTokenCoder for HuffLzCoder {
     }
 }
 
-// ── ArithLzCoder ──────────────────────────────────────────────────────────────
-
 struct ArithLzCoder {
     enc: Lz77ArithEncoder<Vec<u8>>,
     min_match: u32,
@@ -1726,5 +1649,3 @@ impl LzTokenCoder for ArithLzCoder {
         self.enc.encode_repchar()
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────

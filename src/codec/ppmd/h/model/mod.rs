@@ -263,24 +263,15 @@ impl<RC> PPMd7<RC> {
         }
     }
 
-    /// We use the first u16 field of the 12-bytes as record type stamp.
-    /// State   { symbol: u8, freq: u8, .. : freq != 0
-    /// Context { num_stats: u16, ..       : num_stats != 0
-    /// Node    { stamp: u16               : stamp == 0 for free record
-    ///                                    : stamp == 1 for head record and guard
-    /// Last 12-bytes record in array is always containing the 12-bytes order-0 Context
-    /// record.
     unsafe fn glue_free_blocks(&mut self) {
         unsafe {
             let mut n = TaggedOffset::null();
             self.glue_count = 255;
 
-            // We set guard node at lo_unit.
             if self.lo_unit != self.hi_unit {
                 self.lo_unit.cast::<Node>().as_mut().stamp = 1;
             }
 
-            // Create list of free blocks. We still need one additional list walk pass before glue.
             let mut i = 0;
             while i < PPMD_NUM_INDEXES {
                 let nu = self.index2units[i as usize] as u16;
@@ -301,13 +292,11 @@ impl<RC> PPMd7<RC> {
 
             let mut head = n;
 
-            // Glue and fill must walk the list in same direction.
             self.glue_blocks(n, &mut head);
             self.fill_list(head);
         }
     }
 
-    ///  Glue free blocks.
     unsafe fn glue_blocks(&mut self, mut n: TaggedOffset, head: *mut TaggedOffset) {
         unsafe {
             let mut prev = head;
@@ -333,7 +322,6 @@ impl<RC> PPMd7<RC> {
         }
     }
 
-    /// Fill lists of free blocks.
     unsafe fn fill_list(&mut self, head: TaggedOffset) {
         unsafe {
             let mut n = head;
@@ -486,18 +474,6 @@ impl<RC> PPMd7<RC> {
         }
     }
 
-    /// It's called when `found_state.successor` is RAW-successor, that is the link to position
-    /// in raw text. So we create Context records and write the links to `found_state.successor`
-    /// and to identical RAW-successors in suffix contexts of `min_context`.
-    ///
-    /// The function returns:
-    ///
-    /// if (`porder_fall` == 0) then `min_context` is already at MAX order,
-    ///   { return pointer to new or existing context of same MAX order }
-    /// else
-    ///   { return pointer to new real context that will be (order+1) in comparison with `min_context` }
-    ///
-    /// also it can return a pointer to a real context of same order.
     #[inline(never)]
     unsafe fn create_successors(&mut self) -> Option<NonNull<Context>> {
         unsafe {
@@ -527,11 +503,8 @@ impl<RC> PPMd7<RC> {
                 }
                 let successor = s.as_ref().get_successor();
                 if successor != up_branch {
-                    // c is the real record Context here.
                     c = self.get_context(successor);
                     if num_ps == 0 {
-                        // c is the real record MAX Order Context here,
-                        // so we don't need to create any new contexts.
                         return Some(c);
                     }
                     break;
@@ -542,9 +515,6 @@ impl<RC> PPMd7<RC> {
                 }
             }
 
-            // All created contexts will have single-symbol with new RAW-successor
-            // All new RAW-successors will point to next position in RAW text
-            // after `found_state.successor`
             let new_sym = *up_branch.as_ptr::<u8, _>(self).as_ref();
             let new_offset = up_branch.get_offset() + 1;
             let up_branch = TaggedOffset::from_bytes_offset(new_offset);
@@ -559,11 +529,6 @@ impl<RC> PPMd7<RC> {
                 let cf = (s.as_ref().freq as u32) - 1;
                 let s0 = (c.as_ref().union2.summ_freq as u32) - c.as_ref().num_stats as u32 - cf;
 
-                // cf - is frequency of symbol that will be successor in new context records.
-                // s0 - is commutative frequency sum of another symbols from parent context.
-                // max(new_freq) = (s.freq + 1), when (s0 == 1)
-                // We have a requirement (Context::get_one_state().freq <= 128) in bin_summ
-                // so (s.freq < 128) - is a requirement for multi-symbol contexts.
                 1 + (if 2 * cf <= s0 {
                     (5 * cf > s0) as u32
                 } else {
@@ -571,7 +536,6 @@ impl<RC> PPMd7<RC> {
                 }) as u8
             };
 
-            // Create a new single-symbol contexts from low order to high order in loop.
             loop {
                 let mut c1: NonNull<Context> = if self.hi_unit != self.lo_unit {
                     self.hi_unit = self.hi_unit.offset(-UNIT_SIZE);
@@ -615,7 +579,6 @@ impl<RC> PPMd7<RC> {
             let mc = self.min_context;
 
             if self.found_state.as_ref().freq < MAX_FREQ / 4 && mc.as_ref().suffix.is_not_null() {
-                // Update freqs in suffix context
                 c = self.get_context(mc.as_ref().suffix);
 
                 if c.as_ref().num_stats == 1 {
@@ -643,8 +606,6 @@ impl<RC> PPMd7<RC> {
             }
 
             if self.order_fall == 0 {
-                // MAX ORDER context
-                // (found_state.Successor) is RAW-successor.
                 match self.create_successors() {
                     None => {
                         self.restart_model();
@@ -662,7 +623,6 @@ impl<RC> PPMd7<RC> {
                 return;
             }
 
-            // NON MAX ORDER context
             let mut text = self.text;
             let mut fresh = text;
             text = text.offset(1);
@@ -677,18 +637,10 @@ impl<RC> PPMd7<RC> {
             let mut min_successor = self.found_state.as_ref().get_successor();
 
             if min_successor.is_null() {
-                // found_state has NULL-successor here.
-                // And only root 0-order context can contain NULL-successors.
-                // We change successor in found_state to RAW-successor,
-                // And next context will be same 0-order root Context.
                 self.found_state.as_mut().set_successor(max_successor);
                 min_successor = self.offset_for_ptr(self.min_context);
             } else {
-                // There is a successor for found_state in min_context.
-                // So the next context will be one order higher than min_context.
-
                 if min_successor.get_offset() <= max_successor.get_offset() {
-                    // min_successor is RAW-successor. So we will create real contexts records:
                     match self.create_successors() {
                         None => {
                             self.restart_model();
@@ -700,23 +652,10 @@ impl<RC> PPMd7<RC> {
                     }
                 }
 
-                // min_successor now is real Context pointer that points to existing (Order+1) context.
-
                 self.order_fall -= 1;
                 if self.order_fall == 0 {
-                    // If we move to max_order context, then min_successor will be common Successor for both:
-                    //   min_context that is (max_order - 1)
-                    //   max_context that is (max_order)
-                    // so we don't need new RAW-successor, and we can use real min_successor
-                    // as successors for both min_context and max_context.
                     max_successor = min_successor;
 
-                    // if (max_context != min_context)
-                    // {
-                    //   There was order fall from max_order, and we don't need current symbol
-                    //   to transfer some RAW-successors to real contexts.
-                    //   So we roll back pointer in raw data for one position.
-                    // }
                     self.text = self
                         .text
                         .offset(-((self.max_context != self.min_context) as isize));
@@ -733,7 +672,6 @@ impl<RC> PPMd7<RC> {
                 return;
             }
 
-            // s0 : is pure escape freq
             let ns = mc.as_ref().num_stats as u32;
             let s0 = (mc.as_ref().union2.summ_freq as u32)
                 - ns
@@ -744,7 +682,6 @@ impl<RC> PPMd7<RC> {
                 let ns1 = c.as_ref().num_stats as u32;
                 if ns1 != 1 {
                     if ns1 & 1 == 0 {
-                        // Expand for one unit
                         let old_nu = ns1 >> 1;
                         let i = self.units2index[(old_nu as usize) - 1] as u32;
                         if i != self.units2index[old_nu as usize] as u32 {
@@ -764,12 +701,9 @@ impl<RC> PPMd7<RC> {
                         }
                     }
                     sum = c.as_mut().union2.summ_freq as u32;
-                    // Max increase of escape_freq is 3 here.
-                    // Total increase of union2.summ_freq for all symbols is less than 256 here.
                     sum += ((2 * (ns1) < ns) as u32)
                         + 2 * ((4 * (ns1) <= ns) as u32 & (sum <= (8 * (ns1))) as u32);
                 } else {
-                    // Instead of 1-symbol context we create 2-symbol context.
                     let Some(s_ptr) = self.alloc_units(0) else {
                         self.restart_model();
                         return;
@@ -786,9 +720,7 @@ impl<RC> PPMd7<RC> {
                     } else {
                         freq = (MAX_FREQ - 4) as u32;
                     }
-                    // (max(s.freq) == 120), when we convert from 1-symbol into 2-symbol context.
                     s.as_mut().freq = freq as u8;
-                    // max(init_esc = self.exp_escape[*]) is 25. So the max(escape_freq) is 26 here.
                     sum = freq + self.init_esc + ((ns > 3) as u32);
                 }
 
@@ -802,7 +734,6 @@ impl<RC> PPMd7<RC> {
                 if cf < 6 * sf {
                     cf = 1 + ((cf > sf) as u32) + ((cf >= 4 * sf) as u32);
                     sum += 3;
-                    // It can add (0, 1, 2) to escape_freq
                 } else {
                     cf = 4
                         + ((cf >= 9 * sf) as u32)
@@ -830,7 +761,6 @@ impl<RC> PPMd7<RC> {
             let stats = self.get_multi_state_stats(self.min_context);
             let mut s = self.found_state;
 
-            // Sort the list by freq
             if s != stats {
                 let tmp = *s.as_ref();
                 while s != stats {
@@ -842,9 +772,6 @@ impl<RC> PPMd7<RC> {
 
             let mut sum_freq = s.as_ref().freq as u32;
             let mut esc_freq = (self.min_context.as_ref().union2.summ_freq as u32) - sum_freq;
-
-            // if (p.order_fall == 0), adder = 0 : it's     allowed to remove symbol from     MAX order context
-            // if (p.order_fall != 0), adder = 1 : it's NOT allowed to remove symbol from NON-MAX order context
 
             let adder = (self.order_fall != 0) as u32;
 
@@ -874,17 +801,12 @@ impl<RC> PPMd7<RC> {
             }
 
             if s.as_ref().freq as i32 == 0 {
-                // Remove all items with freq == 0
-
                 i = 0;
                 while s.as_ref().freq == 0 {
                     i += 1;
                     s = s.offset(-1);
                 }
 
-                // We increase (esc_freq) for the number of removed symbols.
-                // So we will have (0.5) increase for escape_freq in average per
-                // removed symbol after escape_freq halving
                 esc_freq += i;
                 let mut mc = self.min_context;
                 let num_stats = mc.as_ref().num_stats as u32;
@@ -893,7 +815,6 @@ impl<RC> PPMd7<RC> {
                 let n0 = (num_stats + 1) >> 1;
 
                 if num_stats_new == 1 {
-                    // Create Single-Symbol context
                     let mut freq = stats.as_ref().freq as u32;
                     loop {
                         esc_freq >>= 1;
@@ -905,7 +826,7 @@ impl<RC> PPMd7<RC> {
 
                     s = self.get_single_state(mc);
                     *s.as_mut() = *stats.as_ref();
-                    s.as_mut().freq = freq as u8; // (freq <= 260 / 4)
+                    s.as_mut().freq = freq as u8;
                     self.found_state = s;
                     self.insert_node(stats.cast(), self.units2index[(n0 as usize) - 1] as u32);
                     return;
@@ -933,7 +854,6 @@ impl<RC> PPMd7<RC> {
                 }
             }
 
-            // escape_freq halving here.
             self.min_context.as_mut().union2.summ_freq =
                 (sum_freq + esc_freq - (esc_freq >> 1)) as u16;
             self.found_state = self.get_multi_state_stats(self.min_context);
@@ -951,7 +871,6 @@ impl<RC> PPMd7<RC> {
 
                 let see = &mut self.see[base_context_idx][see_table_hash];
 
-                // If (see.summ) field is larger than 16-bit, we need only low 16 bits of summ.
                 let summ = see.summ as u32;
                 let r = summ >> see.shift as i32;
                 see.summ = (summ - r) as u16;
@@ -1165,16 +1084,11 @@ impl<R: Read> PPMd7<RangeDecoder<R>> {
         Self::construct(range_decoder, order, mem_size)
     }
 
-    /// Gets a reference to the underlying reader.
     #[allow(dead_code)]
     pub(crate) fn get_ref(&self) -> &R {
         &self.rc.reader
     }
 
-    /// Gets a mutable reference to the underlying reader.
-    ///
-    /// Note that mutation of the stream may result in surprising results if
-    /// this decoder is continued to be used.
     #[allow(dead_code)]
     pub(crate) fn get_mut(&mut self) -> &mut R {
         &mut self.rc.reader
@@ -1209,16 +1123,11 @@ impl<W: Write> PPMd7<RangeEncoder<W>> {
         Self::construct(range_encoder, order, mem_size)
     }
 
-    /// Gets a reference to the underlying writer.
     #[allow(dead_code)]
     pub(crate) fn get_ref(&self) -> &W {
         &self.rc.writer
     }
 
-    /// Gets a mutable reference to the underlying writer.
-    ///
-    /// Note that mutating the output/input state of the stream may corrupt
-    /// this object, so care must be taken when using this method.
     #[allow(dead_code)]
     pub(crate) fn get_mut(&mut self) -> &mut W {
         &mut self.rc.writer

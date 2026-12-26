@@ -1,5 +1,3 @@
-//! Executable, static library (`ar`/COFF `.lib`/`.rlib`/`.a`), and debug database (`MSF/PDB`) framers.
-
 use crate::codec::filters::amxf::ops::{encode_bcj_arm64, encode_bcj_x86, encode_page_map};
 use crate::codec::filters::amxf::wire::OpId;
 use crate::error::Result;
@@ -29,9 +27,6 @@ pub fn looks_like_elf(data: &[u8]) -> bool {
     data.len() >= 64 && &data[0..4] == b"\x7fELF"
 }
 
-/// Frame an `ar` archive (`.lib`, `.rlib`, `.a`): walks 60-byte member headers and
-/// routes COFF `.text`/code sections inside each object member to `BcjX86` or `BcjArm64`,
-/// leaving `.rdata`, symbol tables, and LLVM bitcode untouched as `Raw`.
 pub fn frame_ar_coff(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
     if !looks_like_ar(data) {
         return frame_single_executable(data);
@@ -60,13 +55,11 @@ pub fn frame_ar_coff(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
             _ => break,
         };
 
-        // Optional semantic-lossless normalization of `ar` timestamp/uid/gid header fields
         if canonical {
             if pos > raw_start {
                 segs.push(SegmentOut::raw(&data[raw_start..pos]));
             }
             let mut norm_hdr = hdr.to_vec();
-            // Bytes 16..28 = mtime, 28..34 = uid, 34..40 = gid
             norm_hdr[16..40].fill(b' ');
             norm_hdr[16] = b'0';
             norm_hdr[28] = b'0';
@@ -80,7 +73,6 @@ pub fn frame_ar_coff(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
             raw_start = body_start;
         }
 
-        // Check if member is a COFF object file (x86 / x86_64 / ARM64)
         let member = &data[body_start..body_end];
         let code_ranges = detect_coff_code_sections(member);
         if !code_ranges.is_empty() {
@@ -95,7 +87,6 @@ pub fn frame_ar_coff(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
             }
         }
 
-        // Next member is 2-byte aligned
         pos = body_end + (body_end & 1);
     }
 
@@ -131,8 +122,6 @@ fn emit_code_bcj(slice: &[u8], arch: CodeArch, segs: &mut Vec<SegmentOut>) -> Re
     Ok(())
 }
 
-/// Inspect a raw COFF object slice and return sorted `(arch, start, end)` ranges for
-/// executable code sections (`IMAGE_SCN_CNT_CODE` / `IMAGE_SCN_MEM_EXECUTE`).
 fn detect_coff_code_sections(obj: &[u8]) -> Vec<(CodeArch, usize, usize)> {
     if obj.len() < 20 {
         return Vec::new();
@@ -166,7 +155,6 @@ fn detect_coff_code_sections(obj: &[u8]) -> Vec<(CodeArch, usize, usize)> {
         }
     }
     ranges.sort_by_key(|r| r.1);
-    // Drop overlaps defensively
     let mut clean = Vec::with_capacity(ranges.len());
     let mut last_end = 0usize;
     for r in ranges {
@@ -178,15 +166,12 @@ fn detect_coff_code_sections(obj: &[u8]) -> Vec<(CodeArch, usize, usize)> {
     clean
 }
 
-/// Frame a standalone PE (`MZ`+`PE\0\0`) or ELF executable by routing its code sections
-/// to `BcjX86` or `BcjArm64`.
 pub fn frame_single_executable(data: &[u8]) -> Result<Vec<SegmentOut>> {
     if looks_like_pe(data) {
         let pe_off = u32::from_le_bytes(data[60..64].try_into().unwrap()) as usize;
         let coff = &data[pe_off + 4..];
         let ranges = detect_coff_code_sections(coff);
         if !ranges.is_empty() {
-            // Note: in PE files, PointerToRawData is relative to start of file, not COFF header!
             let mut segs = Vec::new();
             let mut cur = 0usize;
             for (arch, start, end) in ranges {
@@ -205,8 +190,8 @@ pub fn frame_single_executable(data: &[u8]) -> Result<Vec<SegmentOut>> {
         }
     }
     if looks_like_elf(data) {
-        let class = data[4]; // 1 = 32-bit, 2 = 64-bit
-        let endian = data[5]; // 1 = LE
+        let class = data[4];
+        let endian = data[5];
         if endian == 1 && class == 2 {
             let e_machine = u16::from_le_bytes([data[18], data[19]]);
             let arch = match e_machine {
@@ -228,7 +213,6 @@ pub fn frame_single_executable(data: &[u8]) -> Result<Vec<SegmentOut>> {
                         let sh_flags = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
                         let sh_offset = u64::from_le_bytes(data[off + 24..off + 32].try_into().unwrap()) as usize;
                         let sh_size = u64::from_le_bytes(data[off + 32..off + 40].try_into().unwrap()) as usize;
-                        // SHF_EXECINSTR = 0x4
                         if (sh_flags & 0x4) != 0 && sh_size >= 64 {
                             if let Some(end) = sh_offset.checked_add(sh_size) {
                                 if end <= data.len() {
@@ -262,10 +246,6 @@ pub fn frame_single_executable(data: &[u8]) -> Result<Vec<SegmentOut>> {
     Ok(vec![SegmentOut::raw(data)])
 }
 
-/// Frame a Microsoft MSF 7.00 `.pdb` file by parsing its superblock & stream
-/// directory and emitting a `PageMap` whose unique payload pages are ordered
-/// contiguously by logical PDB stream (linearizing fragmented 4 KiB pages +
-/// removing zero/duplicate pages).
 pub fn frame_pdb(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
     if !looks_like_pdb(data) {
         return Ok(vec![SegmentOut::raw(data)]);
@@ -283,7 +263,6 @@ pub fn frame_pdb(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
         return Ok(vec![SegmentOut::raw(data)]);
     }
 
-    // Reconstruct the stream directory bytes via the block_map page
     let num_dir_blocks = num_dir_bytes.div_ceil(bs);
     let map_off = block_map_addr * bs;
     if map_off + num_dir_blocks * 4 > data.len() {
@@ -292,7 +271,7 @@ pub fn frame_pdb(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
 
     let mut dir_bytes = Vec::with_capacity(num_dir_blocks * bs);
     let mut order: Vec<u32> = Vec::with_capacity(num_blocks);
-    order.push(0); // superblock
+    order.push(0);
     order.push(block_map_addr as u32);
 
     for i in 0..num_dir_blocks {
@@ -310,7 +289,6 @@ pub fn frame_pdb(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
     }
     dir_bytes.truncate(num_dir_bytes);
 
-    // Parse stream directory: [num_streams: u32][stream_sizes: num_streams * u32][page_indices...]
     if dir_bytes.len() >= 4 {
         let num_streams = u32::from_le_bytes(dir_bytes[0..4].try_into().unwrap()) as usize;
         let sizes_end = 4usize.saturating_add(num_streams.saturating_mul(4));
@@ -336,7 +314,6 @@ pub fn frame_pdb(data: &[u8], canonical: bool) -> Result<Vec<SegmentOut>> {
         }
     }
 
-    // If canonical mode is enabled, zero unreferenced free pages (preserving FPM pages 1 & 2)
     let (params, payload) = if canonical {
         let mut referenced = vec![false; num_blocks];
         referenced[0] = true;

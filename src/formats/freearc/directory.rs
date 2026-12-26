@@ -2,13 +2,12 @@ use crate::formats::freearc::utils::*;
 use anyhow::Result;
 use std::io::{Read, Write};
 
-// Data Block Structure (Internal to Directory)
 #[derive(Debug, Clone)]
 pub struct DataBlockInfo {
     pub compressor: String,
     pub original_size: u64,
     pub compressed_size: u64,
-    pub offset: u64, // Relative offset to start of directory block on disk
+    pub offset: u64,
     pub abs_pos: Option<u64>,
     pub num_files: u32,
 }
@@ -18,18 +17,15 @@ pub struct FileInfo {
     pub name: String,
     pub dir_index: usize,
     pub size: u64,
-    pub time: u32, // Unix timestamp (FreeArc uses CTime/Word32)
+    pub time: u32,
     pub is_dir: bool,
     pub crc: u32,
 
-    // Calculated fields
     pub data_block_index: Option<usize>,
     pub offset_in_block: u64,
 }
 
 impl FileInfo {
-    /// Reconstruct the normalized archive path by combining the directory table
-    /// entry (`dir_index`) with `name`.
     pub fn full_path(&self, directories: &[String]) -> String {
         let name = self.name.replace('\\', "/");
         let name = name.trim_start_matches('/');
@@ -53,31 +49,21 @@ pub struct DirectoryBlock {
 
 impl DirectoryBlock {
     pub fn read<R: Read>(reader: &mut R, dir_block_pos: u64) -> Result<Self> {
-        // 1. Number of data blocks (VarInt)
         let (num_blocks, _) = read_varint(reader)?;
         let num_blocks = num_blocks as usize;
 
-        // 2. Number of files in each block (VarInt List)
         let files_per_block = read_varint_list(reader, num_blocks)?;
 
-        // 3. Compressor strings for each block (StringZ List)
         let compressors = read_string_list(reader, num_blocks)?;
 
-        // 4. Relative offsets (VarInt List)
-        // Haskell: `blEncodePosRelativeTo arcpos blocks` -> `arcpos - p`.
-        // So stored_offset = dir_block_pos - block_pos => block_pos = dir_block_pos - stored_offset.
         let offsets = read_varint_list(reader, num_blocks)?;
 
-        // 5. Compressed sizes (VarInt List)
         let comp_sizes = read_varint_list(reader, num_blocks)?;
 
-        // 6. Number of directories (VarInt)
         let (num_dirs, _) = read_varint(reader)?;
 
-        // 7. Directory names (StringZ List)
         let directories = read_string_list(reader, num_dirs as usize)?;
 
-        // 8. Files Metadata
         let total_files: u64 = files_per_block.iter().sum();
         let total_files = total_files as usize;
 
@@ -88,16 +74,14 @@ impl DirectoryBlock {
         let is_dirs = read_fixed_list::<R, bool>(reader, total_files)?;
         let crcs = read_fixed_list::<R, u32>(reader, total_files)?;
 
-        // Optional extension fields terminate with TAG_END = 0; consume if present.
         let mut tag_buf = [0u8; 1];
         let _ = reader.read(&mut tag_buf);
 
-        // Reconstruct Data Blocks
         let mut data_blocks = Vec::with_capacity(num_blocks);
         for i in 0..num_blocks {
             data_blocks.push(DataBlockInfo {
                 compressor: compressors[i].clone(),
-                original_size: 0, // Calculated below
+                original_size: 0,
                 compressed_size: comp_sizes[i],
                 offset: offsets[i],
                 abs_pos: dir_block_pos.checked_sub(offsets[i]),
@@ -105,9 +89,6 @@ impl DirectoryBlock {
             });
         }
 
-        // Reconstruct Files and calculate block original sizes & per-file offsets.
-        // Every entry in `0..total_files` belongs to its corresponding block slot
-        // (total_files == sum(files_per_block)), including directory entries (size 0).
         let mut files = Vec::with_capacity(total_files);
         let mut current_block_idx = 0usize;
         let mut files_in_current_block_remaining = if num_blocks > 0 {
@@ -166,10 +147,8 @@ impl DirectoryBlock {
     pub fn write<W: Write>(&self, writer: &mut W) -> Result<()> {
         let num_blocks = self.data_blocks.len();
 
-        // 1. Number of blocks
         write_varint(writer, num_blocks as u64)?;
 
-        // 2. Files per block
         let files_per_block: Vec<u64> = self
             .data_blocks
             .iter()
@@ -177,7 +156,6 @@ impl DirectoryBlock {
             .collect();
         write_varint_list(writer, &files_per_block)?;
 
-        // 3. Compressors
         let compressors: Vec<String> = self
             .data_blocks
             .iter()
@@ -185,21 +163,16 @@ impl DirectoryBlock {
             .collect();
         write_string_list(writer, &compressors)?;
 
-        // 4. Offsets
         let offsets: Vec<u64> = self.data_blocks.iter().map(|b| b.offset).collect();
         write_varint_list(writer, &offsets)?;
 
-        // 5. Compressed Sizes
         let comp_sizes: Vec<u64> = self.data_blocks.iter().map(|b| b.compressed_size).collect();
         write_varint_list(writer, &comp_sizes)?;
 
-        // 6. Number of directories
         write_varint(writer, self.directories.len() as u64)?;
 
-        // 7. Directory names
         write_string_list(writer, &self.directories)?;
 
-        // 8. Files Metadata
         let names: Vec<String> = self.files.iter().map(|f| f.name.clone()).collect();
         write_string_list(writer, &names)?;
 
@@ -218,7 +191,6 @@ impl DirectoryBlock {
         let crcs: Vec<u32> = self.files.iter().map(|f| f.crc).collect();
         write_fixed_list(writer, &crcs)?;
 
-        // 9. TAG_END
         writer.write_all(&[0])?;
 
         Ok(())

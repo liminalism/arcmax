@@ -30,14 +30,14 @@ cargo build --release --bin arcmax
 
 ```toml
 [dependencies]
-arcmax = "0.2"
+arcmax = "0.3"
 ```
 
 For a minimal pure-Rust core library build (no CLI, no optional modern codecs):
 
 ```toml
 [dependencies]
-arcmax = { version = "0.2", default-features = false }
+arcmax = { version = "0.3", default-features = false }
 ```
 
 ---
@@ -64,7 +64,7 @@ arcmax verify archive.arc
 arcmax create out.arc ./folder --method zstd --level 22
 arcmax create weights.arc ./model.safetensors --method safetensors+zstd:3
 arcmax create meshes.arc ./models/ --method glb+zstd:3
-arcmax create bundle.arc ./mixed_dir --method auto
+arcmax create bundle.arc ./mixed_dir   # default method: adaptive, chosen per file type
 arcmax create out.arc ./folder --volume 10M --recovery 10
 
 # Create a standalone Self-Extracting Archive (CLI or WinZip-style liminalkit GUI stub)
@@ -166,6 +166,7 @@ let plain = decompress(&frame)?;
 - **FreeArc native codecs (encode & decode):** `store`/`storing`, `lzma`, `lzma2`, `ppmd`, `tor`/`tornado`, `grzip`, `rep`, `dict`, `srep` (M0–M5), `lzp`, `mm`, `tta`, `delta` (table-detecting), `exe`/`bcj`, `dispack`, `4x4` (Rayon parallel).
 - **PPMd variants:** `ppmd` / `ppmdi` (Variant I rev. 1, orders `2..=128`, `r0`/`r1`/`r2`), `ppmdh` / `ppmd7a`, `ppmd7` (7z, up to order `64`), `ppmd8` (ZIP method 98), `ppmdj`, `ppmdg`, `rar3ppmd`.
 - **Additional codecs & filters:** `xz`, `zstd` (`mzstd`), `lz4`, `brotli`, `snappy`, `deflate`/`zlib`, `ooxml`, `rawbayer`, `rowfilter`, `floatxor`, `lpc`, `tokendict`, `sqltemplate`.
+- **ArcMax-only density codecs:** `bwt` (block sorting with context mixing), `bcj2` (x86/x86-64 branch splitter, e.g. `bcj2+lzma2:9:d64m`; chosen by `adaptive` for executables), `fot` (subword text filter for LZ backends, e.g. `fot+zstd:19`), and `jxl` (optional feature).
 - **Encryption:** `aes-128`/`192`/`256`, `blowfish-448`, `twofish-128`/`192`/`256`, `serpent-128`/`192`/`256` (CTR & CFB, cascadable, PBKDF2-HMAC-SHA512 & optional Argon2id).
 
 ---
@@ -178,12 +179,14 @@ Default features enable the `arcmax` CLI binary, specialized filters, and all op
 
 | Feature | Default | Enables |
 |---|:---:|---|
-| `cli` | Yes | `arcmax` CLI binary (`walkdir`, `filters-encode`, `glb`) |
+| `cli` | Yes | `arcmax` CLI binary (`walkdir`, `filters-encode`, `glb`, `fot`) |
 | `glb` | Yes | Full GLB/glTF 2.0 mesh prefilter (`glb-encode` + `glb-decode`) |
 | `glb-encode` | via `glb` | GLB/glTF 2.0 encoding & canonical mesh reordering (`glb-decode`) |
 | `glb-decode` | via `glb-encode` | Decode-only GLB/glTF 2.0 inverse filter (minimal footprint for stubs) |
+| `fot` | Yes | Subword text filter (`fot-encode` + `fot-decode`) |
+| `jxl` | No | Byte-exact JPEG XL recompression of JPEG, PNG, TIFF, BMP and PNM (`jpxl`, `preflate-rs`; needs Rust 1.97). Archives using it need this feature to extract. |
 | `filters-encode` | Yes | Encoding paths for specialized AMXF & domain prefilters (decoders are always compiled) |
-| `sfx-stub` | No | Minimal decode-only `arcmax-sfx` self-extractor stub (`glb-decode`, `zstd-decode`, `argon2`, `deflate`) |
+| `sfx-stub` | No | Minimal decode-only `arcmax-sfx` self-extractor stub (`fot-decode`, `glb-decode`, `zstd-decode`, `argon2`, `deflate`) |
 | `zstd` | Yes | Full Zstandard compression & decompression via pure-Rust `mzstd` (`zstd-decode` + `mzstd/compression`) |
 | `zstd-decode` | via `zstd` | Decode-only Zstandard via `mzstd` (no encoder tables) |
 | `lz4` | Yes | LZ4 via `lz4_flex` |

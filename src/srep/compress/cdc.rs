@@ -1,8 +1,3 @@
-//! CDC encoder for SREP `-m1` (fast) and `-m2` (ZPAQ).
-//!
-//! Mirrors the structure of `fixed.rs`: reads blocks, runs the CDC matcher,
-//! and writes SREP blocks in IO_LZ or INDEX_LZ format.
-
 use byteorder::{WriteBytesExt, LE};
 use rand::RngCore;
 use std::io::{Read, Seek, Write};
@@ -16,7 +11,6 @@ use crate::srep::format::{ArchiveHeader, IndexLzFooter, StatCodec};
 use crate::srep::hash::digest::compute_block_digest;
 use crate::srep::matchers::cdc::{CdcMatcher, CdcMode};
 
-/// Encode `input` as an SREP archive using content-defined chunking (-m1/-m2).
 pub fn encode<R, W>(
     mut input: R,
     mut output: W,
@@ -38,7 +32,6 @@ where
         _ => unreachable!("cdc::encode called with non-CDC method"),
     };
 
-    // Build archive header.
     let seed_len = config.hash.seed_len();
     let mut seed = vec![0u8; seed_len];
     if seed_len > 0 {
@@ -57,11 +50,9 @@ where
     };
     header.write(&mut output)?;
 
-    let avg_len = config.chunk_len; // chunk_len is the CDC target average length
+    let avg_len = config.chunk_len;
     let mut matcher = CdcMatcher::new(mode, avg_len, config.min_match, seed.clone());
 
-    // base_len = BASE_LEN in the stat codec: the minimum guaranteed match length.
-    // Stored as `len - base_len` in the stat stream (non-round mode, 4 stats/match).
     let codec = StatCodec {
         round_matches,
         chunk_len: config.base_len(),
@@ -109,7 +100,6 @@ where
         block_start += n as u64;
     }
 
-    // Write tail.
     let bytes_out = match config.output_mode {
         OutputMode::IoLz => {
             output.write_u32::<LE>(0).map_err(SrepError::Io)?;

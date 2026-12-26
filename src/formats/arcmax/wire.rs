@@ -1,15 +1,6 @@
-//! Wire-format types for the ArcMax archive format.
-//!
-//! All multi-byte integers are little-endian. No serde — hand-rolled for
-//! guaranteed stable output.
-
 use std::io::{Read, Write};
 
 use crate::error::{ArcError, Result};
-
-// ---------------------------------------------------------------------------
-// Magic constants
-// ---------------------------------------------------------------------------
 
 pub const STREAM_MAGIC: &[u8; 8] = b"ARCMAX\x01\x00";
 pub const BLOCK_MAGIC: &[u8; 4] = b"AMXB";
@@ -23,12 +14,6 @@ pub const FLAG_ENCRYPTED: u8 = 0b0000_0001;
 pub const FLAG_RECOVERY: u8 = 0b0000_0010;
 pub const FLAG_BLOCK_OFFSETS: u8 = 0b0000_0100;
 
-// ---------------------------------------------------------------------------
-// Locator — last 16 bytes of the archive
-// ---------------------------------------------------------------------------
-
-/// The final 16 bytes of an ArcMax archive, always readable with a 16-byte
-/// seek-to-end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locator {
     pub footer_offset: u64,
@@ -56,10 +41,6 @@ impl Locator {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Footer — fixed 64 bytes
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct Footer {
     pub version: u8,
@@ -85,7 +66,6 @@ impl Footer {
         buf[22..26].copy_from_slice(&self.cd_compressed.to_le_bytes());
         buf[26..42].copy_from_slice(&self.cd_checksum);
         buf[42..50].copy_from_slice(&self.created_at.to_le_bytes());
-        // bytes 50..64 stay zero (padding)
         buf
     }
 
@@ -121,10 +101,6 @@ impl Footer {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// FileEntry — one record in the central directory
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -189,10 +165,6 @@ impl FileEntry {
     }
 }
 
-// ---------------------------------------------------------------------------
-// BlockHeader — prepended to each compressed block on disk
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct BlockHeader {
     pub block_id: u32,
@@ -244,10 +216,6 @@ impl BlockHeader {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// I/O helpers
-// ---------------------------------------------------------------------------
 
 fn read_u16(r: &mut impl Read) -> Result<u16> {
     let mut buf = [0u8; 2];

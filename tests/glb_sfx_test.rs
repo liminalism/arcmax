@@ -1,6 +1,3 @@
-//! End-to-end tests for ArcMax (`AMXS` trailer) and FreeArc (EOF-relative)
-//! self-extracting executables carrying `glb`-filtered payloads.
-
 #![cfg(feature = "glb")]
 
 use std::path::PathBuf;
@@ -21,7 +18,6 @@ fn make_temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Minimal valid scrambled GLB 2.0 mesh for SFX round-trip tests.
 fn make_test_glb(grid: usize) -> Vec<u8> {
     let nverts = grid * grid;
     let mut tris = Vec::new();
@@ -35,7 +31,6 @@ fn make_test_glb(grid: usize) -> Vec<u8> {
         }
     }
 
-    // Simple bijective scramble
     let perm: Vec<usize> = (0..nverts).map(|i| (i * 17 + 3) % nverts).collect();
     let mut pos = vec![[0f32; 3]; nverts];
     let mut nrm = vec![[0f32; 3]; nverts];
@@ -145,15 +140,12 @@ fn sfx_arcmax_and_freearc_glb_roundtrip_and_exec() {
     let (stub_path, can_exec) = match find_built_sfx_stub() {
         Some(p) => (p, true),
         None => {
-            // Fall back to a synthetic stub blob so the format/reader test always runs
-            // even before `cargo build --profile sfx --bin arcmax-sfx`.
             let fake = root.join("fake_stub.bin");
             std::fs::write(&fake, b"MZ_FAKE_STUB_HEADER_PADDING_BYTES_0123456789").unwrap();
             (fake, false)
         }
     };
 
-    // 1. ArcMax archive (`glb+zstd:3` + 10% Reed-Solomon recovery) -> SFX
     let amx_arc = root.join("models_amx.arc");
     {
         let f = std::fs::File::create(&amx_arc).unwrap();
@@ -170,7 +162,6 @@ fn sfx_arcmax_and_freearc_glb_roundtrip_and_exec() {
     assert_eq!(rep_amx.format, ArchiveFormat::ArcMax);
     assert_eq!(rep_amx.trailer_bytes, 32);
 
-    // AnyArchiveReader must auto-detect and verify ArcMax SFX!
     {
         let mut r = AnyArchiveReader::open_file(&amx_sfx, None).unwrap();
         assert_eq!(r.format(), ArchiveFormat::ArcMax);
@@ -182,7 +173,6 @@ fn sfx_arcmax_and_freearc_glb_roundtrip_and_exec() {
         assert_eq!(std::fs::read(out_dir.join("ships/meta.json")).unwrap(), sidecar);
     }
 
-    // 2. FreeArc archive (`glb:reorder+lzma`) -> SFX (native EOF-relative, 0 trailer bytes!)
     let fa_arc = root.join("models_fa.arc");
     {
         let f = std::fs::File::create(&fa_arc).unwrap();
@@ -219,7 +209,6 @@ fn sfx_arcmax_and_freearc_glb_roundtrip_and_exec() {
         assert_eq!(std::fs::read(out_dir.join("ships/meta.json")).unwrap(), sidecar);
     }
 
-    // 3. If real `arcmax-sfx` stub was built, execute BOTH self-extractors directly!
     if can_exec {
         for (sfx_exe, expected_glb, tag) in [
             (&amx_sfx, &glb, "amx_exec_out"),
@@ -258,7 +247,6 @@ fn sfx_arcmax_and_freearc_glb_roundtrip_and_exec() {
 #[test]
 fn cli_create_sfx_and_subcommand_sfx_work_end_to_end() {
     let Some(stub_path) = find_built_sfx_stub() else {
-        // Only run CLI SFX subprocess test when arcmax-sfx stub is built.
         return;
     };
     let arcmax_exe = PathBuf::from(env!("CARGO_BIN_EXE_arcmax"));
@@ -267,7 +255,6 @@ fn cli_create_sfx_and_subcommand_sfx_work_end_to_end() {
     let glb = make_test_glb(20);
     std::fs::write(&glb_path, &glb).unwrap();
 
-    // 1. One-step `arcmax create out.exe mesh.glb --method glb+zstd:3 --sfx --stub ...`
     let amx_exe = root.join("one_step.exe");
     let st = Command::new(&arcmax_exe)
         .args([
@@ -292,7 +279,6 @@ fn cli_create_sfx_and_subcommand_sfx_work_end_to_end() {
     assert!(st.success(), "running one_step.exe failed");
     assert_eq!(std::fs::read(out1.join("mesh.glb")).unwrap(), glb);
 
-    // 2. Two-step FreeArc: `arcmax create fa.arc mesh.glb --format freearc --method glb+lzma` + `arcmax sfx`
     let fa_arc = root.join("fa.arc");
     let st = Command::new(&arcmax_exe)
         .args([

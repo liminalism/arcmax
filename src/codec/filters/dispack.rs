@@ -1,12 +1,9 @@
 use crate::codec::filters::Filter;
 use crate::error::{ArcError, Result};
 
-// ── Options ───────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispackOptions {
     pub min_executable_score: u8,
-    /// Assumed load address for the first byte of input (default: 0x00401000).
     pub origin: u32,
 }
 
@@ -19,28 +16,24 @@ impl Default for DispackOptions {
     }
 }
 
-// ── Instruction format flags ──────────────────────────────────────────────────
+const F_NM: u8 = 0x0;
+const F_AM: u8 = 0x1;
+const F_MR: u8 = 0x2;
+const F_MEXTRA: u8 = 0x3;
+const F_MODE: u8 = 0x3;
 
-const F_NM: u8 = 0x0; // no ModRM
-const F_AM: u8 = 0x1; // address mode (jumps/calls)
-const F_MR: u8 = 0x2; // ModRM present
-const F_MEXTRA: u8 = 0x3; // ModRM + opcode extension in reg field
-const F_MODE: u8 = 0x3; // mode mask
+const F_NI: u8 = 0x00;
+const F_BI: u8 = 0x04;
+const F_WI: u8 = 0x08;
+const F_DI: u8 = 0x0c;
+const F_TYPE: u8 = 0x0c;
 
-const F_NI: u8 = 0x00; // no immediate
-const F_BI: u8 = 0x04; // byte immediate
-const F_WI: u8 = 0x08; // word immediate
-const F_DI: u8 = 0x0c; // dword immediate
-const F_TYPE: u8 = 0x0c; // type mask
+const F_AD: u8 = 0x00;
+const F_DA: u8 = 0x04;
+const F_BR: u8 = 0x08;
+const F_DR: u8 = 0x0c;
 
-const F_AD: u8 = 0x00; // absolute dword address
-const F_DA: u8 = 0x04; // dword absolute jump target (JMPF / CALLF variant)
-const F_BR: u8 = 0x08; // byte relative
-const F_DR: u8 = 0x0c; // dword relative
-
-const F_ERR: u8 = 0x0f; // invalid opcode
-
-// ── Special opcodes ───────────────────────────────────────────────────────────
+const F_ERR: u8 = 0x0f;
 
 const OP_2BYTE: u8 = 0x0f;
 const OP_OSIZE: u8 = 0x66;
@@ -52,27 +45,23 @@ const OP_INT3: u8 = 0xcc;
 const OP_CALLN: u8 = 0xe8;
 const OP_JMPF: u8 = 0xea;
 
-const ESCAPE: u8 = 0xf1; // OP_ICEBP — encapsulates unrecognized bytes
-const JUMPTAB: u8 = 0xce; // OP_INTO — marks a jump/vtable block
-
-// ── Stream indices ────────────────────────────────────────────────────────────
+const ESCAPE: u8 = 0xf1;
+const JUMPTAB: u8 = 0xce;
 
 const ST_MAX: usize = 19;
-const ST_OP: usize = 0; // opcodes, ModRM, second opcode byte, jumptable count
+const ST_OP: usize = 0;
 const ST_SIB: usize = 1;
-const ST_CALL_IDX: usize = 2; // MTF index for call/jmptab targets
-const ST_DISP8_R0: usize = 3; // 8-bit displacement, one stream per base register
-                              // ST_DISP8_R1..R7 = 4..10
+const ST_CALL_IDX: usize = 2;
+const ST_DISP8_R0: usize = 3;
 const ST_JUMP8: usize = 11;
 const ST_IMM8: usize = 12;
 const ST_IMM16: usize = 13;
 const ST_IMM32: usize = 14;
 const ST_DISP32: usize = 15;
-const ST_ADDR32: usize = 16; // direct absolute address
-const ST_CALL32: usize = 17; // call target (absolute)
-const ST_JUMP32: usize = 18; // jump target (absolute)
+const ST_ADDR32: usize = 16;
+const ST_CALL32: usize = 17;
+const ST_JUMP32: usize = 18;
 
-// Aliases that share a stream
 const ST_MODRM: usize = ST_OP;
 const ST_OP2: usize = ST_OP;
 const ST_AJUMP32: usize = ST_JUMP32;
@@ -85,124 +74,84 @@ const MAXINSTR: usize = 15;
 
 #[rustfmt::skip]
 static TABLE1: [u8; 256] = [
-    // row 0x0x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x1x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x2x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x3x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x4x
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x5x
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x6x
     F_NM|F_NI, F_NM|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
     F_NM|F_DI, F_MR|F_DI, F_NM|F_BI, F_MR|F_BI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0x7x — Jcc short
     F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR,
     F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR,
-    // row 0x8x
     F_MR|F_BI, F_MR|F_DI, F_MR|F_BI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0x9x
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
     F_NM|F_NI, F_NM|F_NI, F_AM|F_DA, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0xax
     F_AM|F_AD, F_AM|F_AD, F_AM|F_AD, F_AM|F_AD, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
     F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0xbx
     F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI,
     F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI,
-    // row 0xcx
     F_MR|F_BI, F_MR|F_BI, F_NM|F_WI, F_NM|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_BI, F_MR|F_DI,
     F_NM|F_BI, F_NM|F_NI, F_NM|F_WI, F_NM|F_NI, F_NM|F_NI, F_NM|F_BI, F_ERR,     F_NM|F_NI,
-    // row 0xdx
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_BI, F_NM|F_NI, F_NM|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0xex
     F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI,
     F_AM|F_DR, F_AM|F_DR, F_AM|F_AD, F_AM|F_BR, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0xfx
     F_NM|F_NI, F_ERR,     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MEXTRA,  F_MEXTRA,
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MEXTRA,  F_MEXTRA,
 ];
 
 #[rustfmt::skip]
 static TABLE2: [u8; 256] = [
-    // row 0x0x
     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_NM|F_NI, F_ERR,
     F_NM|F_NI, F_NM|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    // row 0x1x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    // row 0x2x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0x3x
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_ERR,     F_NM|F_NI,
     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    // row 0x4x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0x5x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0x6x
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0x7x
     F_MR|F_BI, F_MR|F_BI, F_MR|F_BI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_NI,
     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_NI,
-    // row 0x8x — Jcc near
     F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR,
     F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR,
-    // row 0x9x — SETcc
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0xax
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MR|F_NI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_BI, F_MR|F_NI, F_ERR,     F_MR|F_NI,
-    // row 0xbx
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0xcx
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    // row 0xdx
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0xex
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // row 0xfx
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,
 ];
 
-// Extensions for 0xf6, 0xf7, 0xfe, 0xff (reg field selects variant)
 #[rustfmt::skip]
 static TABLEX: [u8; 32] = [
-    // 0xf6: /0=TEST r/m8,imm8; /2..7=no imm
     F_MR|F_BI, F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // 0xf7: /0=TEST r/m32,imm32
     F_MR|F_DI, F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    // 0xfe: /0=INC /1=DEC r/m8; /2..7=invalid
     F_MR|F_NI, F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    // 0xff: /0=INC /1=DEC /2=CALLN /3=CALLF /4=JMP /5=JMPF /6=PUSH; /7=invalid
     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,     F_MR|F_NI, F_ERR,     F_MR|F_NI, F_ERR,
 ];
 
-// ── MTF helpers ───────────────────────────────────────────────────────────────
-
-/// Shift entries [0..pos] right by 1, place `val` at [0]. Returns `val`.
 #[inline]
 fn mtf_move_to_front(table: &mut [u32; 256], pos: usize, val: u32) -> u32 {
     for i in (1..=pos).rev() {
@@ -212,14 +161,11 @@ fn mtf_move_to_front(table: &mut [u32; 256], pos: usize, val: u32) -> u32 {
     val
 }
 
-/// Insert `val` at the front (evicts table[255]).
 #[inline]
 fn mtf_add(table: &mut [u32; 256], val: u32) {
     mtf_move_to_front(table, 255, val);
 }
 
-/// Search table[0..255) for `val`. If found, move to front and return index.
-/// If not found, add to front and return -1.
 fn mtf_find(table: &mut [u32; 256], val: u32) -> i32 {
     for i in 0..255usize {
         if table[i] == val {
@@ -230,8 +176,6 @@ fn mtf_find(table: &mut [u32; 256], val: u32) -> i32 {
     mtf_add(table, val);
     -1
 }
-
-// ── Encoder context ───────────────────────────────────────────────────────────
 
 struct EncCtx {
     bufs: [Vec<u8>; ST_MAX],
@@ -299,8 +243,6 @@ impl EncCtx {
     }
 }
 
-// ── Jump-table detector ───────────────────────────────────────────────────────
-
 fn detect_jump_table(src: &[u8], pos: usize, code_start: u32, code_end: u32) -> usize {
     let addr = code_start + pos as u32;
     let max_by_range = ((code_end - addr) / 4) as usize;
@@ -323,13 +265,7 @@ fn detect_jump_table(src: &[u8], pos: usize, code_start: u32, code_end: u32) -> 
     }
 }
 
-// ── Process one instruction (encoder) ────────────────────────────────────────
-//
-// Returns bytes consumed from `src[pos..]`. Assumes the slice is at least
-// MAXINSTR bytes long (caller pads the tail).
-
 fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> usize {
-    // Jump-table detection
     let nj = detect_jump_table(src, src_pos, ctx.code_start, ctx.code_end);
     if nj > 0 {
         let mut p = src_pos;
@@ -362,7 +298,6 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
         ctx.next_is_func = false;
     }
 
-    // Optional operand-size prefix
     let (code, o16) = if first_byte == OP_OSIZE {
         (src[p], true)
     } else {
@@ -372,7 +307,6 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
         p += 1;
     }
 
-    // Decode opcode
     let (flags_raw, code2) = if code == OP_2BYTE {
         let c2 = src[p];
         p += 1;
@@ -385,9 +319,8 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
         ctx.next_is_func = true;
     }
 
-    // MEXTRA: peek at ModRM to resolve actual flags (without consuming yet)
     let flags = if flags_raw == F_MEXTRA {
-        let modrm = src[p]; // peek — p not advanced
+        let modrm = src[p];
         let idx = ((modrm >> 3) & 7) as usize
             | ((code as usize & 0x01) << 3)
             | ((code as usize & 0x08) << 1);
@@ -397,13 +330,11 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
     };
 
     if flags == F_ERR {
-        // Unrecognized — escape the raw byte
         ctx.put8(ST_OP, ESCAPE);
         ctx.put8(ST_OP, src[start]);
         return 1;
     }
 
-    // Recognized instruction — route bytes to streams
     if o16 {
         ctx.put8(ST_OP, OP_OSIZE);
     }
@@ -412,12 +343,10 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
         ctx.put8(ST_OP2, code2);
     }
 
-    // Far call/jump and ENTER have an extra 16-bit segment/word before main operand
     if code == OP_CALLF || code == OP_JMPF || code == OP_ENTER {
         ctx.copy16be(ST_IMM16, src, &mut p);
     }
 
-    // ModRM-based instructions
     if (flags & F_MODE) == F_MR {
         let modrm = src[p];
         p += 1;
@@ -447,7 +376,6 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
         }
     }
 
-    // Address-mode or immediate operands
     if (flags & F_MODE) == F_AM {
         match flags & F_TYPE {
             F_AD => ctx.copy32be(ST_ADDR32, src, &mut p),
@@ -456,7 +384,6 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
             F_DR => {
                 let rel = u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
                 p += 4;
-                // Convert relative → absolute
                 let instr_size = p - start;
                 let abs = rel.wrapping_add(instr_size as u32).wrapping_add(memory);
                 if code == OP_CALLN {
@@ -489,21 +416,17 @@ fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> u
     p - start
 }
 
-// ── dis_filter (encoder) ─────────────────────────────────────────────────────
-
 pub fn dis_filter(src: &[u8], origin: u32) -> Vec<u8> {
     let size = src.len();
     let mut ctx = EncCtx::new(origin, size as u32);
     let mut pos = 0;
 
-    // Main body: stop MAXINSTR bytes before the end to avoid out-of-bounds peeks
     while pos + MAXINSTR < size {
         let mem = ctx.code_start + pos as u32;
         let bytes = process_instr(&mut ctx, src, pos, mem);
         pos += bytes;
     }
 
-    // Tail: pad to MAXINSTR and use checkpoint restore if we'd read past end
     while pos < size {
         let mut buf = [0u8; MAXINSTR];
         let avail = size - pos;
@@ -521,7 +444,6 @@ pub fn dis_filter(src: &[u8], origin: u32) -> Vec<u8> {
         }
     }
 
-    // Any remaining bytes get escaped individually
     while pos < size {
         ctx.put8(ST_OP, ESCAPE);
         ctx.put8(ST_OP, src[pos]);
@@ -531,8 +453,6 @@ pub fn dis_filter(src: &[u8], origin: u32) -> Vec<u8> {
     ctx.flush()
 }
 
-// ── dis_unfilter (decoder) ───────────────────────────────────────────────────
-
 fn codec_err(msg: &'static str) -> ArcError {
     ArcError::Codec {
         codec: "dispack",
@@ -540,7 +460,6 @@ fn codec_err(msg: &'static str) -> ArcError {
     }
 }
 
-/// Helper: read 2 bytes big-endian from `src[sp..]`, write little-endian to `out`.
 #[inline]
 fn copy16_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Result<()> {
     if *sp + 2 > end {
@@ -552,7 +471,6 @@ fn copy16_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-/// Helper: read 4 bytes big-endian from `src[sp..]`, write little-endian to `out`.
 #[inline]
 fn copy32_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Result<()> {
     if *sp + 4 > end {
@@ -564,7 +482,6 @@ fn copy32_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Re
     Ok(())
 }
 
-/// Read 4 bytes big-endian as u32 without writing to output.
 #[inline]
 fn fetch32be(src: &[u8], sp: &mut usize, end: usize) -> Result<u32> {
     if *sp + 4 > end {
@@ -580,9 +497,8 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
         return Err(codec_err("header too short"));
     }
 
-    // Parse header: ST_MAX × u32 LE stream sizes
-    let mut sp = [0usize; ST_MAX]; // stream read cursors
-    let mut se = [0usize; ST_MAX]; // stream end positions
+    let mut sp = [0usize; ST_MAX];
+    let mut se = [0usize; ST_MAX];
     let mut cur = HEADER_SIZE;
     for i in 0..ST_MAX {
         let sz = u32::from_le_bytes([
@@ -625,7 +541,6 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
 
         let code = fetch8!(ST_OP);
 
-        // ── Jump table ────────────────────────────────────────────────────────
         if code == JUMPTAB {
             let count = fetch8!(ST_JUMPTBL_COUNT) as usize + 1;
             for _ in 0..count {
@@ -648,7 +563,6 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
             next_is_func = false;
         }
 
-        // ── Escape (raw byte) ─────────────────────────────────────────────────
         if code == ESCAPE {
             chk!(ST_OP, 1);
             output.push(encoded[sp[ST_OP]]);
@@ -656,7 +570,6 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
             continue;
         }
 
-        // ── Normal instruction ────────────────────────────────────────────────
         output.push(code);
 
         let (code_main, o16) = if code == OP_OSIZE {
@@ -674,7 +587,7 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
         }
 
         let mut flags = if code_main == OP_2BYTE {
-            chk!(ST_OP2, 1); // ST_OP2 == ST_OP
+            chk!(ST_OP2, 1);
             let c2 = encoded[sp[ST_OP2]];
             sp[ST_OP2] += 1;
             output.push(c2);
@@ -687,14 +600,12 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
             copy16_be_le(encoded, &mut sp[ST_IMM16], se[ST_IMM16], output)?;
         }
 
-        // ModRM-bearing instructions (fMR=2 and fMEXTRA=3 both have bit 1 set)
         if flags & F_MR != 0 {
             chk!(ST_MODRM, 1);
             let modrm = encoded[sp[ST_MODRM]];
             sp[ST_MODRM] += 1;
             output.push(modrm);
 
-            // MEXTRA: resolve actual flags from ModRM reg field
             if flags == F_MEXTRA {
                 let idx = ((modrm >> 3) & 7) as usize
                     | ((code_main as usize & 0x01) << 3)
@@ -756,8 +667,6 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
                         fetch32be(encoded, &mut sp[ST_JUMP32], se[ST_JUMP32])?
                     };
 
-                    // Convert absolute → relative:
-                    // rel = target - (memory + bytes_written_so_far + 4)
                     let written = (output.len() - instr_start) as u32;
                     let rel = target
                         .wrapping_sub(memory)
@@ -790,8 +699,6 @@ pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Res
     Ok(())
 }
 
-// ── DispackFilter ─────────────────────────────────────────────────────────────
-
 pub struct DispackFilter {
     opts: DispackOptions,
 }
@@ -817,8 +724,6 @@ impl Filter for DispackFilter {
         dis_unfilter(input, output, self.opts.origin)
     }
 }
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

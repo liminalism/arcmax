@@ -57,10 +57,6 @@ fn model_error(context: &'static str, err: Error) -> ArcError {
     }
 }
 
-/// PPMd variant H encoder using the Subbotin carryless range coder.
-///
-/// Compatible with FreeArc `.arc` archives and the original PPMdH C implementation.
-/// Order and memory size correspond to the FreeArc `-m` and `-mem` parameters.
 pub struct PpmdHEncoder<W: Write> {
     ppmd: PPMd7<RangeEncoder<W>>,
 }
@@ -89,9 +85,6 @@ impl<W: Write> PpmdHEncoder<W> {
         self.ppmd.into_inner()
     }
 
-    /// Finish encoding. Pass `with_end_marker = true` to allow the decoder to
-    /// stop without needing an external length (FreeArc does NOT use an end marker;
-    /// it passes `expected_len` to the decoder instead).
     pub fn finish(mut self, with_end_marker: bool) -> std::io::Result<W> {
         if with_end_marker {
             self.ppmd.encode_symbol(SYM_END)?;
@@ -114,7 +107,6 @@ impl<W: Write> Write for PpmdHEncoder<W> {
     }
 }
 
-/// PPMd variant H decoder using the Subbotin carryless range coder.
 pub struct PpmdHDecoder<R: Read> {
     ppmd: PPMd7<RangeDecoder<R>>,
     finished: bool,

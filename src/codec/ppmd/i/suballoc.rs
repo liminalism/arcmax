@@ -5,8 +5,8 @@ pub(crate) const HEAP_ORIGIN: u32 = 12;
 pub(crate) const N1: usize = 4;
 pub(crate) const N2: usize = 4;
 pub(crate) const N3: usize = 4;
-pub(crate) const N4: usize = (128 + 3 - N1 - 2 * N2 - 3 * N3) / 4; // 26
-pub(crate) const N_INDEXES: usize = N1 + N2 + N3 + N4; // 38
+pub(crate) const N4: usize = (128 + 3 - N1 - 2 * N2 - 3 * N3) / 4;
+pub(crate) const N_INDEXES: usize = N1 + N2 + N3 + N4;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BlkHead {
@@ -66,8 +66,6 @@ impl SubAllocator {
             units2indx[u] = idx as u8;
         }
 
-        // Extra HEAP_ORIGIN + 16 sentinel bytes at the end of heap so offset 0 is NULL
-        // and HiUnit can safely be inspected at sentinel boundary.
         let total = HEAP_ORIGIN as usize + sub_alloc_size as usize + 16;
         let heap = vec![0u8; total];
 
@@ -144,8 +142,6 @@ impl SubAllocator {
         self.heap[i..i + 4].copy_from_slice(&b);
     }
 
-    // ---- PPM_CONTEXT (12 bytes): NumStats(u8), Flags(u8), SummFreq(u16), Stats(u32), Suffix(u32) ----
-
     #[inline(always)]
     pub(crate) fn ctx_num_stats(&self, off: u32) -> u8 {
         self.heap[off as usize]
@@ -201,8 +197,6 @@ impl SubAllocator {
         ctx_off + 2
     }
 
-    // ---- STATE (6 bytes): Symbol(u8), Freq(u8), Successor(u32) ----
-
     #[inline(always)]
     pub(crate) fn st_symbol(&self, off: u32) -> u8 {
         self.heap[off as usize]
@@ -257,8 +251,6 @@ impl SubAllocator {
         self.write_state(a_off, sb);
         self.write_state(b_off, sa);
     }
-
-    // ---- MEM_BLK (12 bytes): Stamp(u32), next(u32), NU(u32) ----
 
     #[inline(always)]
     fn blk_stamp(&self, off: u32) -> u32 {

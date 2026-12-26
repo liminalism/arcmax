@@ -21,35 +21,18 @@ pub struct CodecReport {
     pub bytes_out: u64,
 }
 
-/// Static metadata about a codec's performance and resource profile.
-///
-/// Values are conservative estimates on typical compressible data (source code,
-/// logs, binary executables). Benchmarks on a specific corpus will differ.
-/// Zero in any numeric field means "unknown / not measured."
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecCapabilities {
-    /// Compression throughput in MB/s (worst-case preset / single thread).
     pub compress_speed_mb_per_sec: u32,
-    /// Decompression throughput in MB/s.
     pub decompress_speed_mb_per_sec: u32,
-    /// Typical output size as a percentage of input size on compressible data.
-    /// 30 = 30 % of original (0.30×).  100 = Store (no compression).
-    /// For pre-processing filters this is 100 (they do not reduce size alone).
     pub typical_ratio_pct: u8,
-    /// Minimum input size in bytes where this codec is worth applying.
-    /// Below this the framing overhead may exceed the savings.
     pub min_useful_bytes: u32,
-    /// Peak working memory in MiB (excluding input/output buffers).
     pub peak_memory_mib: u32,
-    /// Whether the codec itself exploits multiple CPU threads internally.
-    /// Note: the outer pipeline can always parallelize independent blocks
-    /// regardless of this flag.
     pub parallelizable: bool,
 }
 
 impl Default for CodecCapabilities {
     fn default() -> Self {
-        // Conservative / unknown defaults.
         Self {
             compress_speed_mb_per_sec: 0,
             decompress_speed_mb_per_sec: 0,
@@ -62,7 +45,6 @@ impl Default for CodecCapabilities {
 }
 
 impl CodecCapabilities {
-    /// Return a human-readable one-line summary of the capabilities.
     pub fn summary(&self) -> String {
         format!(
             "comp {}MB/s  decomp {}MB/s  ratio ~{}%  min {}B  peak {}MiB  parallel={}",
@@ -75,10 +57,6 @@ impl CodecCapabilities {
         )
     }
 
-    /// Combine two capabilities for a sequential pipeline stage.
-    ///
-    /// Speed becomes the minimum of both (bottleneck); memory sums; ratio
-    /// composes multiplicatively; min_useful_bytes takes the maximum.
     pub fn compose(self, next: CodecCapabilities) -> CodecCapabilities {
         let ratio =
             (self.typical_ratio_pct as u32).saturating_mul(next.typical_ratio_pct as u32) / 100;
@@ -99,7 +77,6 @@ impl CodecCapabilities {
     }
 }
 
-/// min of two values, treating 0 as "unknown" (so `min(0, x) = x`, not 0).
 fn nonzero_min(a: u32, b: u32) -> u32 {
     match (a, b) {
         (0, b) => b,
@@ -117,10 +94,6 @@ pub trait Codec {
 
     fn memory_usage(&self, direction: Direction) -> MemoryUsage;
 
-    /// Static capabilities of this codec.
-    ///
-    /// The default implementation returns all-unknown values and is appropriate
-    /// for FFI-backed codecs that have not been profiled.
     fn capabilities(&self) -> CodecCapabilities {
         CodecCapabilities::default()
     }

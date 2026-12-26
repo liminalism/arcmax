@@ -1,23 +1,3 @@
-//! Pure Rust FreeArc, classic SEA ARC, and ArcMax archive library and CLI.
-//!
-//! `arcmax` provides 100% pure-Rust, MIT-licensed archive reading, verification,
-//! repair, and creation with zero C/C++ FFI dependencies.
-//!
-//! # Cargo Features
-//!
-//! - `cli` *(default)*: `arcmax` CLI binary (`walkdir`, `filters-encode`, `glb`).
-//! - `glb` *(default)* / `glb-encode` / `glb-decode`: GLB/glTF 2.0 mesh prefilter
-//!   (split so decode-only stubs can omit encoder tables).
-//! - `filters-encode` *(default)*: encoding paths for specialized AMXF/domain prefilters
-//!   (decoders are always available).
-//! - `sfx-stub`: minimal decode-only self-extractor binary (`glb-decode`, `zstd-decode`, `argon2`).
-//! - `zstd` *(default)* / `zstd-decode`: pure-Rust Zstandard via `mzstd` (full vs decode-only).
-//! - `lz4`, `brotli`, `snappy`, `deflate`, `ooxml`, `tar-zst`, `mmap`, `argon2` *(all default)*:
-//!   optional modern codecs, container filters, mmap reads, and Argon2id key derivation.
-//! - `unstable-tagged-offsets`: experimental PPMd-H allocator optimization.
-//!
-//! Minimum Supported Rust Version (MSRV): **1.89**.
-
 pub mod api;
 pub mod archive;
 pub mod auto;

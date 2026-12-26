@@ -1,17 +1,9 @@
-//! Geometry quantization (AABB 10–16-bit positions & UVs, Cigolle/Meyer
-//! octahedral normals, area/angle face-normal recomputation) and geometric
-//! error measurement.
-
 use arcmax::error::{ArcError, Result};
 
-/// High-level fidelity presets for game-ship cooking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlbShipPreset {
-    /// 16-bit POS, 10-bit octahedral NORMAL, 14-bit UV, pixel-lossless textures.
     High,
-    /// 14-bit POS, 8-bit octahedral NORMAL, 12-bit UV, pixel-lossless textures.
     Balanced,
-    /// 12-bit POS, 8-bit octahedral NORMAL, 12-bit UV, 2048px max texture cap.
     Compact,
 }
 
@@ -63,20 +55,13 @@ impl GlbShipPreset {
     }
 }
 
-/// Normal encoding strategy in game-ship mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlbShipNormalMode {
-    /// 16-bit per-axis octahedral projection (4 bytes/vertex, <0.01° error).
     Oct16,
-    /// 10-bit per-axis octahedral projection (~0.15° max error, 2–3 bytes/vertex).
     Oct10,
-    /// 8-bit per-axis octahedral projection (2 bytes/vertex, ~0.7° max error).
     Oct8,
-    /// Omit normals completely (0 bytes!) and reconstruct area-weighted smooth normals on load.
     RecomputeArea,
-    /// Omit normals completely (0 bytes!) and reconstruct angle-weighted smooth normals on load.
     RecomputeAngle,
-    /// Preserve full f32 normals unmodified.
     KeepExact,
 }
 
@@ -119,25 +104,15 @@ impl GlbShipNormalMode {
     }
 }
 
-/// Configuration for lossy game-ship `.glb` / `AMXG` cooking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlbShipOptions {
-    /// Position quantization bit depth (`10..=16`). Default: `14`.
     pub pos_bits: u8,
-    /// UV quantization bit depth (`10..=16`). Default: `12`.
     pub uv_bits: u8,
-    /// Normal encoding strategy. Default: `Oct8`.
     pub normal_mode: GlbShipNormalMode,
-    /// Run Tipsify GPU vertex-cache optimization before canonical vertex ordering.
     pub optimize_vertex_cache: bool,
-    /// When producing `.glb` files: `false` emits clean-grid `f32` (universal glTF 2.0),
-    /// `true` emits `KHR_mesh_quantization` `u16`/`i16`/`i8` buffers + node transform.
     pub emit_khr_quantization: bool,
-    /// Optional maximum texture width/height (e.g. `Some(2048)` downscales 4K -> 2K).
     pub max_texture_dim: Option<u32>,
-    /// Optional lossy JPEG re-encoding quality (`50..=98`). `None` keeps pixel-lossless textures.
     pub texture_quality: Option<u8>,
-    /// When cooking `AMXG` packages: encode embedded textures to GPU-native BC1 (albedo) / BC5 (normals).
     pub encode_bcn_textures: bool,
 }
 
@@ -179,7 +154,6 @@ impl GlbShipOptions {
     }
 }
 
-/// Quantize `VEC3` positions relative to their axis-aligned bounding box into `bits`-bit unsigned ints.
 pub fn quantize_aabb_vec3(positions: &[[f32; 3]], bits: u8) -> ([f32; 3], [f32; 3], Vec<[u16; 3]>) {
     if positions.is_empty() {
         return ([0.0; 3], [1.0; 3], Vec::new());
@@ -218,7 +192,6 @@ pub fn quantize_aabb_vec3(positions: &[[f32; 3]], bits: u8) -> ([f32; 3], [f32; 
     (min, span, out)
 }
 
-/// Deterministically dequantize AABB-quantized `VEC3` positions back to `f32`.
 pub fn dequantize_aabb_vec3(min: [f32; 3], span: [f32; 3], bits: u8, q: &[[u16; 3]]) -> Vec<[f32; 3]> {
     let inv = 1.0f32 / (((1u32 << bits) - 1) as f32);
     q.iter()
@@ -232,7 +205,6 @@ pub fn dequantize_aabb_vec3(min: [f32; 3], span: [f32; 3], bits: u8, q: &[[u16; 
         .collect()
 }
 
-/// Quantize `VEC2` UVs relative to their 2D bounding box into `bits`-bit unsigned ints.
 pub fn quantize_aabb_vec2(uvs: &[[f32; 2]], bits: u8) -> ([f32; 2], [f32; 2], Vec<[u16; 2]>) {
     if uvs.is_empty() {
         return ([0.0; 2], [1.0; 2], Vec::new());
@@ -270,7 +242,6 @@ pub fn quantize_aabb_vec2(uvs: &[[f32; 2]], bits: u8) -> ([f32; 2], [f32; 2], Ve
     (min, span, out)
 }
 
-/// Deterministically dequantize AABB-quantized `VEC2` UVs back to `f32`.
 pub fn dequantize_aabb_vec2(min: [f32; 2], span: [f32; 2], bits: u8, q: &[[u16; 2]]) -> Vec<[f32; 2]> {
     let inv = 1.0f32 / (((1u32 << bits) - 1) as f32);
     q.iter()
@@ -283,8 +254,6 @@ pub fn dequantize_aabb_vec2(min: [f32; 2], span: [f32; 2], bits: u8, q: &[[u16; 
         .collect()
 }
 
-/// Encode a unit 3D normal into signed octahedral `[-scale..=scale]^2` coordinates
-/// (`bits` in `8..=16`, where `scale = (1 << (bits - 1)) - 1`).
 #[inline]
 pub fn oct_encode_normal(n: [f32; 3], bits: u8) -> [i16; 2] {
     let l1 = n[0].abs() + n[1].abs() + n[2].abs();
@@ -307,7 +276,6 @@ pub fn oct_encode_normal(n: [f32; 3], bits: u8) -> [i16; 2] {
     [qx, qy]
 }
 
-/// Decode signed octahedral coordinates back to a normalized 3D vector.
 #[inline]
 pub fn oct_decode_normal(q: [i16; 2], bits: u8) -> [f32; 3] {
     let inv = 1.0f32 / (((1i32 << (bits - 1)) - 1) as f32);
@@ -330,7 +298,6 @@ pub fn oct_decode_normal(q: [i16; 2], bits: u8) -> [f32; 3] {
     }
 }
 
-/// Recompute smooth vertex normals from positions and triangle indices.
 pub fn recompute_vertex_normals(
     positions: &[[f32; 3]],
     indices: &[u32],
@@ -415,18 +382,12 @@ pub fn recompute_vertex_normals(
         .collect()
 }
 
-/// Quantitative geometric distortion metrics comparing cooked vs. original meshes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeshErrorMetrics {
-    /// Max Euclidean vertex position error divided by mesh AABB diagonal.
     pub pos_max_rel: f64,
-    /// Root-mean-square position error divided by mesh AABB diagonal.
     pub pos_rmse_rel: f64,
-    /// Mean angular error of normals in degrees.
     pub normal_mean_deg: f64,
-    /// Max angular error of normals in degrees.
     pub normal_max_deg: f64,
-    /// Max UV coordinate error (in normalized `[0,1]` UV space).
     pub uv_max_err: f64,
 }
 

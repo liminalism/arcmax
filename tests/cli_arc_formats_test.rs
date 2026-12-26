@@ -125,8 +125,8 @@ fn cli_lists_verifies_and_extracts_sea_arc_archive() {
     let crc = arcmax::archive::crc16_arc(payload);
 
     let mut raw = Vec::new();
-    raw.push(0x1A); // marker
-    raw.push(2); // method 2 = stored
+    raw.push(0x1A);
+    raw.push(2);
     let mut name = [0u8; 13];
     name[..9].copy_from_slice(b"HELLO.TXT");
     raw.extend_from_slice(&name);
@@ -137,7 +137,7 @@ fn cli_lists_verifies_and_extracts_sea_arc_archive() {
     raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     raw.extend_from_slice(payload);
     raw.push(0x1A);
-    raw.push(0); // EOF
+    raw.push(0);
 
     fs::write(&arc_path, &raw).unwrap();
 

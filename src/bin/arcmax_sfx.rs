@@ -1,16 +1,3 @@
-//! Minimal standalone pure-Rust Self-Extractor (SFX) CLI stub (`arcmax-sfx`).
-//!
-//! Build with:
-//! ```text
-//! cargo build --profile sfx --no-default-features --features sfx-stub --bin arcmax-sfx
-//! ```
-//!
-//! Supports both **ArcMax** (`AMX2`/`AMXS`, BLAKE3 verified) and **FreeArc**
-//! (`ArC\x01`, CRC-32 verified) payloads, full `AMXF` inverse filter decoding
-//! (zero format parsers compiled in), baked-in `SfxConfig` TLV options, and
-//! full recipient-side CLI overrides (`--info`, `--list`, `--verify`,
-//! `--no-run`, `-o`, `--overwrite`, `-p`, `--silent`).
-
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -209,7 +196,6 @@ fn run() -> anyhow::Result<()> {
                 );
             }
 
-            // Post-extract command (only runs after verified extraction succeeds!)
             if !no_run {
                 if let Some(cmd) = &baked.run_cmd {
                     let full_cmd = if baked.run_args.is_empty() {

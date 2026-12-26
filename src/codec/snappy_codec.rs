@@ -1,8 +1,3 @@
-//! Snappy codec — pure-Rust `snap` crate.
-//!
-//! We use Snappy's **frame** format (`.sz`) so streams are self-describing
-//! across block boundaries, streaming via bounded 64 KiB buffers.
-
 use std::io::{Read, Write};
 #[cfg(feature = "snappy")]
 use std::io;

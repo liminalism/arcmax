@@ -1,27 +1,13 @@
-//! Small public compression API for embedding arcmax in other programs.
-//!
-//! These helpers produce and consume self-describing ArcMax frame streams. The
-//! chosen compression method is stored in the frame, so callers do not need to
-//! remember external codec parameters when decompressing later.
-
 use std::fmt;
 use std::io::{Cursor, Read, Write};
 
 use crate::error::{ArcError, Result};
 use crate::method::{CodecPipeline, Method};
 
-/// Options for creating a self-describing compressed frame.
 #[derive(Clone)]
 pub struct CompressionOptions {
-    /// Compression method to apply. The method string is embedded in the frame.
     pub method: Method,
-    /// Password for encrypted methods.
-    ///
-    /// Required whenever `method` contains [`Method::Encryption`]. Salt, IV,
-    /// and a key-verification digest are automatically generated and embedded
-    /// in the self-describing frame header.
     pub password: Option<Vec<u8>>,
-    /// Maximum uncompressed block size. Defaults to 8 MiB.
     pub block_size: usize,
 }
 
@@ -35,12 +21,14 @@ impl Default for CompressionOptions {
         Self {
             method,
             password: None,
-            block_size: 8 * 1024 * 1024,
+            block_size: Self::AUTO_BLOCK_SIZE,
         }
     }
 }
 
 impl CompressionOptions {
+    pub const AUTO_BLOCK_SIZE: usize = usize::MAX;
+
     pub fn with_method(mut self, method: Method) -> Self {
         self.method = method;
         self
@@ -67,10 +55,8 @@ impl fmt::Debug for CompressionOptions {
     }
 }
 
-/// Options for decompressing a self-describing compressed frame.
 #[derive(Clone, Default)]
 pub struct DecompressionOptions {
-    /// Password for encrypted methods.
     pub password: Option<Vec<u8>>,
 }
 
@@ -89,42 +75,31 @@ impl DecompressionOptions {
     }
 }
 
-/// Compress bytes with the default public method (`zstd:3` when the `zstd`
-/// feature is enabled, or `lzma` when built with `--no-default-features`).
 pub fn compress(input: &[u8]) -> Result<Vec<u8>> {
     compress_with(input, CompressionOptions::default())
 }
 
-/// Compress bytes with explicit options.
 pub fn compress_with(input: &[u8], options: CompressionOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     compress_stream(Cursor::new(input), &mut output, options)?;
     Ok(output)
 }
 
-/// Decompress bytes from a self-describing frame.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     decompress_with(input, DecompressionOptions::default())
 }
 
-/// Decompress bytes from a self-describing frame with explicit options.
 pub fn decompress_with(input: &[u8], options: DecompressionOptions) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     decompress_stream(Cursor::new(input), &mut output, options)?;
     Ok(output)
 }
 
-/// Compress a stream to a self-describing frame.
 pub fn compress_stream<R: Read, W: Write>(
     input: R,
     output: W,
     options: CompressionOptions,
 ) -> Result<()> {
-    if options.block_size == 0 {
-        return Err(ArcError::InvalidMethod(
-            "block size must be greater than zero".to_string(),
-        ));
-    }
     if method_contains_encryption(&options.method) && options.password.is_none() {
         return Err(ArcError::PasswordRequired);
     }
@@ -132,12 +107,13 @@ pub fn compress_stream<R: Read, W: Write>(
     let mut pipeline = match options.password {
         Some(password) => CodecPipeline::with_password(options.method, password),
         None => CodecPipeline::new(options.method),
+    };
+    if options.block_size != CompressionOptions::AUTO_BLOCK_SIZE {
+        pipeline = pipeline.with_block_size(options.block_size);
     }
-    .with_block_size(options.block_size);
     pipeline.compress(input, output)
 }
 
-/// Decompress a self-describing frame stream.
 pub fn decompress_stream<R: Read, W: Write>(
     input: R,
     output: W,
@@ -176,7 +152,6 @@ mod tests {
 
     #[test]
     fn encrypted_roundtrip_multi_chunk_distinct_ivs() {
-        // Two identical 4 KiB blocks with block_size = 4096 -> multi-chunk (> block_size)
         let block = vec![0x42u8; 4096];
         let mut payload = Vec::with_capacity(10_000);
         payload.extend_from_slice(&block);
@@ -204,8 +179,6 @@ mod tests {
 
             let frame = compress_with(&payload, opts).unwrap();
 
-            // Verify adjacent identical chunks did NOT produce identical ciphertext blocks.
-            // Frame header: 4B magic + 1B ver + 4B block_size + 2B method_len + method_bytes
             let method_len = u16::from_le_bytes(frame[9..11].try_into().unwrap()) as usize;
             let pos0 = 11 + method_len;
             let len0 = u32::from_le_bytes(frame[pos0..pos0 + 4].try_into().unwrap()) as usize;
@@ -291,7 +264,6 @@ mod tests {
             ..EncryptionOptions::default()
         };
 
-        // Missing password on compress
         let err = compress_with(
             b"secret",
             CompressionOptions::default().with_method(Method::Encryption(enc.clone())),
@@ -307,11 +279,9 @@ mod tests {
         )
         .unwrap();
 
-        // Missing password on decompress
         let err = decompress_with(&frame, DecompressionOptions::default()).unwrap_err();
         assert!(matches!(err, ArcError::PasswordRequired), "got {err:?}");
 
-        // Wrong password on decompress
         let err = decompress_with(
             &frame,
             DecompressionOptions::default().with_password(b"wrong".to_vec()),

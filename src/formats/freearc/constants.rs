@@ -1,4 +1,4 @@
-pub const ARC_SIGNATURE: [u8; 4] = [0x41, 0x72, 0x43, 0x01]; // "ArC\x01"
+pub const ARC_SIGNATURE: [u8; 4] = [0x41, 0x72, 0x43, 0x01];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockType {

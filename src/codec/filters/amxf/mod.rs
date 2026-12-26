@@ -1,17 +1,3 @@
-//! Unified `AMXF` (ArcMax Filter) two-layer pre-compression filter subsystem.
-//!
-//! - **Encoder (`filters-encode` feature)**: Format-aware framers for ML weights
-//!   (`.safetensors`, `.gguf`), code & debug databases (`ar`/COFF `.lib`/`.rlib`,
-//!   PE/ELF x86 & ARM64, `MSF/PDB`), VM/RAM images (`.vhdx`, `.qcow2`, `.img`,
-//!   `.dmp`), GPU block-compressed textures (`DDS`, `BC1`–`BC7`, Unity `.resS`),
-//!   databases & structured logs (`SQLite`, `OFL2` `.ofb`, fixed-stride records),
-//!   and mixed containers (`.zip`/`.whl`, Riot `.wad`, `.pak`/`.ucas`).
-//! - **Decoder (`filters-decode`, always compiled)**: Zero format parsers — only
-//!   replays the 7 tiny pure-Rust inverse transform primitives in [`ops`], keeping
-//!   both the library decoder and standalone `arcmax-sfx` stubs compact.
-//! - **Losslessness**: 100% bit-exact lossless by default (`canonical = false`),
-//!   with explicit opt-in semantic-lossless modes (`canonical = true`).
-
 #[cfg(feature = "filters-encode")]
 pub mod framers;
 pub mod ops;
@@ -26,12 +12,9 @@ use crate::codec::filters::Filter;
 use crate::codec::traits::{Codec, CodecCapabilities, CodecReport, Direction, MemoryUsage};
 use crate::error::{ArcError, Result};
 
-/// Default per-chunk working window (32 MiB) for bounded streaming transforms.
 pub const DEFAULT_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-/// Default memory cap (256 MiB) for file-level global ops (`PageMap`, `MSF/PDB`, `SQLite`).
 pub const DEFAULT_MAX_MEM_BYTES: usize = 256 * 1024 * 1024;
 
-/// Selects which encoder framer (or auto-sniffer) runs inside [`AmxfFilter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AmxfMode {
     #[default]
@@ -113,19 +96,13 @@ impl fmt::Display for AmxfMode {
     }
 }
 
-/// Configuration for [`AmxfFilter`] and [`AmxfCodec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AmxfOptions {
     pub mode: AmxfMode,
-    /// Opt-in semantic-lossless canonicalization (`false` = 100% bit-exact lossless).
     pub canonical: bool,
-    /// Bounded streaming chunk window (default 32 MiB).
     pub chunk_bytes: usize,
-    /// Global working-memory cap for file-level ops like `PageMap` / `PDB` / `SQLite` (default 256 MiB).
     pub max_mem_bytes: usize,
-    /// Page size for `PageDedup` (default 4096).
     pub page_size: u32,
-    /// Optional explicit stride for `Records` mode.
     pub record_stride: Option<u16>,
 }
 
@@ -151,7 +128,6 @@ impl AmxfOptions {
     }
 }
 
-/// Encode `input` bytes into a self-describing `AMXF` stream written to `output`.
 #[cfg(feature = "filters-encode")]
 pub fn encode_bytes<W: Write>(input: &[u8], opts: AmxfOptions, output: &mut W) -> Result<()> {
     let flags = if opts.canonical {
@@ -175,10 +151,6 @@ pub fn encode_bytes<W: Write>(input: &[u8], opts: AmxfOptions, output: &mut W) -
     Ok(())
 }
 
-/// Encode a file on disk into an `AMXF` stream, using `mmap` when enabled so
-/// multi-GB global ops (`PageMap`, `MSF/PDB`, `SQLite`, `.safetensors`, `.gguf`)
-/// can inspect headers and run two-pass global transforms without copying the
-/// entire file into heap memory.
 #[cfg(feature = "filters-encode")]
 pub fn encode_file<W: Write>(path: &Path, opts: AmxfOptions, output: &mut W) -> Result<()> {
     #[cfg(feature = "mmap")]
@@ -198,9 +170,6 @@ pub fn encode_file<W: Write>(path: &Path, opts: AmxfOptions, output: &mut W) -> 
     encode_reader(&mut f, opts, output)
 }
 
-/// Streaming bounded-RAM encoder for arbitrary `Read` inputs: reads chunks up to
-/// `opts.chunk_bytes` (or `opts.max_mem_bytes` for global-page modes) and emits
-/// one `AMXF` chunk per window.
 #[cfg(feature = "filters-encode")]
 pub fn encode_reader<R: Read, W: Write>(
     input: &mut R,
@@ -251,8 +220,6 @@ pub fn encode_reader<R: Read, W: Write>(
     Ok(())
 }
 
-/// Decode an `AMXF` stream chunk-by-chunk into `output` with bounded RAM.
-/// Compiles under `filters-decode` with zero format parsers.
 pub fn decode_reader<R: Read, W: Write>(input: &mut R, output: &mut W) -> Result<u64> {
     let _flags = wire::read_stream_header(input)?;
     let mut total_out: u64 = 0;
@@ -289,14 +256,12 @@ pub fn decode_reader<R: Read, W: Write>(input: &mut R, output: &mut W) -> Result
     Ok(total_out)
 }
 
-/// Decode an `AMXF` byte slice into `output`.
 pub fn decode_bytes(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
     let mut cur = Cursor::new(input);
     let _ = decode_reader(&mut cur, output)?;
     Ok(())
 }
 
-/// Unified [`Filter`] wrapper for `AMXF`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AmxfFilter {
     opts: AmxfOptions,
@@ -336,7 +301,6 @@ impl Filter for AmxfFilter {
     }
 }
 
-/// Streaming [`Codec`] wrapper for `AMXF` (suitable for multi-GB pipelines).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AmxfCodec {
     opts: AmxfOptions,
@@ -459,7 +423,6 @@ mod tests {
 
     #[test]
     fn all_7_primitive_ops_roundtrip_bit_exact() {
-        // 1. FloatPlane (BF16, FP16, FP32, FP64, ByteShuffle) including -0.0 and odd tails
         for (kind, eb) in [
             (FloatPlaneKind::ByteShuffle, 3),
             (FloatPlaneKind::Bf16BitPlane, 2),
@@ -468,7 +431,6 @@ mod tests {
             (FloatPlaneKind::Fp64BitPlane, 8),
         ] {
             let mut data: Vec<u8> = (0..1027).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
-            // Inject -0.0 bit pattern
             data[0] = 0x00;
             data[1] = 0x80;
             let (p, pay) = encode_float_plane(&data, kind, eb, false).unwrap();
@@ -477,7 +439,6 @@ mod tests {
             assert_eq!(dec, data, "FloatPlane {kind:?} mismatch");
         }
 
-        // 2. BlockSplit (GGUF Q4_K 144B and GPU BC3 16B) with partial tail
         let q4k_fields = [
             BlockField { len: 4, mode: FieldMode::Delta16 },
             BlockField { len: 12, mode: FieldMode::Delta8 },
@@ -489,25 +450,22 @@ mod tests {
         decode_op(OpId::BlockSplit, &p, &pay, data.len(), &mut dec).unwrap();
         assert_eq!(dec, data);
 
-        // 5. PageMap (zero pages + duplicates + custom permutation + tail)
         let mut pages = vec![0u8; 4096 * 8 + 77];
         for i in 0..4096 {
-            pages[4096 + i] = (i & 0xFF) as u8; // page 1
-            pages[4096 * 3 + i] = (i & 0xFF) as u8; // page 3 == page 1 (dup!)
-            pages[4096 * 5 + i] = ((i * 7) & 0xFF) as u8; // page 5 unique
+            pages[4096 + i] = (i & 0xFF) as u8;
+            pages[4096 * 3 + i] = (i & 0xFF) as u8;
+            pages[4096 * 5 + i] = ((i * 7) & 0xFF) as u8;
         }
         for i in 0..77 {
             pages[4096 * 8 + i] = (i as u8) ^ 0x5A;
         }
         let order = [5u32, 1, 3, 0];
         let (p, pay) = encode_page_map(&pages, 4096, Some(&order)).unwrap();
-        // Only 2 unique non-zero pages + 77B tail should be stored in payload!
         assert_eq!(pay.len(), 4096 * 2 + 77);
         let mut dec = Vec::new();
         decode_op(OpId::PageMap, &p, &pay, pages.len(), &mut dec).unwrap();
         assert_eq!(dec, pages);
 
-        // 6. ColumnarDelta (Delta64 + Delta32 + Xor8 + Delta8 + Raw)
         let cols = [
             ColumnSpec { width: 8, pred: ColPred::Delta64 },
             ColumnSpec { width: 4, pred: ColPred::Delta32 },
@@ -523,7 +481,7 @@ mod tests {
             recs.push((i % 251) as u8);
             recs.push(0x42);
         }
-        recs.extend_from_slice(&[1, 2, 3]); // tail
+        recs.extend_from_slice(&[1, 2, 3]);
         let (p, pay) = encode_columnar_delta(&recs, 16, &cols).unwrap();
         let mut dec = Vec::new();
         decode_op(OpId::ColumnarDelta, &p, &pay, recs.len(), &mut dec).unwrap();
@@ -532,10 +490,8 @@ mod tests {
 
     #[test]
     fn safetensors_and_gguf_framers_roundtrip_and_cluster_exponents() {
-        // Synthetic BF16 safetensors file
         let mut weights = Vec::new();
         for i in 0..8192u32 {
-            // Normal-like neural weights near 0.01..0.2 => exponents clustered around 0x3B..0x3E
             let exp: u16 = 0x3C + ((i % 3) as u16);
             let sign: u16 = (i & 1) as u16;
             let mant: u16 = ((i.wrapping_mul(2654435761) >> 25) & 0x7F) as u16;
@@ -557,27 +513,26 @@ mod tests {
         decode_bytes(&enc, &mut dec).unwrap();
         assert_eq!(dec, st);
 
-        // Synthetic GGUF v3 file with one Q4_K tensor (144B blocks)
         let mut gguf = Vec::new();
         gguf.extend_from_slice(b"GGUF");
-        gguf.extend_from_slice(&3u32.to_le_bytes()); // v3
-        gguf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
-        gguf.extend_from_slice(&0u64.to_le_bytes()); // 0 kv
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&1u64.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
         let tname = b"blk.0.attn_q.weight";
         gguf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
         gguf.extend_from_slice(tname);
-        gguf.extend_from_slice(&1u32.to_le_bytes()); // 1 dim
-        gguf.extend_from_slice(&(256u64 * 16).to_le_bytes()); // 16 Q4_K blocks
-        gguf.extend_from_slice(&12u32.to_le_bytes()); // GGML_TYPE_Q4_K
-        gguf.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        gguf.extend_from_slice(&1u32.to_le_bytes());
+        gguf.extend_from_slice(&(256u64 * 16).to_le_bytes());
+        gguf.extend_from_slice(&12u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes());
         while gguf.len() % 32 != 0 {
             gguf.push(0);
         }
         for b in 0..16u16 {
-            gguf.extend_from_slice(&(0x3C00u16 + b).to_le_bytes()); // d
-            gguf.extend_from_slice(&(0x3800u16 + b).to_le_bytes()); // dmin
-            gguf.extend_from_slice(&[b as u8; 12]); // scales
-            gguf.extend_from_slice(&[(b * 7) as u8; 128]); // qs
+            gguf.extend_from_slice(&(0x3C00u16 + b).to_le_bytes());
+            gguf.extend_from_slice(&(0x3800u16 + b).to_le_bytes());
+            gguf.extend_from_slice(&[b as u8; 12]);
+            gguf.extend_from_slice(&[(b * 7) as u8; 128]);
         }
         let mut enc_g = Vec::new();
         encode_bytes(&gguf, AmxfOptions::with_mode(AmxfMode::Auto), &mut enc_g).unwrap();
@@ -588,14 +543,13 @@ mod tests {
 
     #[test]
     fn ar_coff_arm64_and_x86_pdb_sqlite_dds_ofb_zip_roundtrip() {
-        // 1. `ar` archive with one ARM64 COFF object containing executable `.text`
         let mut coff = vec![0u8; 20 + 40 + 256];
-        coff[0..2].copy_from_slice(&0xAA64u16.to_le_bytes()); // ARM64
-        coff[2..4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        coff[0..2].copy_from_slice(&0xAA64u16.to_le_bytes());
+        coff[2..4].copy_from_slice(&1u16.to_le_bytes());
         coff[20..25].copy_from_slice(b".text");
-        coff[20 + 16..20 + 20].copy_from_slice(&256u32.to_le_bytes()); // SizeOfRawData
-        coff[20 + 20..20 + 24].copy_from_slice(&60u32.to_le_bytes()); // PointerToRawData
-        coff[20 + 36..20 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CNT_CODE | MEM_EXECUTE
+        coff[20 + 16..20 + 20].copy_from_slice(&256u32.to_le_bytes());
+        coff[20 + 20..20 + 24].copy_from_slice(&60u32.to_le_bytes());
+        coff[20 + 36..20 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
         for i in 0..64u32 {
             let bl = 0x9400_0000 | ((0x400u32.wrapping_sub(i * 4) >> 2) & 0x03FF_FFFF);
             coff[60 + (i as usize) * 4..60 + (i as usize) * 4 + 4]
@@ -611,22 +565,19 @@ mod tests {
         decode_bytes(&enc, &mut dec).unwrap();
         assert_eq!(dec, ar);
 
-        // 2. SQLite 3 synthetic 4-page database (4096B pages)
         let mut db = vec![0u8; 4096 * 4];
         db[0..16].copy_from_slice(b"SQLite format 3\0");
         db[16..18].copy_from_slice(&4096u16.to_be_bytes());
-        db[100] = 0x0d; // leaf table
-        db[4096] = 0x0a; // leaf index
-        db[4096 * 2] = 0x0d; // leaf table
+        db[100] = 0x0d;
+        db[4096] = 0x0a;
+        db[4096 * 2] = 0x0d;
         db[4096 * 2 + 50] = 0x77;
-        // page 3 all zeros
         let mut enc_db = Vec::new();
         encode_bytes(&db, AmxfOptions::with_mode(AmxfMode::Auto), &mut enc_db).unwrap();
         let mut dec_db = Vec::new();
         decode_bytes(&enc_db, &mut dec_db).unwrap();
         assert_eq!(dec_db, db);
 
-        // 3. DDS DXT5 (BC3) texture
         let mut dds = vec![0u8; 128 + 16 * 128];
         dds[0..4].copy_from_slice(b"DDS ");
         dds[84..88].copy_from_slice(b"DXT5");
@@ -641,7 +592,6 @@ mod tests {
         decode_bytes(&enc_dds, &mut dec_dds).unwrap();
         assert_eq!(dec_dds, dds);
 
-        // 4. OFL2 structured binary event log
         let mut ofb = Vec::new();
         ofb.extend_from_slice(b"OFL2\x02\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
         for i in 0..500u64 {

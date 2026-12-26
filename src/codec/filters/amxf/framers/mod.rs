@@ -1,8 +1,3 @@
-//! Format-aware `AMXF` encoder framers across all 6 file families.
-//!
-//! Only compiled when the `filters-encode` feature is enabled; decoders and SFX
-//! stubs never pull in any format parsing code.
-
 pub mod code;
 pub mod containers;
 pub mod gpu;
@@ -15,7 +10,6 @@ use crate::codec::filters::amxf::wire::OpId;
 use crate::codec::filters::amxf::{AmxfMode, AmxfOptions};
 use crate::error::Result;
 
-/// One encoded segment produced by a format framer, ready to serialize into an `AMXF` chunk.
 #[derive(Debug, Clone)]
 pub struct SegmentOut {
     pub op: OpId,
@@ -35,7 +29,6 @@ impl SegmentOut {
     }
 }
 
-/// Dispatch an input buffer through the requested [`AmxfMode`].
 pub fn frame_buffer(data: &[u8], opts: AmxfOptions) -> Result<Vec<SegmentOut>> {
     if data.is_empty() {
         return Ok(Vec::new());
@@ -90,7 +83,6 @@ pub fn frame_buffer(data: &[u8], opts: AmxfOptions) -> Result<Vec<SegmentOut>> {
     }
 }
 
-/// Content-sniffing auto-dispatcher (with recursion depth cap for nested containers).
 pub(crate) fn frame_auto_inner(
     data: &[u8],
     canonical: bool,
@@ -128,7 +120,6 @@ pub(crate) fn frame_auto_inner(
     if records::looks_like_ofl2(data) {
         return records::frame_records(data, None, chunk_limit);
     }
-    // Try fixed-stride record detection only if it clearly improves entropy
     let rec_segs = records::frame_records(data, None, chunk_limit)?;
     if rec_segs.iter().any(|s| s.op != OpId::Raw) {
         return Ok(rec_segs);

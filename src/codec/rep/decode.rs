@@ -19,10 +19,9 @@ fn read_i32_le_from(buf: &[u8], pos: &mut usize) -> Result<i32> {
 }
 
 pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u64> {
-    // The actual block_size is stored in the first 4 bytes of the stream.
     let block_size = match try_read_u32_le(input)? {
         Some(v) => v as usize,
-        None => return Ok(0), // empty stream
+        None => return Ok(0),
     };
     if block_size == 0 {
         return Ok(0);
@@ -34,7 +33,6 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
     let mut match_buf = Vec::with_capacity(65536);
 
     loop {
-        // Read compressed-block size (0 == EOF).
         let compr_size = match try_read_u32_le(input)? {
             Some(v) => v as usize,
             None => break,
@@ -72,7 +70,6 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
         for i in 0..=num {
             let datalen = datalens[i] as usize;
 
-            // Literal bytes — bulk copy into output and ring buffer.
             if cur + datalen > blk.len() {
                 return Err(codec_err("REP literal data overruns block"));
             }
@@ -98,7 +95,6 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
                 break;
             }
 
-            // LZ match: copy from ring buffer in fast batched slices.
             let offset = offsets[i] as usize;
             let mut match_len = lens[i] as usize;
 
@@ -119,12 +115,10 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
                 let chunk = match_len.min(65536);
                 let mut todo = chunk;
                 while todo > 0 {
-                    // Non-overlapping fast copy when distance >= remaining contiguous span
                     let max_src = block_size - src;
                     let max_dst = block_size - write_pos;
                     let step = todo.min(max_src).min(max_dst);
                     if offset >= step {
-                        // Safe non-overlapping slice copy!
                         let start_len = match_buf.len();
                         match_buf.extend_from_slice(&ring[src..src + step]);
                         ring[write_pos..write_pos + step]
@@ -139,7 +133,6 @@ pub fn rep_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u6
                         }
                         todo -= step;
                     } else {
-                        // Overlapping match (offset < step): byte-by-byte into match_buf
                         let b = ring[src];
                         match_buf.push(b);
                         ring[write_pos] = b;

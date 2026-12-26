@@ -1,15 +1,6 @@
 use crate::codec::filters::Filter;
 use crate::error::{ArcError, Result};
 
-/// Byte-split + Bayer horizontal delta-2 filter for camera RAW sensor data.
-///
-/// Encode: deinterleave high/low bytes of each 16-bit pixel, then subtract
-/// the pixel two positions back (same Bayer color channel) within each half.
-/// Decode: undo delta, then re-interleave.
-///
-/// Requires even-length input (whole 16-bit pixels). Fails fast on odd length,
-/// since that indicates misaligned or non-RAW data where this filter has no
-/// business being applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawBayerOptions;
 
@@ -43,15 +34,13 @@ impl Filter for RawBayerFilter {
         let npix = n / 2;
         output.reserve(n);
 
-        // Byte-split: high bytes [0..npix), low bytes [npix..n)
         let mut hi = vec![0u8; npix];
         let mut lo = vec![0u8; npix];
         for i in 0..npix {
-            hi[i] = input[i * 2 + 1]; // big-end byte of LE u16
+            hi[i] = input[i * 2 + 1];
             lo[i] = input[i * 2];
         }
 
-        // Delta-2 (Bayer-aware: same color channel skip) within each half
         bayer_delta_encode(&mut hi);
         bayer_delta_encode(&mut lo);
 
@@ -84,11 +73,7 @@ impl Filter for RawBayerFilter {
     }
 }
 
-/// In-place horizontal delta with skip-2 (same Bayer color channel).
-/// Positions 0 and 1 are kept as-is (first pixel of each channel).
 fn bayer_delta_encode(data: &mut [u8]) {
-    // Walk backwards so we don't corrupt values we still need.
-    // Skip positions 0 and 1 — they have no predecessor in their channel.
     for i in (2..data.len()).rev() {
         data[i] = data[i].wrapping_sub(data[i - 2]);
     }

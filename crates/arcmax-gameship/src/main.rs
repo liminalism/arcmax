@@ -1,6 +1,3 @@
-//! `arcmax-ship` — CLI for lossy game-ship `.glb` cooking, `AMXG` GPU-ready
-//! package creation, inspection, and head-to-head benchmarking vs. LZMA2.
-
 use std::fs::File;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -371,7 +368,6 @@ fn cmd_bench(args: &[String]) -> Result<()> {
         );
     }
 
-    // AMXG Cooked Package benchmark
     let tmp_pkg = std::env::temp_dir().join(format!("arcmax_ship_bench_{}.arc", std::process::id()));
     for (label, ship_opts, method_s) in [
         ("AMXG balanced + zstd:22", GlbShipPreset::Balanced.options(), "zstd:22"),

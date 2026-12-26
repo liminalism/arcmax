@@ -1,18 +1,3 @@
-//! Pure-Rust, 100% bit-exact baseline JPEG (`SOF0`) Huffman <-> DCT band-plane transcoder.
-//!
-//! Baseline JPEGs interleave static Huffman-coded DC/AC symbols with unaligned
-//! sign/magnitude extra bits, which prevents LZMA2/Zstd from exploiting strong
-//! cross-block correlations across DCT frequency bands.
-//!
-//! This module strips the static Huffman layer into byte-aligned per-component
-//! DC symbol streams, per-zigzag-position AC `(run, size)` planes, and an
-//! isolated extra-bits tail, while recording exact restart/EOF padding bits.
-//! On decode, the JPEG's own `DHT` tables are replayed to reconstruct the
-//! **bit-for-bit identical** original JPEG bytes.
-//!
-//! Progressive (`SOF2`), arithmetic, multi-scan, or non-standard JPEGs return
-//! `None` on encode and fall back cleanly to raw `REGION_IMAGE`.
-
 use crate::codec::filters::glb::wire::{glb_err, read_slice, read_u8, read_varint, write_varint};
 use crate::error::Result;
 
@@ -20,7 +5,6 @@ const JLO_MAGIC: &[u8; 4] = b"JLO1";
 
 #[derive(Clone)]
 struct HuffDecodeTable {
-    /// Fast 16-bit lookup: `min_code[len]`, `max_code[len]`, `val_ptr[len]` (len 1..=16)
     min_code: [i32; 17],
     max_code: [i32; 17],
     val_ptr: [usize; 17],
@@ -136,10 +120,9 @@ fn parse_baseline_headers(raw: &[u8]) -> Option<ParsedHeaders> {
         let marker = raw[pos];
         pos += 1;
 
-        // Standalone markers with no payload
         if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
             if marker == 0xD9 {
-                return None; // EOI before SOS
+                return None;
             }
             continue;
         }
@@ -155,7 +138,6 @@ fn parse_baseline_headers(raw: &[u8]) -> Option<ParsedHeaders> {
         pos += seg_len;
 
         match marker {
-            // Baseline DCT (SOF0) only
             0xC0 => {
                 if saw_sof0 || seg.len() < 6 {
                     return None;
@@ -182,9 +164,7 @@ fn parse_baseline_headers(raw: &[u8]) -> Option<ParsedHeaders> {
                 }
                 saw_sof0 = true;
             }
-            // Reject progressive, arithmetic, lossless, hierarchical SOF markers
             0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
-            // Define Huffman Table (DHT)
             0xC4 => {
                 let mut p = 0usize;
                 while p < seg.len() {
@@ -215,14 +195,12 @@ fn parse_baseline_headers(raw: &[u8]) -> Option<ParsedHeaders> {
                     p += 17 + total;
                 }
             }
-            // Define Restart Interval (DRI)
             0xDD => {
                 if seg.len() != 2 {
                     return None;
                 }
                 restart_interval = u16::from_be_bytes([seg[0], seg[1]]);
             }
-            // Start of Scan (SOS)
             0xDA => {
                 if !saw_sof0 || seg.len() < 4 {
                     return None;
@@ -306,7 +284,6 @@ impl<'a> JpegBitReader<'a> {
                     self.bit_buf = (self.bit_buf << 8) | 0xFF;
                     self.bits_left += 8;
                 } else {
-                    // Stop before any real marker (RST or EOI)
                     break;
                 }
             } else {
@@ -360,11 +337,8 @@ impl<'a> JpegBitReader<'a> {
         None
     }
 
-    /// Consume any remaining buffered bits (< 8) at byte alignment and return
-    /// `(pad_bit_count, pad_bits_value)` for bit-exact reconstruction.
     fn consume_pad_bits(&mut self) -> Option<(u8, u8)> {
         if self.bits_left >= 8 {
-            // Rewind whole bytes that were pre-fetched past the scan boundary!
             let extra_bytes = (self.bits_left / 8) as usize;
             let mut rewound = 0usize;
             while rewound < extra_bytes {
@@ -394,8 +368,6 @@ impl<'a> JpegBitReader<'a> {
         Some((count, val))
     }
 
-    /// Expect and consume a restart marker `0xFF 0xD0..=0xD7` (with optional `0xFF` fill bytes).
-    /// Returns the number of `0xFF` prefix bytes so even non-standard multi-FF padding is exact.
     fn consume_rst_marker(&mut self, expected_rst: u8) -> Option<u8> {
         let mut ff_count = 0u8;
         while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
@@ -535,11 +507,6 @@ impl<'a> RawBitReader<'a> {
     }
 }
 
-/// Attempt to transcode a baseline JPEG into a **100% bit-exact** DCT-plane payload
-/// optimized for downstream LZMA2/Zstd compression.
-///
-/// Returns `None` if the input is not a supported baseline single-scan JPEG or
-/// fails the built-in bit-exact round-trip verification.
 pub fn encode_jpeg_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() < 512 {
         return None;
@@ -559,13 +526,11 @@ pub fn encode_jpeg_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     let mut dc_planes: Vec<Vec<u8>> = (0..ncomp)
         .map(|_| Vec::with_capacity(total_mcus))
         .collect();
-    // 63 AC band planes indexed by coefficient position `k - 1` (0..63), separated by component.
     let mut ac_planes: Vec<Vec<u8>> = (0..(ncomp * 63))
         .map(|_| Vec::new())
         .collect();
     let mut dc_extra = RawBitWriter::new(raw.len() / 6);
     let mut ac_extra = RawBitWriter::new(raw.len() / 2);
-    // Restart pad & FF-count metadata: (pad_count << 4 | pad_val, ff_count)
     let mut rst_meta: Vec<u8> = Vec::new();
 
     let mut br = JpegBitReader::new(raw, hdr.scan_data_start);
@@ -603,7 +568,6 @@ pub fn encode_jpeg_lossless(raw: &[u8]) -> Option<Vec<u8>> {
                     let rs = br.decode_huff(ac_tbl)?;
                     ac_planes[ac_base + (k - 1)].push(rs);
                     if rs == 0x00 {
-                        // EOB
                         break;
                     }
                     let run = (rs >> 4) as usize;
@@ -652,23 +616,19 @@ pub fn encode_jpeg_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     write_varint(&mut payload, rst_meta.len() as u64);
     payload.extend_from_slice(&rst_meta);
 
-    // DC symbol planes (1 per component)
     for plane in &dc_planes {
         write_varint(&mut payload, plane.len() as u64);
         payload.extend_from_slice(plane);
     }
-    // AC symbol planes grouped by frequency band across components
     for plane in &ac_planes {
         write_varint(&mut payload, plane.len() as u64);
         payload.extend_from_slice(plane);
     }
-    // High-entropy extra-bits streams at the tail
     write_varint(&mut payload, dc_extra_bytes.len() as u64);
     payload.extend_from_slice(&dc_extra_bytes);
     write_varint(&mut payload, ac_extra_bytes.len() as u64);
     payload.extend_from_slice(&ac_extra_bytes);
 
-    // Self-verify bit-exactness before committing to REGION_JPEG_LOSSLESS!
     let mut check = Vec::with_capacity(raw.len());
     if decode_jpeg_lossless(&payload, &mut check).is_err() || check != raw {
         return None;
@@ -677,8 +637,6 @@ pub fn encode_jpeg_lossless(raw: &[u8]) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-/// Reconstruct the **bit-for-bit identical** original baseline JPEG from a
-/// `JLO1` payload produced by [`encode_jpeg_lossless`].
 pub fn decode_jpeg_lossless(payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut pos = 0usize;
     let magic = read_slice(payload, &mut pos, 4)?;

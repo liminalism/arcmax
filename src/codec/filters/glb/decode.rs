@@ -1,9 +1,3 @@
-//! Pure-Rust GLB filter decoder.
-//!
-//! Intentionally compact (~380 LOC), zero-dependency, and requires no JSON
-//! parser — compiled into both the full `arcmax` library and the minimal
-//! `arcmax-sfx` self-extractor stub.
-
 use crate::codec::filters::glb::jpeg_lossless::decode_jpeg_lossless;
 use crate::codec::filters::glb::png_lossless::decode_png_lossless;
 use crate::codec::filters::glb::wire::*;
@@ -56,8 +50,6 @@ struct TranscodedImgDesc {
     payload_len: usize,
 }
 
-/// Decode a `GLBF`-framed stream back into the exact original bytes (or
-/// canonicalized `.glb` bytes when encoded with `glb:reorder`).
 pub fn decode_stream(input: &[u8], output: &mut Vec<u8>) -> Result<()> {
     let mut pos = 0usize;
     let magic = read_slice(input, &mut pos, 4)?;
@@ -105,7 +97,6 @@ fn decode_one_glb(
 ) -> Result<()> {
     let mut pos = 0usize;
 
-    // 1. Container shell
     let glb_version = read_u32_le(payload, &mut pos)?;
     let json_len = read_varint(payload, &mut pos)? as usize;
     let json_bytes = read_slice(payload, &mut pos, json_len)?;
@@ -122,7 +113,6 @@ fn decode_one_glb(
     let extra_len = read_varint(payload, &mut pos)? as usize;
     let extra_chunks = read_slice(payload, &mut pos, extra_len)?;
 
-    // 2. Region descriptors
     let num_regions = read_varint(payload, &mut pos)? as usize;
     if num_regions > MAX_REGIONS {
         return Err(glb_err(format!("region count {num_regions} exceeds cap")));
@@ -271,7 +261,6 @@ fn decode_one_glb(
 
     let mut bin_buf = vec![0u8; bin_chunk_len];
 
-    // Section A: Decode canonical indices for all primitives.
     let mut prim_canon_idxs: Vec<Vec<u32>> = Vec::with_capacity(prims.len());
     for prim in &prims {
         let codes_len = read_varint(payload, &mut pos)? as usize;
@@ -286,7 +275,6 @@ fn decode_one_glb(
         prim_canon_idxs.push(canon);
     }
 
-    // Section B: Decode vertex permutations for all primitives.
     let mut prim_perms: Vec<Option<Vec<u32>>> = Vec::with_capacity(prims.len());
     for prim in &prims {
         match prim.perm_mode {
@@ -310,7 +298,6 @@ fn decode_one_glb(
         }
     }
 
-    // Write decoded indices into bin_buf (scattering via perm if present).
     for (p_idx, prim) in prims.iter().enumerate() {
         let canon = &prim_canon_idxs[p_idx];
         let perm = prim_perms[p_idx].as_deref();
@@ -337,7 +324,6 @@ fn decode_one_glb(
         }
     }
 
-    // Section C: Decode primitive attributes.
     for (p_idx, prim) in prims.iter().enumerate() {
         let canon_idxs = &prim_canon_idxs[p_idx];
         let perm = prim_perms[p_idx].as_deref();
@@ -407,7 +393,6 @@ fn decode_one_glb(
                 other => return Err(glb_err(format!("unknown attr mode {other}"))),
             }
 
-            // Capture canonical POSITION if needed by a subsequent FACE_NORMAL attribute.
             if attr.is_position && attr.comp_type == COMP_F32 && attr.num_comps == 3 {
                 let mut pc = Vec::with_capacity(prim.nverts);
                 if attr.order_canon {
@@ -441,7 +426,6 @@ fn decode_one_glb(
                 pos_canon = Some(pc);
             }
 
-            // Scatter into bin_buf.
             let dst = &mut bin_buf[attr.bin_offset..attr.bin_offset + attr.bin_len];
             if attr.order_canon {
                 if let Some(p) = perm {
@@ -459,7 +443,6 @@ fn decode_one_glb(
         }
     }
 
-    // Section D: Standalone structured BVs.
     for sa in &standalones {
         let dst = &mut bin_buf[sa.bin_offset..sa.bin_offset + sa.bin_len];
         let count = sa.bin_len / sa.elem_bytes;
@@ -481,13 +464,11 @@ fn decode_one_glb(
         }
     }
 
-    // Section E: Raw gaps / unclaimed spans.
     for r in &raws {
         let raw = read_slice(payload, &mut pos, r.bin_len)?;
         bin_buf[r.bin_offset..r.bin_offset + r.bin_len].copy_from_slice(raw);
     }
 
-    // Section F1: Transcoded lossless JPEG & PNG payloads.
     for jp in &jpegs {
         let jlo = read_slice(payload, &mut pos, jp.payload_len)?;
         let mut restored = Vec::with_capacity(jp.bin_len);
@@ -515,7 +496,6 @@ fn decode_one_glb(
         bin_buf[pn.bin_offset..pn.bin_offset + pn.bin_len].copy_from_slice(&restored);
     }
 
-    // Section F2: Untouched image blobs (placed last).
     for im in &images {
         let raw = read_slice(payload, &mut pos, im.bin_len)?;
         bin_buf[im.bin_offset..im.bin_offset + im.bin_len].copy_from_slice(raw);
@@ -528,7 +508,6 @@ fn decode_one_glb(
         )));
     }
 
-    // Reconstruct exact GLB container.
     let total_len = 12
         + 8
         + json_bytes.len()
@@ -570,8 +549,6 @@ fn check_bounds(offset: usize, len: usize, limit: usize) -> Result<()> {
     }
     Ok(())
 }
-
-// ── Index FIFO Decoder ────────────────────────────────────────────────────────
 
 fn decode_indices_fifo(
     codes: &[u8],
@@ -802,8 +779,6 @@ fn decode_indices_fifo64(
     }
     Ok(out)
 }
-
-// ── Attribute Decoders ────────────────────────────────────────────────────────
 
 fn decode_delta_planes(
     payload: &[u8],
