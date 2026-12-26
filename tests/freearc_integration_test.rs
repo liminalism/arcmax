@@ -280,6 +280,17 @@ fn mm_and_tta_parse_plan_and_roundtrip() {
     assert_eq!(Method::from_str(&mm.to_string()).unwrap(), mm);
     assert!(planner::plan(&mm).iter().all(|s| s.is_supported()));
 
+    for (short, long) in [
+        ("mm:d3:2*16", "mm:m3:c2:w16"),
+        ("mm:1*32f:s", "mm:c1:w32:f:s"),
+        ("tta:m1:2*24:o44", "tta:1:c2:w24:o44"),
+    ] {
+        assert_eq!(Method::from_str(short).unwrap(), Method::from_str(long).unwrap());
+    }
+    for bad in ["mm:x", "mm:300*8", "mm:r2", "tta:m4", "tta:c"] {
+        assert!(Method::from_str(bad).is_err(), "{bad}");
+    }
+
     let mm_default = Method::from_str("mm").unwrap();
     let ramp: Vec<u8> = (0..4096).map(|i| ((i / 2) & 0xFF) as u8).collect();
     let mut mm_pipe = CodecPipeline::new(mm_default);

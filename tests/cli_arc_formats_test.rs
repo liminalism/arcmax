@@ -224,3 +224,29 @@ fn cli_creates_and_roundtrips_freearc_format() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_reports_a_failed_freearc_stage_and_exits() {
+    let root = temp_dir("failed_stage");
+    let src = root.join("a.txt");
+    fs::write(&src, b"payload").unwrap();
+    let mut child = Command::new(arcmax_bin())
+        .args(["create", root.join("a.arc").to_str().unwrap(), src.to_str().unwrap()])
+        .args(["--format", "freearc", "--method", "tor:77"])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("create hung after a failed stage");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let _ = fs::remove_dir_all(&root);
+}

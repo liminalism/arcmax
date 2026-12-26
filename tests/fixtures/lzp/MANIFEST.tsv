@@ -1,0 +1,35 @@
+file	input	method string / native method	origin
+arcexe.flags.default.lzp	flags.in	lzp:19kb:64:h15	asked lzp
+arcexe.flags.m32h10.lzp	flags.in	lzp:19kb:32:h10	asked lzp:32:h10
+arcexe.flags.m5h8.lzp	flags.in	lzp:19kb:5:h8	asked lzp:5:h8
+arcexe.flags.barrier.lzp	flags.in	lzp:19kb:64:h12:d4kb:s8	asked lzp:64:h12:d4kb:s8
+arcexe.flags.b16k.lzp	flags.in	lzp:16kb:16:h12	asked lzp:16kb:16:h12
+arcexe.flags.pct50.lzp	flags.in	lzp:19kb:50%:20:h12	asked lzp:20:h12:50%
+arcexe.runs.default.lzp	runs.in	lzp:43kb:64:h16	asked lzp
+arcexe.runs.m32h10.lzp	runs.in	lzp:43kb:32:h10	asked lzp:32:h10
+arcexe.runs.m5h8.lzp	runs.in	lzp:43kb:5:h8	asked lzp:5:h8
+arcexe.runs.barrier.lzp	runs.in	lzp:43kb:64:h12:d4kb:s8	asked lzp:64:h12:d4kb:s8
+arcexe.runs.b16k.lzp	runs.in	lzp:16kb:16:h12	asked lzp:16kb:16:h12
+arcexe.runs.pct50.lzp	runs.in	lzp:43kb:50%:20:h12	asked lzp:20:h12:50%
+arcexe.random.default.lzp	random.in	lzp:21kb:64:h15	asked lzp
+arcexe.random.b16k.lzp	random.in	lzp:16kb:16:h12	asked lzp:16kb:16:h12
+arcexe.tiny1.m4h8.lzp	tiny1.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny11.m4h8.lzp	tiny11.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny12.m4h8.lzp	tiny12.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny31.m4h8.lzp	tiny31.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny32.m4h8.lzp	tiny32.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny33.m4h8.lzp	tiny33.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcexe.tiny64.m4h8.lzp	tiny64.in	lzp:1kb:4:h8	asked lzp:4:h8
+arcmax.tiny31.m4h8.lzp	tiny31.in	lzp:1kb:4:h8	arcmax encoder, FreeArc format
+arcmax.tiny64.m4h8.lzp	tiny64.in	lzp:1kb:4:h8	arcmax encoder, FreeArc format
+native.runs.default.lzp	runs.in	lzp:m32:h18	arcmax encoder, native format
+native.empty.default.lzp	empty.in	lzp:m32:h18	arcmax encoder, native format
+native.tiny1.default.lzp	tiny1.in	lzp:m32:h18	arcmax encoder, native format
+native.tiny3.default.lzp	tiny3.in	lzp:m32:h18	arcmax encoder, native format
+native.tiny4.default.lzp	tiny4.in	lzp:m32:h18	arcmax encoder, native format
+native.tiny11.default.lzp	tiny11.in	lzp:m32:h18	arcmax encoder, native format
+native.tiny64.default.lzp	tiny64.in	lzp:m32:h18	arcmax encoder, native format
+native.flags.m3h8.lzp	flags.in	lzp:m3:h8	arcmax encoder, native format
+native.flags.m8h12.lzp	flags.in	lzp:m8:h12	arcmax encoder, native format
+native.runs.m3h8.lzp	runs.in	lzp:m3:h8	arcmax encoder, native format
+native.runs.m8h12.lzp	runs.in	lzp:m8:h12	arcmax encoder, native format

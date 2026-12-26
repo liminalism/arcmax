@@ -1,153 +1,230 @@
 use std::io::{Read, Write};
 
-use crate::error::{ArcError, Result};
+use crate::codec::traits::CodecReport;
+use crate::error::Result;
 
-const USE_DICT2: u8 = 1;
+use super::{fill, invalid, read_block, CHUNK, MAX_PLAIN};
 
-fn codec_err(msg: impl Into<String>) -> ArcError {
-    ArcError::Codec {
-        codec: "dict",
-        message: msg.into(),
-    }
-}
-
-/// Decode a single DictEncode block (mirrors `DictDecode()` in dict.cpp).
-fn dict_decode_block(data: &[u8], output: &mut Vec<u8>) -> Result<()> {
-    let mut pos = 0usize;
-
-    let gb = |pos: &mut usize| -> Result<u8> {
-        if *pos >= data.len() {
-            return Err(codec_err("unexpected EOF in dict block"));
-        }
-        let b = data[*pos];
-        *pos += 1;
-        Ok(b)
-    };
-
-    let mut dict1_len = [0u8; 256];
-    for i in 0..256 {
-        dict1_len[i] = gb(&mut pos)?;
-    }
-
-    let mut dict2_prefix_len = vec![[0u8; 256]; 256];
-    for i in 0..256usize {
-        if dict1_len[i] == USE_DICT2 {
-            for j in 0..256usize {
-                dict2_prefix_len[i][j] = gb(&mut pos)?;
-            }
-        }
-    }
-
-    let mut dict1_word: Vec<Vec<u8>> = vec![vec![]; 256];
-    for i in 0..256usize {
-        if dict1_len[i] != USE_DICT2 {
-            let len = dict1_len[i] as usize;
-            let mut word = vec![0u8; len];
-            for k in 0..len {
-                word[k] = gb(&mut pos)?;
-            }
-            dict1_word[i] = word;
-        }
-    }
-
-    let word_sep = gb(&mut pos)?;
-
-    let mut dict2_word: Vec<Vec<Vec<u8>>> = vec![vec![vec![]; 256]; 256];
-    let mut prev: Option<Vec<u8>> = None;
-    for i in 0..256usize {
-        if dict1_len[i] == USE_DICT2 {
-            for j in 0..256usize {
-                let prefix_len = dict2_prefix_len[i][j] as usize;
-                let mut word: Vec<u8> = Vec::new();
-
-                if prefix_len > 0 {
-                    let pw = prev.as_ref().ok_or_else(|| {
-                        codec_err("dict2: prefix copy from non-existent previous word")
-                    })?;
-                    let copy_len = prefix_len.min(pw.len());
-                    word.extend_from_slice(&pw[..copy_len]);
-                }
-
-                loop {
-                    let c = gb(&mut pos)?;
-                    if c == word_sep {
-                        break;
-                    }
-                    word.push(c);
-                }
-
-                prev = Some(word.clone());
-                dict2_word[i][j] = word;
-            }
-        }
-    }
-
-    let prefix = gb(&mut pos)? as usize;
-    dict1_len[prefix] = USE_DICT2;
-    for j in 0..256usize {
-        dict2_word[prefix][j] = vec![j as u8];
-    }
-
-    while pos < data.len() {
-        let c = data[pos] as usize;
-        pos += 1;
-        match dict1_len[c] {
-            0 => output.push(c as u8),
-            USE_DICT2 => {
-                if pos >= data.len() {
-                    return Err(codec_err("unexpected EOF reading 2-byte code"));
-                }
-                let c2 = data[pos] as usize;
-                pos += 1;
-                output.extend_from_slice(&dict2_word[c][c2]);
-            }
-            _ => {
-                output.extend_from_slice(&dict1_word[c]);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Outer dict decompressor (mirrors `dict_decompress()` in C_Dict.cpp).
 pub fn dict_decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<u64> {
-    let mut bytes_out: u64 = 0;
-    let mut len_buf = [0u8; 4];
+    Ok(decompress(input, output)?.bytes_out)
+}
 
+pub(super) fn decompress(input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
+    let mut report = CodecReport::default();
+    let mut data = Vec::new();
+    let mut buffer = Vec::new();
+    let mut header = [0; 4];
     loop {
-        match input.read(&mut len_buf[..1])? {
+        match fill(input, &mut header)? {
             0 => break,
-            _ => {}
+            4 => (),
+            _ => return Err(invalid("truncated size")),
         }
-        if let Err(e) = input.read_exact(&mut len_buf[1..]) {
-            return Err(ArcError::Codec {
-                codec: "dict",
-                message: format!("truncated block-size header: {e}"),
-            });
+        let size = i32::from_le_bytes(header);
+        if size == 0 || size == i32::MIN {
+            return Err(invalid("invalid block size"));
         }
-        let in_size = i32::from_le_bytes(len_buf);
-
-        if in_size < 0 {
-            let n = (-in_size) as usize;
-            let mut buf = vec![0u8; n];
-            input
-                .read_exact(&mut buf)
-                .map_err(|e| codec_err(e.to_string()))?;
-            output.write_all(&buf)?;
-            bytes_out += n as u64;
+        let count = size.unsigned_abs() as usize;
+        report.bytes_in += 4 + count as u64;
+        let length = if size < 0 {
+            stored(input, output, &mut data, count)?
         } else {
-            let n = in_size as usize;
-            let mut buf = vec![0u8; n];
-            input
-                .read_exact(&mut buf)
-                .map_err(|e| codec_err(e.to_string()))?;
-            let mut decoded: Vec<u8> = Vec::new();
-            dict_decode_block(&buf, &mut decoded)?;
-            output.write_all(&decoded)?;
-            bytes_out += decoded.len() as u64;
+            read_block(input, &mut data, count)?;
+            if data.len() != count {
+                return Err(invalid("truncated coded block"));
+            }
+            let (book, body) = Book::parse(&data)?;
+            buffer.resize(CHUNK, 0);
+            book.expand(body, output, &mut buffer)?
+        };
+        report.bytes_out += length as u64;
+    }
+    Ok(report)
+}
+
+fn stored(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    data: &mut Vec<u8>,
+    count: usize,
+) -> Result<usize> {
+    if count > MAX_PLAIN {
+        return Err(invalid("stored block exceeds 256 MiB"));
+    }
+    let mut left = count;
+    while left > 0 {
+        let n = CHUNK.min(left);
+        read_block(input, data, n)?;
+        if data.len() != n {
+            return Err(invalid("truncated stored block"));
+        }
+        output.write_all(data)?;
+        left -= n;
+    }
+    Ok(count)
+}
+
+fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (head, tail) = data
+        .split_at_checked(n)
+        .ok_or_else(|| invalid("incomplete dictionary"))?;
+    *data = tail;
+    Ok(head)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Span {
+    offset: u32,
+    length: u32,
+}
+
+impl Span {
+    fn literal(byte: u32) -> Self {
+        Self {
+            offset: byte,
+            length: 1,
         }
     }
 
-    Ok(bytes_out)
+    fn lead(index: u32) -> Self {
+        Self {
+            offset: index,
+            length: 0,
+        }
+    }
+}
+
+const SHORT: usize = 8;
+
+struct Book {
+    actions: [Span; 256],
+    pairs: Vec<Span>,
+    strings: Vec<u8>,
+    max_storage: usize,
+    longest: usize,
+}
+
+impl Book {
+    fn parse(mut data: &[u8]) -> Result<(Self, &[u8])> {
+        let kinds = take(&mut data, 256)?;
+        let leads = kinds.iter().filter(|&&kind| kind == 1).count();
+        let keeps = take(&mut data, leads * 256)?;
+        if keeps.first().is_some_and(|&keep| keep != 0) {
+            return Err(invalid("first code has a prefix"));
+        }
+        let mut book = Self {
+            actions: [Span::default(); 256],
+            pairs: Vec::with_capacity(keeps.len() + 256),
+            strings: (0..=255).collect(),
+            max_storage: 256 + data.len() + keeps.len() * 255 + SHORT,
+            longest: 1,
+        };
+        let mut first = 0;
+        for (i, &kind) in kinds.iter().enumerate() {
+            book.actions[i] = match kind {
+                0 => Span::literal(i as u32),
+                1 => {
+                    first += 256;
+                    Span::lead(first - 256)
+                }
+                n => book.append(Span::default(), take(&mut data, n as usize)?)?,
+            };
+        }
+        let separator = take(&mut data, 1)?[0];
+        let mut last = Span::default();
+        for &keep in keeps {
+            let n = data
+                .iter()
+                .position(|&b| b == separator)
+                .ok_or_else(|| invalid("missing separator"))?;
+            let tail = take(&mut data, n + 1)?;
+            last.length = last.length.min(u32::from(keep));
+            last = book.append(last, &tail[..n])?;
+            book.pairs.push(last);
+        }
+        let escape = take(&mut data, 1)?[0];
+        book.actions[escape as usize] = Span::lead(book.pairs.len() as u32);
+        book.pairs.extend((0..256).map(Span::literal));
+        book.strings.extend([0; SHORT]);
+        Ok((book, data))
+    }
+
+    fn append(&mut self, prefix: Span, tail: &[u8]) -> Result<Span> {
+        let offset = self.strings.len();
+        let length = prefix.length as usize + tail.len();
+        let needed = offset + length + SHORT;
+        if needed > self.strings.capacity() {
+            let target = needed
+                .max(self.strings.capacity().saturating_mul(2))
+                .min(self.max_storage);
+            self.strings
+                .try_reserve_exact(target - offset)
+                .map_err(|_| invalid("dictionary too large"))?;
+        }
+        let start = prefix.offset as usize;
+        self.strings
+            .extend_from_within(start..start + prefix.length as usize);
+        self.strings.extend_from_slice(tail);
+        self.longest = self.longest.max(length);
+        Ok(Span {
+            offset: offset as u32,
+            length: length as u32,
+        })
+    }
+
+    #[inline]
+    fn next(&self, body: &mut &[u8]) -> Result<Span> {
+        let span = self.actions[body[0] as usize];
+        *body = &body[1..];
+        if span.length == 0 {
+            let (&c, rest) = body
+                .split_first()
+                .ok_or_else(|| invalid("incomplete code"))?;
+            *body = rest;
+            return Ok(self.pairs[span.offset as usize + c as usize]);
+        }
+        Ok(span)
+    }
+
+    fn check_size(&self, mut body: &[u8]) -> Result<()> {
+        let mut left = MAX_PLAIN;
+        while !body.is_empty() {
+            left = left
+                .checked_sub(self.next(&mut body)?.length as usize)
+                .ok_or_else(|| invalid("decoded block exceeds 256 MiB"))?;
+        }
+        Ok(())
+    }
+
+    fn expand(&self, mut body: &[u8], output: &mut dyn Write, buffer: &mut [u8]) -> Result<usize> {
+        if body.len() > MAX_PLAIN / self.longest {
+            self.check_size(body)?;
+        }
+        let mut produced = 0;
+        let mut used = 0;
+        while !body.is_empty() {
+            let span = self.next(&mut body)?;
+            let start = span.offset as usize;
+            let n = span.length as usize;
+            let width = n.max(SHORT);
+            produced += n;
+            if used + width > CHUNK {
+                output.write_all(&buffer[..used])?;
+                used = 0;
+            }
+            if n <= SHORT {
+                buffer[used..used + SHORT].copy_from_slice(&self.strings[start..start + SHORT]);
+            } else if n <= CHUNK {
+                buffer[used..used + n].copy_from_slice(&self.strings[start..start + n]);
+            } else {
+                for part in self.strings[start..start + n].chunks(CHUNK) {
+                    output.write_all(part)?;
+                }
+                continue;
+            }
+            used += n;
+        }
+        output.write_all(&buffer[..used])?;
+        Ok(produced)
+    }
 }

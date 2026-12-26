@@ -1,348 +1,408 @@
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
-use crate::codec::rep::options::RepOptions;
-use crate::error::{ArcError, Result};
+use crate::codec::traits::{CodecReport, MemoryUsage};
+use crate::error::Result;
 
-const PRIME: u32 = 153191;
-const MAX_BLOCK: usize = 8 * 1024 * 1024;
+use super::{invalid, read_block, RepOptions, BLOCK, PIECE};
 
-#[derive(Debug, Clone, Copy)]
-struct RepMatch {
-    literal_start: usize,
-    literal_len: usize,
-    offset: usize,
-    len: usize,
-}
-
-fn codec_err(msg: impl Into<String>) -> ArcError {
-    ArcError::Codec {
-        codec: "rep",
-        message: msg.into(),
-    }
-}
-
-pub(crate) fn rounddown_pow2(n: usize) -> usize {
-    if n == 0 {
-        return 1;
-    }
-    1usize << (usize::BITS - 1 - n.leading_zeros())
-}
-
-pub(crate) fn roundup_pow2(n: usize) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    if n == 1 {
-        return 1;
-    }
-    1usize << (usize::BITS - (n - 1).leading_zeros())
-}
-
-pub(crate) fn power_u32(base: u32, exp: usize) -> u32 {
-    let mut result: u32 = 1;
-    let mut b = base;
-    let mut e = exp;
-    while e > 0 {
-        if e & 1 != 0 {
-            result = result.wrapping_mul(b);
-        }
-        b = b.wrapping_mul(b);
-        e >>= 1;
-    }
-    result
-}
-
-/// Returns `(hash_size, L)` from `opts` — mirrors `CalcHashSize` in rep.cpp.
-pub(crate) fn calc_hash_params(opts: &RepOptions) -> (usize, usize) {
-    let smallest = (opts.smallest_len.min(opts.min_match_len)) as usize;
-    let l: usize = if opts.chunk_size > 0 {
-        opts.chunk_size
-    } else {
-        rounddown_pow2(smallest.saturating_sub(1)) / 2
-    }
-    .max(1);
-
-    let hash_size: usize = if opts.hash_size_log > 0 {
-        1usize << opts.hash_size_log
-    } else {
-        let numerator = roundup_pow2(opts.block_size / 3 * 2);
-        numerator / l.div_euclid(4).max(16)
-    };
-
-    (roundup_pow2(hash_size).max(1), l)
-}
-
-#[inline(always)]
-fn update_hash(hash: u32, sub: u8, add: u8, prime_power_l: u32) -> u32 {
-    hash.wrapping_mul(PRIME)
-        .wrapping_add(add as u32)
-        .wrapping_sub((sub as u32).wrapping_mul(prime_power_l))
-}
-
-fn initial_hash(buf: &[u8], start: usize, l: usize) -> u32 {
-    let mut h = 0u32;
-    for i in 0..l {
-        h = h.wrapping_mul(PRIME).wrapping_add(buf[start + i] as u32);
-    }
-    h
-}
-
-/// Mirrors `Job::process()` from rep.cpp (single-threaded version).
-/// Requires `buf` to have at least `start + 2*l` bytes available.
-pub(crate) fn max_hash_in_block(
-    buf: &[u8],
-    start: usize,
-    l: usize,
-    prime_power_l: u32,
-) -> (u32, usize) {
-    let mut hash = initial_hash(buf, start, l);
-    let mut max_hash = hash;
-    let mut max_offset = 0usize;
-
-    for i in 0..l {
-        if hash > max_hash {
-            max_hash = hash;
-            max_offset = i;
-        }
-        if i + 1 < l {
-            hash = update_hash(hash, buf[start + i], buf[start + i + l], prime_power_l);
-        }
-    }
-    (max_hash, max_offset)
-}
-
-/// Mirrors `find_match_start` in rep.cpp.
-pub(crate) fn find_match_start(
-    buf: &[u8],
-    match_pos: usize,
-    cur_pos: usize,
-    lower: usize,
-) -> usize {
-    let mut p = match_pos;
-    let mut q = cur_pos;
-    while q >= lower + 8 && p >= 8 {
-        let a = u64::from_be_bytes(buf[p - 8..p].try_into().unwrap());
-        let b = u64::from_be_bytes(buf[q - 8..q].try_into().unwrap());
-        let diff = a ^ b;
-        if diff != 0 {
-            return q - (diff.trailing_zeros() as usize >> 3);
-        }
-        p -= 8;
-        q -= 8;
-    }
-    while q > lower && p > 0 {
-        if buf[p - 1] != buf[q - 1] {
-            return q;
-        }
-        p -= 1;
-        q -= 1;
-    }
-    q
-}
-
-/// Mirrors `find_match_end` in rep.cpp.
-pub(crate) fn find_match_end(buf: &[u8], match_pos: usize, cur_pos: usize, upper: usize) -> usize {
-    let mut p = match_pos;
-    let mut q = cur_pos;
-    while q + 8 <= upper {
-        let a = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-        let b = u64::from_le_bytes(buf[q..q + 8].try_into().unwrap());
-        let diff = a ^ b;
-        if diff != 0 {
-            return q + (diff.trailing_zeros() as usize >> 3);
-        }
-        p += 8;
-        q += 8;
-    }
-    while q < upper && buf[p] == buf[q] {
-        p += 1;
-        q += 1;
-    }
-    q
-}
-
-pub(crate) fn write_u32_le(w: &mut dyn Write, v: u32) -> Result<()> {
-    w.write_all(&v.to_le_bytes()).map_err(ArcError::Io)
-}
-
-fn checked_i32(v: usize, what: &str) -> Result<i32> {
-    i32::try_from(v).map_err(|_| codec_err(format!("REP {what} exceeds i32 range: {v}")))
-}
-
-fn checked_u32(v: usize, what: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| codec_err(format!("REP {what} exceeds u32 range: {v}")))
-}
-
-fn write_rep_chunk(
-    output: &mut dyn Write,
-    buf: &[u8],
-    matches: &[RepMatch],
-    tail_start: usize,
-    tail_len: usize,
-    hdr_buf: &mut Vec<u8>,
-) -> Result<u64> {
-    let num = matches.len();
-    let literal_bytes = matches
-        .iter()
-        .map(|m| m.literal_len)
-        .sum::<usize>()
-        .saturating_add(tail_len);
-    let header_table_bytes = 4usize
-        .saturating_add(num.saturating_mul(12))
-        .saturating_add(4);
-    let compr_size = header_table_bytes.saturating_add(literal_bytes);
-
-    hdr_buf.clear();
-    hdr_buf.reserve(4 + header_table_bytes);
-    hdr_buf.extend_from_slice(&checked_u32(compr_size, "chunk size")?.to_le_bytes());
-    hdr_buf.extend_from_slice(&checked_i32(num, "match count")?.to_le_bytes());
-
-    for m in matches {
-        hdr_buf.extend_from_slice(&checked_i32(m.len, "match length")?.to_le_bytes());
-    }
-    for m in matches {
-        hdr_buf.extend_from_slice(&checked_i32(m.offset, "match offset")?.to_le_bytes());
-    }
-    for m in matches {
-        hdr_buf.extend_from_slice(&checked_i32(m.literal_len, "literal length")?.to_le_bytes());
-    }
-    hdr_buf.extend_from_slice(&checked_i32(tail_len, "literal length")?.to_le_bytes());
-    output.write_all(hdr_buf).map_err(ArcError::Io)?;
-
-    for m in matches {
-        if m.literal_len > 0 {
-            output
-                .write_all(&buf[m.literal_start..m.literal_start + m.literal_len])
-                .map_err(ArcError::Io)?;
-        }
-    }
-    if tail_len > 0 {
-        output
-            .write_all(&buf[tail_start..tail_start + tail_len])
-            .map_err(ArcError::Io)?;
-    }
-
-    Ok(4 + compr_size as u64)
-}
-
-fn encode_data_block(buf: &[u8], output: &mut dyn Write, opts: &RepOptions) -> Result<u64> {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-
-    let (base_hash_size, l) = calc_hash_params(opts);
-    if l == 0 || base_hash_size == 0 {
-        return Err(codec_err("REP hash parameters resolved to zero"));
-    }
-
-    let max_entries = roundup_pow2((buf.len() / l).saturating_mul(2).max(16));
-    let hash_size = base_hash_size.min(max_entries).max(1);
-
-    let hash_mask = hash_size - 1;
-    let prime_power_l = power_u32(PRIME, l);
-    let mut hasharr = vec![u32::MAX; hash_size];
-    let mut bytes_out = 0u64;
-
-    let min_match_len = opts.min_match_len.max(1) as usize;
-    let smallest_len = opts.smallest_len.max(1).min(opts.min_match_len.max(1)) as usize;
-    let barrier = opts.barrier.max(0) as usize;
-
-    let mut indexed_pos = 0usize;
-    let mut emitted_pos = 0usize;
-    let mut matches = Vec::new();
-    let mut hdr_buf = Vec::new();
-
-    while emitted_pos < buf.len() {
-        let flush_end = (emitted_pos + MAX_BLOCK).min(buf.len());
-        matches.clear();
-
-        while indexed_pos + (2 * l) <= buf.len() && indexed_pos + l < flush_end {
-            let (hash, best_offset) = max_hash_in_block(buf, indexed_pos, l, prime_power_l);
-            let i = indexed_pos + best_offset;
-            let slot = (hash as usize) & hash_mask;
-
-            if i >= emitted_pos {
-                let raw_pos = hasharr[slot];
-                if raw_pos != u32::MAX {
-                    let match_pos = raw_pos as usize;
-                    if match_pos < i {
-                        let offset = i - match_pos;
-                        if offset <= opts.block_size {
-                            let lower = emitted_pos.max(offset);
-                            let upper = flush_end.min(buf.len());
-                            let start = find_match_start(buf, match_pos, i, lower);
-                            let end = find_match_end(buf, match_pos, i, upper);
-                            let threshold = if offset < barrier {
-                                min_match_len
-                            } else {
-                                smallest_len
-                            };
-
-                            if end - start >= threshold {
-                                matches.push(RepMatch {
-                                    literal_start: emitted_pos,
-                                    literal_len: start - emitted_pos,
-                                    offset,
-                                    len: end - start,
-                                });
-                                emitted_pos = end;
-                            }
-                        }
-                    }
-                }
-            }
-
-            hasharr[slot] = i as u32;
-            indexed_pos += l;
-        }
-
-        let tail_start = emitted_pos;
-        let tail_len = flush_end - emitted_pos;
-        bytes_out += write_rep_chunk(output, buf, &matches, tail_start, tail_len, &mut hdr_buf)?;
-        emitted_pos = flush_end;
-    }
-
-    Ok(bytes_out)
-}
+const READ_AHEAD: usize = 8192;
 
 pub fn rep_compress(
     input: &mut dyn Read,
     output: &mut dyn Write,
     opts: &RepOptions,
 ) -> Result<u64> {
-    if opts.block_size == 0 {
-        return Err(codec_err("REP block size must be non-zero"));
+    Ok(compress(input, output, opts)?.bytes_out)
+}
+
+pub(super) fn compress(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    opts: &RepOptions,
+) -> Result<CodecReport> {
+    if !(1..=i32::MAX as usize).contains(&opts.block_size) {
+        return Err(invalid("invalid window"));
     }
-    checked_u32(opts.block_size, "block size")?;
-    checked_i32(opts.block_size, "block size")?;
+    let mut input = BufReader::with_capacity(READ_AHEAD, input);
+    let mut current = Vec::new();
+    read_block(&mut input, &mut current, BLOCK)?;
+    let final_block = current.len() < BLOCK || input.fill_buf()?.is_empty();
+    let window = if final_block {
+        opts.block_size.min(
+            (current.len() + current.len() / 50)
+                .max(1)
+                .next_multiple_of(1024),
+        )
+    } else {
+        opts.block_size
+    };
+    let mut report = CodecReport {
+        bytes_in: 0,
+        bytes_out: 8,
+    };
+    let mut output = BufWriter::with_capacity(PIECE, output);
+    output.write_all(&(window as u32).to_le_bytes())?;
+    let mut index = Index::new(window, opts);
+    let mut previous = VecDeque::new();
+    let mut matches = Vec::new();
+    while !current.is_empty() {
+        let tape = Tape {
+            current: &current,
+            previous: &previous,
+        };
+        index.search(&tape, report.bytes_in as u32, &mut matches);
+        report.bytes_in += current.len() as u64;
+        report.bytes_out += write_block(&current, &matches, &mut output)?;
+        if final_block || current.len() < BLOCK {
+            break;
+        }
+        previous.push_front(current);
+        current = if previous.len() > window.div_ceil(BLOCK) {
+            previous.pop_back().unwrap()
+        } else {
+            Vec::new()
+        };
+        read_block(&mut input, &mut current, BLOCK)?;
+    }
+    output.write_all(&0u32.to_le_bytes())?;
+    output.into_inner().map_err(|e| e.into_error())?;
+    Ok(report)
+}
 
-    write_u32_le(output, opts.block_size as u32)?;
-    let mut bytes_out = 4u64;
-    let mut block: Vec<u8> = Vec::new();
-    let mut scratch = [0u8; 64 * 1024];
+struct Match {
+    literals: u32,
+    length: u32,
+    distance: u32,
+}
 
-    loop {
-        block.clear();
-        while block.len() < opts.block_size {
-            let want = (opts.block_size - block.len()).min(scratch.len());
-            let n = input.read(&mut scratch[..want])?;
-            if n == 0 {
+fn write_block<W: Write>(data: &[u8], matches: &[Match], output: &mut W) -> Result<u64> {
+    let saved: usize = matches.iter().map(|m| m.length as usize).sum();
+    let size = 8 + matches.len() * 12 + data.len() - saved;
+    output.write_all(&(size as u32).to_le_bytes())?;
+    output.write_all(&(matches.len() as u32).to_le_bytes())?;
+    for m in matches {
+        output.write_all(&m.length.to_le_bytes())?;
+    }
+    for m in matches {
+        output.write_all(&m.distance.to_le_bytes())?;
+    }
+    let mut last = saved;
+    for m in matches {
+        output.write_all(&m.literals.to_le_bytes())?;
+        last += m.literals as usize;
+    }
+    output.write_all(&((data.len() - last) as u32).to_le_bytes())?;
+    let mut at = 0;
+    for m in matches {
+        let end = at + m.literals as usize;
+        output.write_all(&data[at..end])?;
+        at = end + m.length as usize;
+    }
+    output.write_all(&data[at..])?;
+    Ok(size as u64 + 4)
+}
+
+struct Tape<'a> {
+    current: &'a [u8],
+    previous: &'a VecDeque<Vec<u8>>,
+}
+
+impl Tape<'_> {
+    fn ahead(&self, at: usize, distance: usize) -> &[u8] {
+        if at >= distance {
+            return &self.current[at - distance..];
+        }
+        let back = distance - at - 1;
+        &self.previous[back / BLOCK][BLOCK - 1 - back % BLOCK..]
+    }
+
+    fn behind(&self, end: usize, distance: usize) -> &[u8] {
+        if end > distance {
+            return &self.current[..end - distance];
+        }
+        let back = distance - end;
+        &self.previous[back / BLOCK][..BLOCK - back % BLOCK]
+    }
+
+    fn extend(&self, anchor: usize, start: usize, distance: usize) -> (usize, usize) {
+        let start = start.max(distance.saturating_sub(self.previous.len() * BLOCK));
+        let mut end = anchor;
+        while end < self.current.len() {
+            let source = self.ahead(end, distance);
+            let n = common(&self.current[end..], source);
+            end += n;
+            if n < source.len() {
                 break;
             }
-            block.extend_from_slice(&scratch[..n]);
         }
-
-        if block.is_empty() {
-            break;
+        let mut begin = anchor;
+        while begin > start && end > anchor {
+            let source = self.behind(begin, distance);
+            let n = common_suffix(&self.current[start..begin], source);
+            begin -= n;
+            if n < source.len() {
+                break;
+            }
         }
+        (begin, end)
+    }
+}
 
-        bytes_out += encode_data_block(&block, output, opts)?;
+fn common(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut pos = 0;
+    while pos + 8 <= n {
+        let diff = load(&a[pos..]) ^ load(&b[pos..]);
+        if diff != 0 {
+            return pos + (diff.trailing_zeros() / 8) as usize;
+        }
+        pos += 8;
+    }
+    while pos < n && a[pos] == b[pos] {
+        pos += 1;
+    }
+    pos
+}
 
-        if block.len() < opts.block_size {
-            break;
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut pos = 0;
+    while pos + 8 <= n {
+        let diff = load(&a[a.len() - pos - 8..]) ^ load(&b[b.len() - pos - 8..]);
+        if diff != 0 {
+            return pos + (diff.leading_zeros() / 8) as usize;
+        }
+        pos += 8;
+    }
+    while pos < n && a[a.len() - pos - 1] == b[b.len() - pos - 1] {
+        pos += 1;
+    }
+    pos
+}
+
+fn load(data: &[u8]) -> u64 {
+    u64::from_le_bytes(data[..8].try_into().unwrap())
+}
+
+struct Sampling {
+    minimum: usize,
+    distant: usize,
+    barrier: usize,
+    stride: usize,
+    probe: usize,
+    width: usize,
+}
+
+impl Sampling {
+    fn new(opts: &RepOptions, window: usize) -> Self {
+        let minimum = opts.min_match_len.max(1) as usize;
+        let barrier = opts.barrier.max(1) as usize;
+        let distant = if barrier <= window {
+            minimum.min(opts.smallest_len.max(1) as usize)
+        } else {
+            minimum
+        };
+        let stride = match distant {
+            1..=3 => 1,
+            4..=7 => 2,
+            8..=15 => 4,
+            16..=54 => 8,
+            55..=94 => 16,
+            95..=254 => 32,
+            _ => 64,
+        };
+        let width = stride;
+        let probes = ((distant + 1 - width) / stride).max(1);
+        let probe = ((probes - 1) | 1).min(63);
+        Self {
+            minimum,
+            distant,
+            barrier,
+            stride,
+            probe,
+            width,
         }
     }
 
-    write_u32_le(output, 0)?;
-    Ok(bytes_out + 4)
+    fn buckets(&self, window: usize) -> usize {
+        window
+            .div_ceil(self.stride)
+            .saturating_mul(2)
+            .min(BLOCK / 8)
+    }
+}
+
+pub(super) fn memory(opts: &RepOptions) -> MemoryUsage {
+    let window = opts.block_size.clamp(1, i32::MAX as usize);
+    let sampling = Sampling::new(opts, window);
+    let history = window.next_multiple_of(BLOCK);
+    let matches = BLOCK.div_ceil(sampling.distant).next_power_of_two() * size_of::<Match>();
+    MemoryUsage {
+        read_bytes: (BLOCK + READ_AHEAD) as u64,
+        write_bytes: PIECE as u64,
+        working_bytes: (history + sampling.buckets(window) * 8 + matches) as u64,
+    }
+}
+
+struct Index {
+    slots: Vec<[u32; 2]>,
+    window: usize,
+    sampling: Sampling,
+    distance_mask: u32,
+    position_mask: u32,
+}
+
+impl Index {
+    fn new(window: usize, opts: &RepOptions) -> Self {
+        let sampling = Sampling::new(opts, window);
+        let distance_mask = (window.next_power_of_two() - 1) as u32;
+        let position_mask = distance_mask & !((sampling.stride - 1) as u32);
+        Self {
+            slots: vec![[0; 2]; sampling.buckets(window)],
+            window,
+            sampling,
+            distance_mask,
+            position_mask,
+        }
+    }
+
+    #[inline(always)]
+    fn key(&self, bytes: &[u8]) -> (usize, u32) {
+        let word = match self.sampling.width {
+            n if n > 8 => load(bytes) ^ load(&bytes[n - 8..]).rotate_left(17),
+            8 => load(bytes),
+            4 => u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64,
+            2 => u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u64,
+            _ => bytes[0] as u64,
+        };
+        let hash = (word ^ (word >> 27)).wrapping_mul(0x9e3779b185ebca87);
+        let bucket = ((hash >> 32) * self.slots.len() as u64) >> 32;
+        (
+            bucket as usize,
+            (hash ^ (hash >> 32)) as u32 & !self.position_mask,
+        )
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, bytes: &[u8], absolute: u32) {
+        let (bucket, tag) = self.key(bytes);
+        let pair = &mut self.slots[bucket];
+        pair[1] = pair[0];
+        pair[0] = (absolute & self.position_mask) | tag;
+    }
+
+    #[inline(always)]
+    fn best(&self, tape: &Tape, base: u32, anchor: usize, start: usize) -> Option<Match> {
+        let (bucket, tag) = self.key(&tape.current[anchor..]);
+        let mut best = None;
+        let mut best_end = anchor;
+        for entry in self.slots[bucket] {
+            if entry & !self.position_mask != tag {
+                continue;
+            }
+            let absolute = base.wrapping_add(anchor as u32);
+            let delta = absolute
+                .wrapping_sub(entry & self.position_mask)
+                .wrapping_sub(1);
+            let distance = (delta & self.distance_mask) as usize + 1;
+            if distance > self.window || distance > anchor + tape.previous.len() * BLOCK {
+                continue;
+            }
+            let limit = if distance >= self.sampling.barrier {
+                self.sampling.distant
+            } else {
+                self.sampling.minimum
+            };
+            if tape.current.len() - start < limit {
+                continue;
+            }
+            let (begin, end) = tape.extend(anchor, start, distance);
+            if end - begin < limit || end <= best_end {
+                continue;
+            }
+            best_end = end;
+            best = Some(Match {
+                literals: (begin - start) as u32,
+                length: (end - begin) as u32,
+                distance: distance as u32,
+            });
+            if end == tape.current.len() && begin == start {
+                break;
+            }
+        }
+        best
+    }
+
+    fn search(&mut self, tape: &Tape, base: u32, matches: &mut Vec<Match>) {
+        matches.clear();
+        let mut next = 0;
+        let mut probe = 0;
+        let mut start = 0;
+        let limit = (tape.current.len() + 1).saturating_sub(self.sampling.width);
+        while probe < limit {
+            while next < probe {
+                self.insert(&tape.current[next..], base.wrapping_add(next as u32));
+                next += self.sampling.stride;
+            }
+            if let Some(found) = self.best(tape, base, probe, start) {
+                start += (found.literals + found.length) as usize;
+                probe = start;
+                matches.push(found);
+            } else {
+                probe += self.sampling.probe;
+            }
+        }
+        while next < limit && tape.current.len() == BLOCK {
+            self.insert(&tape.current[next..], base.wrapping_add(next as u32));
+            next += self.sampling.stride;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_rollover_keeps_a_full_window() {
+        let data: Vec<_> = (0..1024).map(|i| (i * 71 % 251) as u8).collect();
+        let opts = RepOptions {
+            min_match_len: 32,
+            ..Default::default()
+        };
+        let mut index = Index::new(251, &opts);
+        let mut matches = Vec::new();
+        let tape = Tape {
+            current: &data,
+            previous: &VecDeque::new(),
+        };
+        index.search(&tape, u32::MAX - 127, &mut matches);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].distance, 251);
+        assert_eq!(matches[0].length, 773);
+    }
+
+    #[test]
+    fn tiny_windows_and_short_keys() {
+        for w in [1, 2, 3, 7, 16, 31, 47, 190] {
+            for len in [1, 2, 4, 7, 8, 16, 32, 64, 512] {
+                check_round_trip(w, len);
+            }
+        }
+    }
+
+    fn check_round_trip(w: usize, len: i32) {
+        let opts = RepOptions {
+            block_size: w,
+            min_match_len: len,
+            ..Default::default()
+        };
+        let bytes: Vec<_> = (0..10000).map(|i| ((i % w) ^ (i / 600)) as u8).collect();
+        let mut packed = Vec::new();
+        rep_compress(&mut bytes.as_slice(), &mut packed, &opts).unwrap();
+        let mut plain = Vec::new();
+        super::super::decode::rep_decompress(&mut packed.as_slice(), &mut plain).unwrap();
+        assert_eq!(plain, bytes);
+    }
 }

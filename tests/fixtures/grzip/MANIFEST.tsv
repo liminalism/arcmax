@@ -1,0 +1,50 @@
+file	input	method string	origin
+arcexe.randrep.lzpstored.grz	randrep.in	grzip:19kb:m1:l32:h15	asked grzip
+arcexe.rec16.d.grz	rec16.in	grzip:13kb:m1:l32:h14:d	asked grzip:d
+arcexe.rec16.m4d.grz	rec16.in	grzip:13kb:m4:l:d	asked grzip:m4:d:l
+arcexe.rec32.d.grz	rec32.in	grzip:17kb:m1:l32:h15:d	asked grzip:d
+arcexe.rec32.m4d.grz	rec32.in	grzip:17kb:m4:l:d	asked grzip:m4:d:l
+arcexe.rec32wrap.d.grz	rec32wrap.in	grzip:17kb:m1:l32:h15:d	asked grzip:d
+arcexe.rec32wrap.m4d.grz	rec32wrap.in	grzip:17kb:m4:l:d	asked grzip:m4:d:l
+arcexe.planes2.d.grz	planes2.in	grzip:11kb:m1:l32:h14:d	asked grzip:d
+arcexe.planes2.m4d.grz	planes2.in	grzip:11kb:m4:l:d	asked grzip:m4:d:l
+arcexe.planes4.d.grz	planes4.in	grzip:17kb:m1:l32:h15:d	asked grzip:d
+arcexe.planes4.m4d.grz	planes4.in	grzip:17kb:m4:l:d	asked grzip:m4:d:l
+arcexe.runs.m1.grz	runs.in	grzip:31kb:m1:l32:h15	asked grzip
+arcexe.runs.m2nolzp.grz	runs.in	grzip:31kb:m2:l	asked grzip:m2:l
+arcexe.runs.m3nolzp.grz	runs.in	grzip:31kb:m3:l	asked grzip:m3:l
+arcexe.runs.strongnolzp.grz	runs.in	grzip:31kb:m1:l:s	asked grzip:s:l
+arcexe.zeros.m1.grz	zeros.in	grzip:50kb:m1:l32:h15	asked grzip
+arcexe.zeros.m2nolzp.grz	zeros.in	grzip:50kb:m2:l	asked grzip:m2:l
+arcexe.zeros.m3nolzp.grz	zeros.in	grzip:50kb:m3:l	asked grzip:m3:l
+arcexe.zeros.strongnolzp.grz	zeros.in	grzip:50kb:m1:l:s	asked grzip:s:l
+arcexe.period.m1.grz	period.in	grzip:25kb:m1:l32:h15	asked grzip
+arcexe.period.m2nolzp.grz	period.in	grzip:25kb:m2:l	asked grzip:m2:l
+arcexe.period.m3nolzp.grz	period.in	grzip:25kb:m3:l	asked grzip:m3:l
+arcexe.period.strongnolzp.grz	period.in	grzip:25kb:m1:l:s	asked grzip:s:l
+arcexe.random.m1.grz	random.in	grzip:13kb:m1:l32:h14	asked grzip
+arcexe.random.m2nolzp.grz	random.in	grzip:13kb:m2:l	asked grzip:m2:l
+arcexe.random.m3nolzp.grz	random.in	grzip:13kb:m3:l	asked grzip:m3:l
+arcexe.random.strongnolzp.grz	random.in	grzip:13kb:m1:l:s	asked grzip:s:l
+arcexe.allbytes.m1.grz	allbytes.in	grzip:31kb:m1:l32:h15	asked grzip
+arcexe.allbytes.m2nolzp.grz	allbytes.in	grzip:31kb:m2:l	asked grzip:m2:l
+arcexe.allbytes.m3nolzp.grz	allbytes.in	grzip:31kb:m3:l	asked grzip:m3:l
+arcexe.allbytes.strongnolzp.grz	allbytes.in	grzip:31kb:m1:l:s	asked grzip:s:l
+arcexe.zeros.l0h12.grz	zeros.in	grzip:50kb:m1:l0:h12	asked grzip:l0:h12
+native.empty.mode0.grz	empty.in	grzip:0	arcmax encoder, native container
+native.rec16.mode0.grz	rec16.in	grzip:0	arcmax encoder, native container
+native.rec16.mode6.grz	rec16.in	grzip:6	arcmax encoder, native container
+native.rec32.mode0.grz	rec32.in	grzip:0	arcmax encoder, native container
+native.rec32.mode6.grz	rec32.in	grzip:6	arcmax encoder, native container
+native.planes2.mode0.grz	planes2.in	grzip:0	arcmax encoder, native container
+native.planes2.mode6.grz	planes2.in	grzip:6	arcmax encoder, native container
+native.planes4.mode0.grz	planes4.in	grzip:0	arcmax encoder, native container
+native.planes4.mode6.grz	planes4.in	grzip:6	arcmax encoder, native container
+native.allbytes.mode0.grz	allbytes.in	grzip:0	arcmax encoder, native container
+native.allbytes.mode6.grz	allbytes.in	grzip:6	arcmax encoder, native container
+native.zeros.mode0.grz	zeros.in	grzip:0	arcmax encoder, native container
+native.zeros.mode6.grz	zeros.in	grzip:6	arcmax encoder, native container
+native.randrep.lzp.grz	randrep.in	grzip:2100992	arcmax encoder, native container
+native.randrep.lzpst4mtf.grz	randrep.in	grzip:2100998	arcmax encoder, native container
+native.randrep.mode4.grz	randrep.in	grzip:4	arcmax encoder, native container
+native.randrep.mode2.grz	randrep.in	grzip:2	arcmax encoder, native container

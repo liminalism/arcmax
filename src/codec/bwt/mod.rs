@@ -1,5 +1,6 @@
 mod model;
-mod transform;
+pub(crate) mod sais;
+pub(crate) mod transform;
 
 use std::io::{Read, Write};
 

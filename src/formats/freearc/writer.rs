@@ -1,11 +1,11 @@
 use crate::codec::filters::{
     compress_freearc_delta_stream, AmxfFilter, AmxfMode, AmxfOptions, BcjArm64Filter,
-    BcjArm64Options, BcjX86Filter, BcjX86Options, DispackFilter, DispackOptions, Filter,
+    BcjArm64Options, BcjX86Filter, BcjX86Options, Filter,
     GlbFilter, GlbImageMode, GlbNormalMode, GlbOptions, DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
 };
 use crate::codec::traits::Codec;
 use crate::codec::{
-    DictOptions, GrzipOptions, MmOptions, RepOptions, TtaOptions, XzCodec, XzOptions,
+    XzCodec, XzOptions,
 };
 use crate::core::crypto::{CascadedDecryptor, EncryptionGenerator, EncryptionInfo};
 use crate::error::{ArcError, Result as ArcResult};
@@ -14,8 +14,8 @@ use crate::formats::freearc::constants::BlockType;
 use crate::formats::freearc::directory::{DataBlockInfo, DirectoryBlock, FileInfo};
 use crate::formats::freearc::footer::FooterBlock;
 use crate::formats::freearc::reader::{
-    is_4x4_own_option, is_encryption_codec, parse_freearc_lzma2_params,
-    parse_freearc_lzma_params, parse_freearc_lzp_params, parse_freearc_mem,
+    is_encryption_codec, method_text, parse_freearc_lzma2_params,
+    parse_freearc_lzma_params, parse_freearc_mem,
     parse_freearc_ppmd_params, read_padded_freearc_shard_into, serialize_freearc_rec_trailer,
     FreeArcRecoveryLayout, FREEARC_REC_HEADER_SIZE,
 };
@@ -23,7 +23,6 @@ use crate::formats::freearc::utils::{parse_codec_chain, CodecSpec};
 use crate::formats::recovery::ReedSolomon;
 use crate::formats::volume::VolumeWriter;
 use anyhow::{anyhow, bail, Result};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -36,7 +35,7 @@ const HEADER_PAYLOAD: [u8; 8] = [0x41, 0x72, 0x43, 0x01, 0x00, 0x00, 0x06, 0x06]
 
 const SOLID_BLOCK_THRESHOLD: usize = 16 * 1024 * 1024;
 
-const MAX_4X4_BLOCK_SIZE: usize = 256 * 1024 * 1024;
+const MAX_DEFAULT_4X4_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ArchiveOptions {
@@ -1213,7 +1212,9 @@ fn compress_freearc_stage(
                 .map_err(|e| anyhow!("BCJ/EXE encode failed: {e}"))?;
             Ok((out, "exe".to_string()))
         }
-        "dispack" | "dispack070" => compress_freearc_dispack_stage(data, &spec.params),
+        "dispack" | "dispack070" => {
+            compress_freearc_dispack_stage(&spec.name, data, &spec.params)
+        },
         "arm64" | "aarch64" | "bcj_arm64" => {
             let mut filter = BcjArm64Filter::new(BcjArm64Options::default());
             let mut out = Vec::with_capacity(data.len());
@@ -1708,7 +1709,8 @@ fn compress_freearc_tornado_stage(
     let level = params
         .first()
         .and_then(|p| p.parse::<u8>().ok())
-        .unwrap_or_else(|| default_level.clamp(0, 16) as u8);
+        .unwrap_or_else(|| default_level.clamp(0, 16) as u8)
+        .max(1);
     let opts = crate::codec::tornado::TornadoOptions::preset(level)
         .map_err(|e| anyhow!("Invalid Tornado preset {level}: {e}"))?;
     let mut out = Vec::new();
@@ -1718,56 +1720,14 @@ fn compress_freearc_tornado_stage(
 }
 
 fn compress_freearc_grzip_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let mode = params
-        .first()
-        .and_then(|p| p.strip_prefix('m').unwrap_or(p).parse::<i32>().ok())
-        .unwrap_or(0);
-    let out = crate::codec::grzip_native::compress_stream(data, GrzipOptions { mode })
+    let (params, method) = crate::codec::GrzipParams::parse_with_method(params)?;
+    let out = crate::codec::grzip_native::compress_blocks(data, &params)
         .map_err(|e| anyhow!("GRZip encode failed: {e}"))?;
-    Ok((out, "grzip".to_string()))
+    Ok((out, method))
 }
 
 fn compress_freearc_rep_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let mut opts = RepOptions::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("mem").or_else(|| lower.strip_prefix('b')) {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                opts.block_size = sz.max(4096) as usize;
-            }
-        } else if let Some(v) = lower.strip_prefix('l').or_else(|| lower.strip_prefix('m')) {
-            if let Ok(n) = v.parse::<i32>() {
-                opts.min_match_len = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('c') {
-            if let Ok(n) = v.parse::<usize>() {
-                opts.chunk_size = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('h') {
-            if let Ok(n) = v.parse::<u32>() {
-                opts.hash_size_log = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('d') {
-            if let Ok(n) = v.parse::<i32>() {
-                opts.barrier = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('s') {
-            if let Ok(n) = v.parse::<i32>() {
-                opts.smallest_len = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('a') {
-            if let Ok(n) = v.parse::<i32>() {
-                opts.amplifier = n;
-            }
-        } else if lower == "f" {
-            opts.amplifier = 99;
-        } else if let Ok(n) = lower.parse::<i32>() {
-            opts.min_match_len = n;
-        } else if let Some(sz) = parse_freearc_mem(&lower) {
-            opts.block_size = sz.max(4096) as usize;
-        }
-    }
-
+    let opts = crate::method::parser::parse_rep_options(params)?;
     let mut out = Vec::new();
     crate::codec::rep::encode::rep_compress(&mut Cursor::new(data), &mut out, &opts)
         .map_err(|e| anyhow!("REP encode failed: {e}"))?;
@@ -1778,32 +1738,7 @@ fn compress_freearc_rep_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>
 }
 
 fn compress_freearc_dict_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let mut opts = DictOptions::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if lower == "p" {
-            opts.min_large_cnt = 8192;
-            opts.min_medium_cnt = 400;
-            opts.min_small_cnt = 100;
-            opts.min_ratio = 4;
-        } else if lower == "f" {
-            opts.min_large_cnt = 2048;
-            opts.min_medium_cnt = 100;
-            opts.min_small_cnt = 50;
-            opts.min_ratio = 0;
-        } else if let Some(v) = lower.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                opts.block_size = sz.max(4096) as usize;
-            }
-        } else if let Some(v) = lower.strip_prefix('c') {
-            if let Ok(n) = v.parse::<i32>() {
-                opts.min_weak_chars = n;
-            }
-        } else if let Some(sz) = parse_freearc_mem(&lower) {
-            opts.block_size = sz.max(4096) as usize;
-        }
-    }
-
+    let opts = crate::method::parser::parse_dict_options(params)?;
     let mut out = Vec::new();
     crate::codec::dict::encode::dict_compress(&mut Cursor::new(data), &mut out, &opts)
         .map_err(|e| anyhow!("Dict encode failed: {e}"))?;
@@ -1814,164 +1749,25 @@ fn compress_freearc_dict_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8
 }
 
 fn compress_freearc_srep_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    use crate::srep::config::{Acceleration, Method as SrepMethod, SrepConfig};
-
-    let mut config = SrepConfig::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix('m') {
-            config.method = match v {
-                "0" => SrepMethod::M0,
-                "1" => SrepMethod::M1,
-                "2" => SrepMethod::M2,
-                "3" => SrepMethod::M3,
-                "4" => SrepMethod::M4,
-                "5" => SrepMethod::M5,
-                _ => bail!("Invalid SREP method: {param}"),
-            };
-        } else if let Some(v) = lower.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                config.block_size = sz.max(4096) as usize;
-            }
-        } else if let Some(v) = lower.strip_prefix('l') {
-            if let Ok(n) = v.parse::<usize>() {
-                config.min_match = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('a') {
-            if let Ok(n) = v.parse::<u8>() {
-                config.acceleration = Acceleration(n);
-            }
-        }
-    }
-
-    let mut out = Cursor::new(Vec::new());
-    crate::srep::compress(Cursor::new(data), &mut out, config)
+    let config = crate::method::parser::parse_srep_options(params)?;
+    let mut coded = Cursor::new(Vec::new());
+    crate::srep::compress(Cursor::new(data), &mut coded, config)
         .map_err(|e| anyhow!("SREP encode failed: {e}"))?;
-    Ok((out.into_inner(), "srep".to_string()))
-}
-
-fn detect_dispack_exe(buf: &[u8]) -> bool {
-    if buf.len() < 6 {
-        return false;
-    }
-    let mut e8 = 0usize;
-    let mut exe = 0usize;
-    let mut obj = 0usize;
-    for i in 0..buf.len() - 5 {
-        if buf[i] == 0xE8 {
-            e8 += 1;
-            if buf[i + 4] == 0xFF && buf[i + 5] != 0xFF {
-                exe += 1;
-            }
-            if buf[i + 4] == 0 && buf[i + 5] != 0 {
-                obj += 1;
-            }
-        }
-    }
-    let len = buf.len() as f64;
-    e8 > 0
-        && (e8 as f64) / len >= 0.002
-        && ((exe + obj) as f64) / (e8 as f64) >= 0.20
-        && (exe as f64) / (e8 as f64) >= 0.01
-}
-
-/// Native port of FreeArc's `C_DisPack.cpp` chunked executable filter.
-fn compress_freearc_dispack_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    const TAG_DATA: u32 = 0xC71B_3AE1;
-    const TAG_EXE: u32 = 0xC71B_3AE2;
-    const CHUNK_SIZE: usize = 16 * 1024;
-
-    let mut block_size: usize = 8 * 1024 * 1024;
-    for raw_param in params {
-        let p = raw_param.to_ascii_lowercase();
-        if p == "x" {
-            continue;
-        }
-        if let Some(v) = p.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                block_size = (sz as usize).max(64 * 1024);
-            }
-        } else if let Some(sz) = parse_freearc_mem(&p) {
-            block_size = (sz as usize).max(64 * 1024);
-        }
-    }
-
     let mut out = Vec::new();
-    if data.is_empty() {
-        return Ok((out, "dispack".to_string()));
-    }
+    crate::codec::srep::write_freearc(data, coded.get_ref(), &mut out)?;
+    Ok((out, "srep".to_string()))
+}
 
-    let mut base_address: u32 = 1u32 << 30;
-    let mut pos = 0usize;
-    let mut first_time = true;
-
-    while pos < data.len() {
-        let exe_start = pos;
-        let mut exe_len = 0usize;
-        let mut tail_slice: &[u8] = &[];
-
-        loop {
-            let avail = data.len() - pos;
-            if avail == 0 {
-                break;
-            }
-            let chunk_len = avail.min(CHUNK_SIZE);
-            let chunk = &data[pos..pos + chunk_len];
-            pos += chunk_len;
-            if !detect_dispack_exe(chunk) {
-                tail_slice = chunk;
-                break;
-            }
-            exe_len += chunk_len;
-            if exe_len > block_size - CHUNK_SIZE {
-                break;
-            }
-        }
-
-        if exe_len + tail_slice.len() == 0 {
-            break;
-        }
-        if first_time {
-            out.extend_from_slice(&(CHUNK_SIZE as u32).to_le_bytes());
-            first_time = false;
-        }
-
-        if exe_len > 0 {
-            let mut filter = DispackFilter::new(DispackOptions {
-                origin: base_address,
-                ..DispackOptions::default()
-            });
-            let mut filtered = Vec::new();
-            filter
-                .encode(&data[exe_start..exe_start + exe_len], &mut filtered)
-                .map_err(|e| anyhow!("DisPack encode failed: {e}"))?;
-            out.extend_from_slice(&TAG_EXE.to_le_bytes());
-            out.extend_from_slice(&(exe_len as u32).to_le_bytes());
-            out.extend_from_slice(&(filtered.len() as u32).to_le_bytes());
-            out.extend_from_slice(&filtered);
-        }
-
-        if !tail_slice.is_empty() {
-            let tail_len = tail_slice.len();
-            let first4 = if tail_len >= 4 {
-                u32::from_le_bytes(tail_slice[0..4].try_into().unwrap())
-            } else {
-                0
-            };
-            if tail_len != CHUNK_SIZE || (first4 ^ TAG_DATA) < 0x10 {
-                out.extend_from_slice(&TAG_DATA.to_le_bytes());
-                out.extend_from_slice(&(tail_len as u32).to_le_bytes());
-            }
-            out.extend_from_slice(tail_slice);
-        }
-
-        base_address = base_address.wrapping_add((exe_len + tail_slice.len()) as u32);
-        if base_address >= (3u32 << 30) {
-            base_address -= 2u32 << 30;
-        }
-    }
-
-    Ok((out, "dispack".to_string()))
+fn compress_freearc_dispack_stage(
+    name: &str,
+    data: &[u8],
+    params: &[String],
+) -> Result<(Vec<u8>, String)> {
+    use crate::codec::dispack_frame;
+    let method = dispack_frame::parse_method(&method_text(name, params))?;
+    let mut out = Vec::new();
+    dispack_frame::encode(&mut &data[..], &mut out, method.block_size)?;
+    Ok((out, method.archive_name()))
 }
 
 #[cfg(feature = "glb-encode")]
@@ -2033,242 +1829,44 @@ fn compress_freearc_glb_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>
 }
 
 fn compress_freearc_mm_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let mut opts = MmOptions::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if lower == "d" || lower == "d1" {
-            opts.skip_header = true;
-        } else if lower == "d0" {
-            opts.skip_header = false;
-        } else if lower == "f" || lower == "f1" {
-            opts.is_float = true;
-        } else if lower == "f0" {
-            opts.is_float = false;
-        } else if lower == "r" {
-            opts.reorder = 1;
-        } else if let Some(v) = lower.strip_prefix('r') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.reorder = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('c') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.num_chan = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('w') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.word_size = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('o') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                opts.offset = sz as u32;
-            }
-        } else if let Some(v) = lower.strip_prefix('m') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.mode = n;
-            }
-        }
+    let opts = crate::method::parser::parse_mm_options(params)?;
+    if opts.reorder != 0 {
+        bail!("mm:r cannot be used in a FreeArc archive because Arc.exe cannot extract it");
     }
-
     let mut out = Vec::new();
-    crate::codec::mm::compress_mm_native(&mut Cursor::new(data), &mut out, &opts)
-        .map_err(|e| anyhow!("MM encode failed: {e}"))?;
+    crate::codec::mm::compress_mm_native(&mut Cursor::new(data), &mut out, &opts)?;
     Ok((out, "mm".to_string()))
 }
 
 fn compress_freearc_tta_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let mut opts = TtaOptions::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if lower == "d" || lower == "d1" {
-            opts.skip_header = true;
-        } else if lower == "d0" {
-            opts.skip_header = false;
-        } else if lower == "f" || lower == "f1" {
-            opts.is_float = true;
-        } else if lower == "f0" {
-            opts.is_float = false;
-        } else if lower == "r" {
-            opts.raw_data = 1;
-        } else if let Some(v) = lower.strip_prefix('r') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.raw_data = n.min(1);
-            }
-        } else if let Some(v) = lower.strip_prefix('c') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.num_chan = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('w') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.word_size = n;
-            }
-        } else if let Some(v) = lower.strip_prefix('o') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                opts.offset = sz as u32;
-            }
-        } else if let Some(v) = lower.strip_prefix('m') {
-            if let Ok(n) = v.parse::<u8>() {
-                opts.level = n.min(3);
-            }
-        }
-    }
-
+    let opts = crate::method::parser::parse_tta_options(params)?;
     let mut out = Vec::new();
-    crate::formats::freearc::tta::compress_tta_native(&mut Cursor::new(data), &mut out, &opts)
+    crate::codec::tta::compress_tta_native(&mut Cursor::new(data), &mut out, &opts)
         .map_err(|e| anyhow!("TTA encode failed: {e}"))?;
     Ok((out, "tta".to_string()))
 }
 
-fn lzp_encode_freearc_block(
-    input: &[u8],
-    min_len: usize,
-    hash_size: usize,
-    barrier: usize,
-    smallest_len: usize,
-) -> Option<Vec<u8>> {
-    const LZP_MATCH_FLAG: u8 = 0xB5;
-
-    if input.len() < 12 || min_len == 0 || smallest_len == 0 {
-        return None;
-    }
-
-    let hash_mask = hash_size - 1;
-    let mut htable = vec![5u32; hash_size];
-    let mut fwd = Vec::with_capacity(input.len());
-    fwd.extend_from_slice(&input[..12]);
-    let mut tail: Vec<u8> = Vec::with_capacity(input.len() / 16 + 16);
-
-    #[inline(always)]
-    fn lzp_c(buf: &[u8], idx: usize) -> u32 {
-        u32::from_le_bytes([buf[idx - 4], buf[idx - 3], buf[idx - 2], buf[idx - 1]])
-    }
-    let lzp_h = |c: u32, buf: &[u8], idx: usize| -> usize {
-        let prev = lzp_c(buf, idx - 1);
-        (c.wrapping_add(5u32.wrapping_mul(c.rotate_right(17)))
-            .wrapping_add(3u32.wrapping_mul(prev)) as usize)
-            & hash_mask
-    };
-
-    let mut pos = 12usize;
-    let mut n = 1usize;
-    let mut n1 = 1usize;
-
-    while pos < input.len() {
-        if fwd.len() + tail.len() >= input.len() {
-            return None;
-        }
-        let i_ctx = lzp_c(input, pos);
-        let k = lzp_h(i_ctx, input, pos);
-        let p = htable[k] as usize;
-        n -= 1;
-        if n == 0 {
-            htable[k] = pos as u32;
-            n = n1;
-        }
-
-        let b = input[pos];
-        if i_ctx != lzp_c(input, p) {
-            fwd.push(b);
-            pos += 1;
-            continue;
-        }
-
-        let base_ml = if pos - p > barrier {
-            smallest_len
-        } else {
-            min_len
-        };
-        let max_avail = input.len() - pos;
-        let mut match_len = 0usize;
-        while match_len + 8 <= max_avail {
-            let a = u64::from_le_bytes(input[p + match_len..p + match_len + 8].try_into().unwrap());
-            let b64 = u64::from_le_bytes(
-                input[pos + match_len..pos + match_len + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            let diff = a ^ b64;
-            if diff != 0 {
-                match_len += diff.trailing_zeros() as usize >> 3;
-                break;
-            }
-            match_len += 8;
-        }
-        if match_len < max_avail && input[p + match_len] == input[pos + match_len] {
-            while match_len < max_avail && input[p + match_len] == input[pos + match_len] {
-                match_len += 1;
-            }
-        }
-
-        if match_len < base_ml {
-            fwd.push(b);
-            if b == LZP_MATCH_FLAG {
-                tail.push(255);
-            }
-            pos += 1;
-            continue;
-        }
-
-        fwd.push(LZP_MATCH_FLAG);
-        htable[k] = pos as u32;
-        if pos - p > (n1 + 1) * hash_size && n1 < 7 {
-            n1 += 1;
-        }
-
-        let mut rem = match_len - base_ml.saturating_sub(1);
-        while rem > 254 {
-            tail.push(0);
-            rem -= 254;
-        }
-        tail.push(rem as u8);
-
-        let mut update_countdown = 2 * n1 + 2;
-        for _ in 0..match_len {
-            update_countdown -= 1;
-            if update_countdown == 0 {
-                update_countdown = 2 * n1 + 1;
-                let h = lzp_h(lzp_c(input, pos), input, pos);
-                htable[h] = pos as u32;
-            }
-            pos += 1;
-        }
-    }
-
-    if fwd.len() + tail.len() >= input.len() {
-        return None;
-    }
-    tail.reverse();
-    fwd.extend_from_slice(&tail);
-    Some(fwd)
+fn compress_freearc_lzp_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
+    let params = crate::codec::LzpParams::parse(params)?;
+    let out = crate::codec::lzp_freearc::compress(data, &params)?;
+    Ok((out, params.method_string()))
 }
 
-fn compress_freearc_lzp_stage(data: &[u8], params: &[String]) -> Result<(Vec<u8>, String)> {
-    let (block_size, min_match_len, hash_size, barrier, smallest_len) =
-        parse_freearc_lzp_params(params)?;
-    let block_size = block_size.max(64).min(MAX_4X4_BLOCK_SIZE);
-    let hash_log = hash_size.trailing_zeros();
-
-    let mut out = Vec::new();
-    for chunk in data.chunks(block_size) {
-        if let Some(encoded) =
-            lzp_encode_freearc_block(chunk, min_match_len, hash_size, barrier, smallest_len)
-        {
-            out.extend_from_slice(&(encoded.len() as i32).to_le_bytes());
-            out.extend_from_slice(&encoded);
-        } else {
-            out.extend_from_slice(&(-(chunk.len() as i32)).to_le_bytes());
-            out.extend_from_slice(chunk);
+fn default_4x4_chunk_size(inner: &str) -> Result<usize> {
+    let Some(spec) = parse_codec_chain(inner).into_iter().next() else {
+        return Ok(MAX_DEFAULT_4X4_CHUNK_SIZE);
+    };
+    let dictionary = match spec.name.as_str() {
+        "lzma" => parse_freearc_lzma_params(&spec.params).0 as usize,
+        "tor" => {
+            let level = spec.params.first().map_or(Ok(3), |level| level.parse())?;
+            crate::codec::tornado::TornadoOptions::preset(level)?.buffer_size
         }
-    }
-
-    Ok((
-        out,
-        format!(
-            "lzp:{}:{}:h{}",
-            format_freearc_size(block_size as u64),
-            min_match_len,
-            hash_log
-        ),
-    ))
+        "grzip" => crate::codec::GrzipParams::parse(&spec.params)?.block_size,
+        "lzp" => crate::codec::LzpParams::parse(&spec.params)?.block_size,
+        _ => MAX_DEFAULT_4X4_CHUNK_SIZE,
+    };
+    Ok(dictionary.clamp(4096, MAX_DEFAULT_4X4_CHUNK_SIZE))
 }
 
 fn compress_freearc_4x4_stage(
@@ -2276,82 +1874,31 @@ fn compress_freearc_4x4_stage(
     params: &[String],
     default_level: i32,
 ) -> Result<(Vec<u8>, String)> {
-    let mut block_size: usize = 16 * 1024 * 1024;
-    let mut min_ratio: Option<f64> = None;
-
-    let inner_start = params
-        .iter()
-        .position(|p| !is_4x4_own_option(p))
-        .unwrap_or(params.len());
-
-    for opt in &params[..inner_start] {
-        let p = opt.to_ascii_lowercase();
-        if let Some(rest) = p.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(rest).or_else(|| rest.parse::<u64>().ok()) {
-                block_size = (sz as usize).clamp(4096, MAX_4X4_BLOCK_SIZE);
+    let mut options = super::blocked::parse_method(&method_text("4x4", params))?;
+    let spec = parse_codec_chain(&options.inner)
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("4x4 needs an inner method"))?;
+    (_, options.inner) = compress_freearc_stage(&spec, &[], default_level)?;
+    let mut out = Vec::new();
+    let method = super::blocked::encode(
+        &mut &data[..],
+        &mut out,
+        &options,
+        default_4x4_chunk_size(&options.inner)?,
+        |inner, chunk, output| {
+            let (packed, used) = compress_freearc_stage(&spec, chunk, default_level)
+                .map_err(ArcError::from_anyhow)?;
+            if used != inner {
+                return Err(ArcError::InvalidMethod(format!(
+                    "{inner} cannot be used inside 4x4"
+                )));
             }
-        } else if let Some(rest) = p.strip_prefix('r') {
-            if let Ok(r) = rest.parse::<f64>() {
-                min_ratio = Some(r);
-            }
-        }
-    }
-
-    let inner_spec = if inner_start < params.len() {
-        CodecSpec {
-            name: params[inner_start].to_ascii_lowercase(),
-            params: params[inner_start + 1..].to_vec(),
-        }
-    } else {
-        CodecSpec {
-            name: "lzma".to_string(),
-            params: Vec::new(),
-        }
-    };
-
-    let chunks: Vec<&[u8]> = if data.is_empty() {
-        Vec::new()
-    } else {
-        data.chunks(block_size).collect()
-    };
-
-    let results: Result<Vec<(i32, Vec<u8>, String)>> = chunks
-        .par_iter()
-        .map(|chunk| {
-            let (comp, inner_str) = compress_freearc_stage(&inner_spec, chunk, default_level)?;
-            let ratio_ok = match min_ratio {
-                Some(pct) => (comp.len() as f64) * 100.0 <= (chunk.len() as f64) * pct,
-                None => comp.len() < chunk.len(),
-            };
-            if ratio_ok {
-                Ok((chunk.len() as i32, comp, inner_str))
-            } else {
-                Ok((-1i32, chunk.to_vec(), inner_str))
-            }
-        })
-        .collect();
-
-    let encoded_chunks = results?;
-    let canonical_inner = if let Some((_, _, first_method)) = encoded_chunks.first() {
-        first_method.clone()
-    } else {
-        let (_, empty_method) = compress_freearc_stage(&inner_spec, &[], default_level)?;
-        empty_method
-    };
-
-    let total_out_len: usize = 4 + encoded_chunks
-        .iter()
-        .map(|(_, payload, _)| 8 + payload.len())
-        .sum::<usize>();
-    let mut out = Vec::with_capacity(total_out_len);
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for (out_size, payload, _) in encoded_chunks {
-        out.extend_from_slice(&out_size.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&payload);
-    }
-
-    Ok((out, format!("4x4:{canonical_inner}")))
+            output.write_all(&packed)?;
+            Ok(())
+        },
+    )?;
+    Ok((out, method))
 }
 
 fn apply_encryption_stage(
@@ -2522,6 +2069,25 @@ mod tests {
         assert_eq!(verified_bytes, payload.len() as u64);
 
         bytes
+    }
+
+    #[test]
+    fn default_4x4_chunk_stays_within_the_inner_dictionary() {
+        for (inner, size) in [
+            ("lzma:1mb", 1 << 20),
+            ("lzma:64mb", 16 << 20),
+            ("tor:3", 4 << 20),
+            ("lzp:64kb:32:h16", 64 << 10),
+            ("ppmd:8:4mb", 16 << 20),
+        ] {
+            assert_eq!(default_4x4_chunk_size(inner).unwrap(), size, "{inner}");
+        }
+    }
+
+    #[test]
+    fn tornado_store_level_is_raised_to_one() {
+        let (_, method) = compress_freearc_tornado_stage(b"abc", &["0".to_string()], 5).unwrap();
+        assert_eq!(method, "tor:1");
     }
 
     #[test]

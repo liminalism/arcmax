@@ -17,6 +17,7 @@ autobins = false
 include = [
     "/Cargo.toml",
     "/LICENSE",
+    "/NOTICE.md",
     "/README.md",
     "/src/**",
     "/tests/amxf_and_sfx_test.rs",
@@ -26,11 +27,34 @@ include = [
     "/tests/fot_filter_test.rs",
     "/tests/fot_bench.rs",
     "/tests/fot/**",
+    "/tests/freearc_delta_test.rs",
+    "/tests/fixtures/delta/**",
     "/tests/glb_filter_test.rs",
     "/tests/glb_lossless_v2_test.rs",
     "/tests/glb_sfx_test.rs",
     "/tests/pure_rust_codecs_test.rs",
+    "/tests/fixtures/4x4/**",
+    "/tests/dict_codec_test.rs",
+    "/tests/fixtures/dict/**",
+    "/tests/dispack_codec_test.rs",
+    "/tests/fixtures/dispack/**",
+    "/tests/grzip_codec_test.rs",
+    "/tests/fixtures/grzip/**",
+    "/tests/lzp_codec_test.rs",
+    "/tests/fixtures/lzp/**",
+    "/tests/mm_codec_test.rs",
+    "/tests/fixtures/mm/**",
     "/tests/release_readiness_test.rs",
+    "/tests/rep_codec_test.rs",
+    "/tests/fixtures/rep/**",
+    "/tests/sea_arc_test.rs",
+    "/tests/fixtures/sea_arc/**",
+    "/tests/srep_codec_test.rs",
+    "/tests/fixtures/srep/**",
+    "/tests/tta_codec_test.rs",
+    "/tests/fixtures/tta/**",
+    "/tests/tornado_codec_test.rs",
+    "/tests/fixtures/tornado/**",
 ]
 
 [features]
@@ -103,6 +127,9 @@ memmap2 = { version = "0.9", optional = true }
 walkdir = { version = "2", optional = true }
 jpxl = { version = "0.5", optional = true }
 preflate-rs = { version = "0.7", optional = true }
+
+[dev-dependencies]
+flate2 = "1"
 
 [lib]
 name = "arcmax"

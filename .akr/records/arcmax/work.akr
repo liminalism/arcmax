@@ -113,3 +113,51 @@ record arcmax.work.release-readiness/1 : work {
     supported_by [ @arcmax.observation.registry-packaging/1 ]
     author "dk"
 }
+
+record arcmax.work.tornado-independent/1 : work {
+    title "Replace the GPL-derived tornado port with an independent codec"
+    state proposed
+    scope [
+        path "src/codec/tornado/**",
+        path "tests/fixtures/tornado/**",
+        path "tests/tornado_bench.rs",
+        path "tests/tornado_codec_test.rs"
+    ]
+    intent """
+        The user asked that tornado stop using GPL code, that the implementation be audited, and that it be improved for arcmax without breaking old archives. Replace the whole module, not only the match finder, with code written from a format description by an implementer (Astra 6.3) who was given neither the port nor the C++ source.
+        """
+    trace [
+        "User chose to keep MIT if feasible: every FreeArc port gets a format-only spec and an independent rewrite, GPL labelling stays until the last port is replaced.",
+        "Survey added sea_arc LZW as a port of SEA source; dispack's x86 core is Giesen's public-domain disfilter and may stay with credit.",
+        "Independent tornado integrated; genuine Arc.exe archives may end inside a 32-bit word (golden tor3.arc), so the bit reader zero-pads one final word and rejects ends that consume padding.",
+        "Writer raises tor:0 to tor:1 because Arc.exe 0.666 cannot create or extract tornado store streams, even its own.",
+        "Independent delta, mm and tta replaced their ports too; Arc.exe extracted all 14 delta and 48 mm/tta archives. mm:r is refused in FreeArc archives because Arc.exe cannot undo it.",
+        "PPMd variants, rar3 included, derive from Shkarin's public-domain model; bcj_x86 from the public-domain LZMA SDK filter. Both keep credit in NOTICE and need no rewrite for MIT.",
+        "srep replaced; original srep.exe now extracts our FreeArc srep archives because the external-compressor prefix byte is written. Default hash stays None so equal input gives equal archives.",
+        "SEA ARC decoder rewritten; genuine 1985 method 6 files now verify (0 of 16 before). Methods 5 and 7 confirmed only by generated vectors.",
+        "lzp and grzip replaced; Arc.exe reads ours and we read theirs for 60 option/file pairs. Block-level rayon restored because the rewrite was sequential and the old codec was not.",
+        "rep, dict, dispack and 4x4 replaced; Arc.exe round trips pass in both directions except method combinations Arc.exe cannot create or read itself (ppmd, rep or dict inside 4x4, dispack070).",
+        "Default 4x4 chunk is now capped at the inner dictionary: Arc.exe 0.67 hangs when a chunk exceeds the lzma or tornado dictionary, even on archives it wrote.",
+        "arcmax create --format freearc hung forever when a stage failed, because cli.rs kept a second progress sender alive; it is dropped first now.",
+        "The shared size parser rejected FreeArc spelling such as 1mb; it accepts kb, mb and gb now.",
+        "Fixtures are marked -text: with autocrlf, Windows checkouts would rewrite text vectors and break their checks.",
+        "dict now shrinks source by 7% before lzma but is 13% worse on binary tables; no preset uses dict, so it was left."
+    ]
+    acceptance {
+        check interop {
+            statement """
+                Official Arc.exe extracts archives written at every tornado level, table data included, and the new decoder reads streams from Arc.exe and earlier arcmax.
+                """
+            method manual
+            verified_by [ @arcmax.evidence.signoff-arcmax-work-tornado-independent-interop/1 ]
+        }
+        check suite {
+            statement """
+                Tornado tests pass, including Arc.exe fixtures and corruption cases.
+                """
+            method command
+            command "cargo test --release --test tornado_codec_test"
+        }
+    }
+    author "dk"
+}

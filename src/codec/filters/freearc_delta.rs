@@ -1,529 +1,457 @@
-//! Native Rust port of Bulat Ziganshin's FreeArc table-detecting `delta`
-//! preprocessor (`freearc_cpp_lib/Compression/Delta/Delta.cpp`).
-
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use crate::error::{ArcError, Result};
 
 pub const DEFAULT_FREEARC_DELTA_BLOCK_SIZE: usize = 8 * 1024 * 1024;
-const MAX_DELTA_BLOCK_BYTES: usize = 256 * 1024 * 1024;
-const MAX_DELTA_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const DATA_LIMIT: usize = 256 * 1024 * 1024;
+const META_LIMIT: usize = 64 * 1024 * 1024;
 
-const MAX_ELEMENT_SIZE: usize = 30;
-const SMALL_ELEMENT_SIZE: usize = 4;
-const FAST_CYCLES: usize = 4;
-const LINE: usize = 32;
-const DELTA: i32 = 8;
-
-#[inline]
-fn encode_type(n: usize, immutable: &[bool]) -> u32 {
-    let mut t = 1u32 << n;
-    for (i, &imm) in immutable.iter().take(n).enumerate() {
-        if imm {
-            t |= 1u32 << i;
-        }
+fn codec_error(error: io::Error) -> ArcError {
+    ArcError::Codec {
+        codec: "delta",
+        message: error.to_string(),
     }
-    t
 }
 
-#[inline]
-fn decode_type(mut t: u32, do_diff: &mut [bool; 32], immutable: &mut [bool; 32]) -> usize {
-    let mut n = 0usize;
-    while t > 1 && n < 32 {
-        immutable[n] = (t & 1) != 0;
-        do_diff[n] = !immutable[n];
-        t >>= 1;
-        n += 1;
-    }
-    n
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn diff_table(n: usize, table: &mut [u8], rows: usize, do_diff: &[bool]) {
-    if n == 0 || rows <= 1 {
-        return;
-    }
-    let all_diff = do_diff.iter().take(n).all(|&d| d);
-    if all_diff {
-        match n {
-            2 => {
-                for row in (1..rows).rev() {
-                    let cur = row * 2;
-                    let prev = cur - 2;
-                    let c = u16::from_le_bytes([table[cur], table[cur + 1]]);
-                    let p = u16::from_le_bytes([table[prev], table[prev + 1]]);
-                    table[cur..cur + 2].copy_from_slice(&c.wrapping_sub(p).to_le_bytes());
-                }
-                return;
-            }
-            4 => {
-                for row in (1..rows).rev() {
-                    let cur = row * 4;
-                    let prev = cur - 4;
-                    let c = u32::from_le_bytes(table[cur..cur + 4].try_into().unwrap());
-                    let p = u32::from_le_bytes(table[prev..prev + 4].try_into().unwrap());
-                    table[cur..cur + 4].copy_from_slice(&c.wrapping_sub(p).to_le_bytes());
-                }
-                return;
-            }
-            8 => {
-                for row in (1..rows).rev() {
-                    let cur = row * 8;
-                    let prev = cur - 8;
-                    let c = u64::from_le_bytes(table[cur..cur + 8].try_into().unwrap());
-                    let p = u64::from_le_bytes(table[prev..prev + 8].try_into().unwrap());
-                    table[cur..cur + 8].copy_from_slice(&c.wrapping_sub(p).to_le_bytes());
-                }
-                return;
-            }
-            _ => {}
+fn read_some<R: Read + ?Sized>(input: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match input.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
-    for row in (1..rows).rev() {
-        let cur = row * n;
-        let prev = cur - n;
-        let mut carry = 0u16;
-        for col in 0..n {
-            if do_diff[col] {
-                let sub = table[prev + col] as u16 + carry;
-                let new_carry = u16::from((table[cur + col] as u16) < sub);
-                table[cur + col] = table[cur + col].wrapping_sub(sub as u8);
-                carry = new_carry;
+}
+
+fn read_up_to<R: Read + ?Sized>(
+    input: &mut R,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
+    bytes.clear();
+    let mut buf = [0; 8192];
+    while bytes.len() < limit {
+        let count = (limit - bytes.len()).min(buf.len());
+        let n = read_some(input, &mut buf[..count])?;
+        if n == 0 {
+            break;
+        }
+        let needed = bytes.len() + n;
+        if needed > bytes.capacity() {
+            let capacity = needed.max(bytes.capacity() * 4).min(limit);
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(io::Error::other)?;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    Ok(())
+}
+
+fn read_section<R: Read>(input: &mut R, bytes: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    read_up_to(input, bytes, size)?;
+    if bytes.len() != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated delta block",
+        ));
+    }
+    Ok(())
+}
+
+fn width(tag: u32) -> usize {
+    31u32.saturating_sub(tag.leading_zeros()) as usize
+}
+
+fn reorder<const INVERSE: bool>(table: &mut [u8], width: usize, kept: u32) {
+    let source = table.to_vec();
+    let mut cursors = [0, table.len() / width * kept.count_ones() as usize];
+    for row in (0..table.len()).step_by(width) {
+        for col in 0..width {
+            let index = &mut cursors[usize::from(kept & (1 << col) == 0)];
+            if INVERSE {
+                table[row + col] = source[*index];
             } else {
+                table[*index] = source[row + col];
+            }
+            *index += 1;
+        }
+    }
+}
+
+fn difference<const INVERSE: bool>(table: &mut [u8], width: usize, kept: u32) {
+    macro_rules! integer_rows {
+        ($int:ty) => {{
+            let mut previous: $int = 0;
+            for bytes in table.as_chunks_mut::<{ size_of::<$int>() }>().0 {
+                let value = <$int>::from_le_bytes(*bytes);
+                if INVERSE {
+                    previous = previous.wrapping_add(value);
+                    *bytes = previous.to_le_bytes();
+                } else {
+                    *bytes = value.wrapping_sub(previous).to_le_bytes();
+                    previous = value;
+                }
+            }
+            return;
+        }};
+    }
+    match (kept, width) {
+        (0, 1) => integer_rows!(u8),
+        (0, 2) => integer_rows!(u16),
+        (0, 4) => integer_rows!(u32),
+        (0, 8) => integer_rows!(u64),
+        _ => {}
+    }
+
+    let mut previous = [0u8; 31];
+    for row in table.chunks_exact_mut(width) {
+        let mut carry = 0i16;
+        for (col, byte) in row.iter_mut().enumerate() {
+            if kept & (1 << col) != 0 {
                 carry = 0;
+                continue;
             }
+            let before = i16::from(previous[col]);
+            let value = i16::from(*byte) + carry + if INVERSE { before } else { -before };
+            previous[col] = if INVERSE { value as u8 } else { *byte };
+            *byte = value as u8;
+            carry = value >> 8;
         }
     }
 }
 
-fn undiff_table(n: usize, table: &mut [u8], rows: usize, do_diff: &[bool]) {
-    if n == 0 || rows <= 1 {
-        return;
-    }
-    let all_diff = do_diff.iter().take(n).all(|&d| d);
-    if all_diff {
-        match n {
-            2 => {
-                let mut acc = u16::from_le_bytes([table[0], table[1]]);
-                for row in 1..rows {
-                    let cur = row * 2;
-                    let d = u16::from_le_bytes([table[cur], table[cur + 1]]);
-                    acc = acc.wrapping_add(d);
-                    table[cur..cur + 2].copy_from_slice(&acc.to_le_bytes());
-                }
-                return;
-            }
-            4 => {
-                let mut acc = u32::from_le_bytes(table[0..4].try_into().unwrap());
-                for row in 1..rows {
-                    let cur = row * 4;
-                    let d = u32::from_le_bytes(table[cur..cur + 4].try_into().unwrap());
-                    acc = acc.wrapping_add(d);
-                    table[cur..cur + 4].copy_from_slice(&acc.to_le_bytes());
-                }
-                return;
-            }
-            8 => {
-                let mut acc = u64::from_le_bytes(table[0..8].try_into().unwrap());
-                for row in 1..rows {
-                    let cur = row * 8;
-                    let d = u64::from_le_bytes(table[cur..cur + 8].try_into().unwrap());
-                    acc = acc.wrapping_add(d);
-                    table[cur..cur + 8].copy_from_slice(&acc.to_le_bytes());
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-    for row in 1..rows {
-        let cur = row * n;
-        let prev = cur - n;
-        let mut carry = 0u16;
-        for col in 0..n {
-            if do_diff[col] {
-                let sum = table[cur + col] as u16 + table[prev + col] as u16 + carry;
-                table[cur + col] = sum as u8;
-                carry = sum >> 8;
-            } else {
-                carry = 0;
-            }
-        }
-    }
-}
-
-fn reorder_table(
-    n: usize,
-    table: &mut [u8],
-    rows: usize,
-    immutable: &[bool],
-    temp: &mut Vec<u8>,
-) {
-    let imm_columns: usize = immutable.iter().take(n).filter(|&&b| b).count();
-    if imm_columns == 0 || imm_columns == n {
-        return;
-    }
-    temp.clear();
-    temp.extend_from_slice(table);
-    let mut dst = 0usize;
-    for row in 0..rows {
-        let base = row * n;
-        for col in 0..n {
-            if immutable[col] {
-                table[dst] = temp[base + col];
-                dst += 1;
-            }
-        }
-    }
-    for row in 0..rows {
-        let base = row * n;
-        for col in 0..n {
-            if !immutable[col] {
-                table[dst] = temp[base + col];
-                dst += 1;
-            }
-        }
-    }
-}
-
-fn unreorder_table(
-    n: usize,
-    table: &mut [u8],
-    rows: usize,
-    immutable: &[bool],
-    temp: &mut Vec<u8>,
-) {
-    let imm_columns: usize = immutable.iter().take(n).filter(|&&b| b).count();
-    if imm_columns == 0 || imm_columns == n {
-        return;
-    }
-    temp.clear();
-    temp.extend_from_slice(table);
-    let mut dst = 0usize;
-    let mut q = 0usize;
-    let mut q1 = imm_columns * rows;
-    for _ in 0..rows {
-        for &is_imm in immutable.iter().take(n) {
-            if is_imm {
-                table[dst] = temp[q];
-                q += 1;
-            } else {
-                table[dst] = temp[q1];
-                q1 += 1;
-            }
-            dst += 1;
-        }
-    }
-}
-
-fn analyze_table(n: usize, table: &[u8], rows: usize, do_diff: &mut [bool], immutable: &mut [bool]) {
-    if n == 2 || n == 4 || n == 8 {
-        immutable[..n].fill(false);
-        do_diff[..n].fill(true);
-        return;
-    }
-    let mut neq = [0usize; MAX_ELEMENT_SIZE];
-    for i in 0..rows.saturating_sub(1) {
-        let cur = &table[i * n..(i + 1) * n];
-        let next = &table[(i + 1) * n..(i + 2) * n];
-        for k in 0..n {
-            neq[k] += usize::from(next[k] != cur[k]);
-        }
-    }
-    for k in 0..n {
-        immutable[k] = neq[k] * 4 < rows;
-        do_diff[k] = !immutable[k];
-    }
-}
-
-#[inline(always)]
-fn read_i16_le(buf: &[u8], off: usize) -> i32 {
-    i16::from_le_bytes([buf[off], buf[off + 1]]) as i32
-}
-
-fn search_for_table_boundary(
-    step: isize,
-    start: usize,
-    bufstart: usize,
-    bufend: usize,
-    buf: &[u8],
-) -> (usize, i32) {
-    let start_i = start as isize;
-    let next_i = start_i + step;
-    if start < bufstart
-        || start + 2 > bufend
-        || next_i < bufstart as isize
-        || (next_i as usize) + 2 > bufend
-    {
-        return (start, 0);
-    }
-
-    let mut dir: i32 = if read_i16_le(buf, next_i as usize) - read_i16_le(buf, start) < 0 {
-        -1
+fn split_integer<const INVERSE: bool, const WIDTH: usize, const LOW: usize>(table: &mut [u8]) {
+    let mut copy = table.to_vec();
+    let (packed, rows) = if INVERSE {
+        (copy.as_mut_slice(), table)
     } else {
-        1
+        (table, copy.as_mut_slice())
     };
-    let mut len = 0i32;
-    let mut omit = 0isize;
-    let mut useless = 0i32;
-    let mut out_useless = 0i32;
-    let mut bad = 0i32;
-    let mut lastpoint = start;
-    let mut first_time = true;
-
-    let mut t = next_i;
-    while t >= bufstart as isize
-        && (t as usize) + 2 <= bufend
-        && (t + step) >= bufstart as isize
-        && ((t + step) as usize) + 2 <= bufend
-        && (t - step) >= bufstart as isize
-        && ((t - step) as usize) + 2 <= bufend
-    {
-        let tu = t as usize;
-        let prev_u = (t - step) as usize;
-        let item = read_i16_le(buf, tu);
-        let diff = item - read_i16_le(buf, prev_u);
-        let abs_diff = diff.unsigned_abs();
-        let abs_item = item.unsigned_abs();
-        let cmp_item = if abs_item > 4095 {
-            abs_item / 6
-        } else {
-            abs_item / 3
-        };
-
-        if diff == 0 {
-            useless += 1;
-        } else if dir * diff > 0 {
-            if abs_diff < cmp_item {
-                len += 1;
-                omit = 0;
-            } else {
-                useless += 1;
-                omit += 1;
-            }
-        } else {
-            if len >= 4 || first_time {
-                bad = 0;
-                let lp = t - step * omit;
-                if lp >= bufstart as isize && (lp as usize) <= bufend {
-                    lastpoint = lp as usize;
-                }
-                out_useless = useless;
-                first_time = false;
-            } else {
-                bad += 1;
-                if bad >= 2 {
-                    break;
-                }
-            }
-            dir = if read_i16_le(buf, (t + step) as usize) - item < 0 {
-                -1
-            } else {
-                1
-            };
-            len = 0;
-            omit = 0;
-            if dir * diff > 0 {
-                t -= step;
-            }
-        }
-        t += step;
+    let split = rows.len() / WIDTH * (WIDTH - LOW);
+    let (high, low) = packed.split_at_mut(split);
+    if INVERSE {
+        difference::<true>(low, LOW, 0);
     }
-
-    (lastpoint, out_useless)
+    let parts = high
+        .chunks_exact_mut(WIDTH - LOW)
+        .zip(low.as_chunks_mut::<LOW>().0);
+    for (row, (hi, lo)) in rows.as_chunks_mut::<WIDTH>().0.iter_mut().zip(parts) {
+        if INVERSE {
+            row[..LOW].copy_from_slice(lo);
+            row[LOW..].copy_from_slice(hi);
+        } else {
+            lo.copy_from_slice(&row[..LOW]);
+            hi.copy_from_slice(&row[LOW..]);
+        }
+    }
+    if !INVERSE {
+        difference::<false>(low, LOW, 0);
+    }
 }
 
-fn slow_check_for_data_table(
-    n: usize,
-    p: usize,
-    bufstart: usize,
-    bufend: usize,
-    buf: &mut [u8],
-    reorder_buf: &mut Vec<u8>,
-) -> Option<(u32, usize, usize)> {
-    let (table_start, _) = search_for_table_boundary(-(n as isize), p, bufstart, bufend, buf);
-    let (table_end, useless) = search_for_table_boundary(n as isize, table_start, bufstart, bufend, buf);
-    if table_end <= table_start {
+fn transform<const INVERSE: bool>(table: &mut [u8], tag: u32) {
+    let width = width(tag);
+    let mask = (1 << width) - 1;
+    let kept = tag & mask;
+    if table.is_empty() || kept == mask {
+        return;
+    }
+    match (width, kept) {
+        (2, 0b10) => return split_integer::<INVERSE, 2, 1>(table),
+        (4, 0b1100) => return split_integer::<INVERSE, 4, 2>(table),
+        (4, 0b1110) => return split_integer::<INVERSE, 4, 1>(table),
+        (8, 0b11111100) => return split_integer::<INVERSE, 8, 2>(table),
+        (8, 0b11110000) => return split_integer::<INVERSE, 8, 4>(table),
+        _ => {}
+    }
+    if INVERSE && kept != 0 {
+        reorder::<true>(table, width, kept);
+    }
+    difference::<INVERSE>(table, width, kept);
+    if !INVERSE && kept != 0 {
+        reorder::<false>(table, width, kept);
+    }
+}
+
+fn restore(data: &mut [u8], metadata: &[u8]) -> io::Result<()> {
+    let words = metadata.as_chunks::<4>().0;
+    let count = words.len() / 3;
+    let (skips, rest) = words.split_at(count);
+    let (tags, rows) = rest.split_at(count);
+    let mut end = 0u64;
+    for i in 0..count {
+        let skip = u32::from_le_bytes(skips[i]);
+        let tag = u32::from_le_bytes(tags[i]);
+        let rows = u32::from_le_bytes(rows[i]);
+        if (skip | rows) > i32::MAX as u32 {
+            return Err(invalid("negative delta skip or row count"));
+        }
+        let start = end
+            .checked_add(u64::from(skip))
+            .ok_or_else(|| invalid("delta offset overflow"))?;
+        end = u64::from(rows)
+            .checked_mul(width(tag) as u64)
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end <= data.len() as u64)
+            .ok_or_else(|| invalid("delta table extends past block"))?;
+        transform::<true>(&mut data[start as usize..end as usize], tag);
+    }
+    Ok(())
+}
+
+pub(crate) struct FreeArcDeltaReader<R: Read> {
+    inner: R,
+    metadata: Vec<u8>,
+    data: Vec<u8>,
+    remaining: usize,
+}
+
+impl<R: Read> FreeArcDeltaReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            metadata: Vec::new(),
+            data: Vec::new(),
+            remaining: 0,
+        }
+    }
+
+    fn next_block(&mut self) -> io::Result<bool> {
+        let mut header = [0; 8];
+        let n = read_some(&mut self.inner, &mut header)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.inner.read_exact(&mut header[n..])?;
+        let words = header.as_chunks::<4>().0;
+        let length = u32::from_le_bytes(words[0]) as usize;
+        let meta = u32::from_le_bytes(words[1]) as usize;
+        if length > DATA_LIMIT {
+            return Err(invalid("delta data length exceeds 256 MiB limit"));
+        }
+        if meta > META_LIMIT {
+            return Err(invalid("delta metadata array exceeds 64 MiB limit"));
+        }
+        if !meta.is_multiple_of(4) {
+            return Err(invalid("delta metadata length is not a multiple of four"));
+        }
+        let descriptors = (meta as u64)
+            .checked_mul(3)
+            .ok_or_else(|| invalid("delta metadata overflow"))?;
+        read_section(&mut self.inner, &mut self.metadata, descriptors as usize)?;
+        read_section(&mut self.inner, &mut self.data, length)?;
+        restore(&mut self.data, &self.metadata)?;
+        Ok(true)
+    }
+}
+
+impl<R: Read> Read for FreeArcDeltaReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            if !self.next_block()? {
+                return Ok(0);
+            }
+            self.remaining = self.data.len();
+        }
+        let start = self.data.len() - self.remaining;
+        let n = self.remaining.min(buf.len());
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+pub fn decompress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
+    input: &mut R,
+    output: &mut W,
+) -> Result<()> {
+    let mut reader = FreeArcDeltaReader::new(input);
+    while reader.next_block().map_err(codec_error)? {
+        output.write_all(&reader.data).map_err(codec_error)?;
+    }
+    Ok(())
+}
+
+const MAX_WIDTH: usize = 30;
+const SAMPLE: usize = 32;
+const PROBE: usize = SAMPLE + MAX_WIDTH * 2;
+const MIN_WIDTH_SCORE: u8 = 24;
+const WIDTH_SCORE_MARGIN: u8 = 6;
+const MAX_STEP_RANGE: i16 = 144;
+
+fn candidate(bytes: &[u8; PROBE]) -> Option<usize> {
+    if bytes.iter().all(|&b| b == bytes[0])
+        || bytes
+            .iter()
+            .all(|&b| matches!(b, b' '..=b'~' | b'\t'..=b'\r'))
+    {
         return None;
     }
 
-    let rows = (table_end - table_start) / n;
-    let table_end = table_start + rows * n;
-    let useful = (rows as i32) - useless;
-    let skip_bits = ((table_start - bufstart).max(1) as f64).log2();
-
-    if (useful as f64) * (n as f64).sqrt() > 30.0 + 4.0 * skip_bits {
-        let mut do_diff = [false; MAX_ELEMENT_SIZE];
-        let mut immutable = [false; MAX_ELEMENT_SIZE];
-        let slice = &mut buf[table_start..table_end];
-        analyze_table(n, slice, rows, &mut do_diff, &mut immutable);
-        diff_table(n, slice, rows, &do_diff[..n]);
-        reorder_table(n, slice, rows, &immutable[..n], reorder_buf);
-        let type_word = encode_type(n, &immutable[..n]);
-        Some((type_word, table_start, table_end))
-    } else {
-        None
-    }
-}
-
-#[inline(always)]
-fn fast_check(buf: &[u8], n: usize, p: usize) -> bool {
-    let d = DELTA as u32;
-    let d01 = (buf[p + 1] as i32 - buf[p + n + 1] as i32 + DELTA) as u32;
-    if d01 > 2 * d {
-        return false;
-    }
-    let d12 = (buf[p + n + 1] as i32 - buf[p + 2 * n + 1] as i32 + DELTA) as u32;
-    if d12 > 2 * d {
-        return false;
-    }
-    let d23 = (buf[p + 2 * n + 1] as i32 - buf[p + 3 * n + 1] as i32 + DELTA) as u32;
-    if d23 > 2 * d {
-        return false;
-    }
-    let w0 = read_i16_le(buf, p);
-    let w1 = read_i16_le(buf, p + n);
-    let w2 = read_i16_le(buf, p + 2 * n);
-    let w3 = read_i16_le(buf, p + 3 * n);
-    w0 + w1 != w2 + w3
-}
-
-fn delta_process(
-    buf: &mut [u8],
-    tskip: &mut Vec<i32>,
-    ttype: &mut Vec<u32>,
-    trows: &mut Vec<i32>,
-    reorder_buf: &mut Vec<u8>,
-) {
-    let size = buf.len();
-    if size <= MAX_ELEMENT_SIZE + LINE {
-        return;
-    }
-    let mut last_table_end = 0usize;
-    let mut hash = [-1isize; 256];
-    let mut count = [0u8; 256];
-    let mut count1 = [0u8; 256];
-    let mut cycle = 0usize;
-
-    let mut ptr = MAX_ELEMENT_SIZE;
-    while ptr + LINE < size {
-        if buf[ptr..ptr + 4] != buf[ptr + 3..ptr + 7] {
-            let lim = if cycle == 0 {
-                MAX_ELEMENT_SIZE
-            } else {
-                SMALL_ELEMENT_SIZE
-            };
-            for i in 0..lim {
-                count1[i + 1] = count[i + 1];
-                count[i + 1] = 0;
-            }
-            for p in ptr..ptr + LINE {
-                let idx = (buf[p] >> 4) as usize;
-                let n = (p as isize - hash[idx]) as usize;
-                hash[idx] = p as isize;
-                let slot = &mut count[n & 255];
-                *slot = slot.wrapping_add(1);
-            }
-            cycle = (cycle + 1) % FAST_CYCLES;
-
-            let mut jumped = false;
-            for i in 0..lim {
-                let threshold = if i >= SMALL_ELEMENT_SIZE { 24u16 } else { 12u16 };
-                if (count[i + 1] as u16) + (count1[i + 1] as u16) >= threshold {
-                    let n = i + 1;
-                    let base_p = if i >= SMALL_ELEMENT_SIZE {
-                        ptr.saturating_sub((FAST_CYCLES - 1) * LINE)
-                    } else {
-                        ptr
-                    };
-                    for j in 0..n {
-                        let p = base_p + j;
-                        if p >= last_table_end
-                            && p + 3 * n + 2 <= size
-                            && fast_check(buf, n, p)
-                        {
-                            if let Some((type_word, table_start, table_end)) =
-                                slow_check_for_data_table(
-                                    n,
-                                    p,
-                                    last_table_end,
-                                    size,
-                                    buf,
-                                    reorder_buf,
-                                )
-                            {
-                                tskip.push((table_start - last_table_end) as i32);
-                                ttype.push(type_word);
-                                trows.push(((table_end - table_start) / n) as i32);
-                                last_table_end = table_end;
-                                ptr = last_table_end;
-                                cycle = 0;
-                                jumped = true;
-                                break;
-                            }
-                        }
-                    }
-                    if jumped {
-                        break;
-                    }
-                }
-            }
-            if jumped {
-                continue;
-            }
+    let mut best = None;
+    let mut best_score = MIN_WIDTH_SCORE;
+    for w in 1..=MAX_WIDTH {
+        let mut score = 0u8;
+        let mut equal = 0u8;
+        for i in 0..SAMPLE {
+            let left = bytes[i + w].wrapping_sub(bytes[i]);
+            let right = bytes[i + w * 2].wrapping_sub(bytes[i + w]);
+            let change = left.wrapping_sub(right);
+            equal += u8::from(left == 0);
+            score += u8::from(change.wrapping_add(1) < 3);
         }
-        ptr += LINE;
+        score = 2 * score + equal;
+        if equal < SAMPLE as u8 && score > best_score {
+            best = Some(w);
+            best_score = score + WIDTH_SCORE_MARGIN;
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Default)]
+struct Column {
+    low: u8,
+    span: u8,
+    kept: bool,
+}
+
+impl Column {
+    fn accepts(self, previous: u8, current: u8) -> bool {
+        current.wrapping_sub(previous).wrapping_sub(self.low) <= self.span
     }
 }
 
-fn read_up_to<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut total = 0usize;
-    while total < buf.len() {
-        let n = r.read(&mut buf[total..])?;
-        if n == 0 {
+fn profile(sample: &[u8], columns: &mut [Column]) -> bool {
+    let w = columns.len();
+    let steps = sample.len() / w - 1;
+    let mut moving = false;
+    let mut steady = 0;
+    for (col, column) in columns.iter_mut().enumerate() {
+        let base = sample[col + w].wrapping_sub(sample[col]);
+        let (mut low, mut high) = (0i16, 0i16);
+        let (mut smallest, mut largest) = (sample[col], sample[col]);
+        let mut changes = 0;
+        for i in (col + w..sample.len()).step_by(w) {
+            let step = sample[i].wrapping_sub(sample[i - w]);
+            let offset = i16::from(step.wrapping_sub(base) as i8);
+            low = low.min(offset);
+            high = high.max(offset);
+            smallest = smallest.min(sample[i]);
+            largest = largest.max(sample[i]);
+            changes += usize::from(step != 0);
+        }
+        let range = high - low;
+        let progresses = changes * 4 >= steps * 3 || (w == 1 && range <= 2 && changes * 4 >= steps);
+        let active =
+            progresses && range <= MAX_STEP_RANGE && range * 4 < i16::from(largest - smallest) * 3;
+        moving |= active;
+        steady += usize::from(range <= 2 || (active && w <= 4));
+        let margin = if active && range == 0 {
+            0
+        } else {
+            1 + range / 2
+        };
+        column.low = base.wrapping_add((low - margin) as u8);
+        column.span = (range + margin * 2).min(255) as u8;
+        column.kept = !active && (changes * 3 < steps || range > MAX_STEP_RANGE);
+    }
+    moving && (steady * 8 >= w * 7 || (w > 4 && steady + 1 == w))
+}
+
+struct Table {
+    skip: u32,
+    tag: u32,
+    rows: u32,
+}
+
+fn boundaries(data: &[u8], anchor: usize, sample_len: usize, columns: &[Column]) -> (usize, usize) {
+    let w = columns.len();
+    let mut start = anchor;
+    let mut phase = 0;
+    while start > 0 && anchor - start < PROBE + sample_len {
+        let prev = if phase == 0 { w - 1 } else { phase - 1 };
+        if !columns[prev].accepts(data[start - 1], data[start - 1 + w]) {
             break;
         }
-        total += n;
+        phase = prev;
+        start -= 1;
     }
-    Ok(total)
+    let mut end = anchor + sample_len;
+    let mut col = 0;
+    while end < data.len() && columns[col].accepts(data[end - w], data[end]) {
+        end += 1;
+        col += 1;
+        if col == w {
+            col = 0;
+        }
+    }
+    (start, end)
 }
 
-fn read_exact_or_eof<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
-    let n = read_up_to(r, buf)?;
-    if n == 0 {
-        return Ok(false);
+fn find_table(data: &[u8], anchor: usize, w: usize) -> Option<Table> {
+    let rows = (128 / w).clamp(16, 64).min((data.len() - anchor) / w);
+    if rows < 12 {
+        return None;
     }
-    if n < buf.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "truncated FreeArc delta stream",
-        ));
+    let sample_len = rows * w;
+    let mut columns = [Column::default(); MAX_WIDTH];
+    let columns = &mut columns[..w];
+    if !profile(&data[anchor..anchor + sample_len], columns) {
+        return None;
     }
-    Ok(true)
+    let (start, end) = boundaries(data, anchor, sample_len, columns);
+    let phase = (w - (anchor - start) % w) % w;
+    columns.rotate_left(phase);
+    let mut tag = 1 << w;
+    for (col, column) in columns.iter().enumerate() {
+        tag |= u32::from(column.kept) << col;
+    }
+    Some(Table {
+        skip: start as u32,
+        tag,
+        rows: ((end - start) / w) as u32,
+    })
 }
 
-fn read_lazy_up_to<R: Read + ?Sized>(
-    r: &mut R,
-    buf: &mut Vec<u8>,
-    max_len: usize,
-) -> std::io::Result<usize> {
-    const INITIAL_STEP: usize = 64 * 1024;
-    if buf.is_empty() {
-        buf.resize(max_len.min(INITIAL_STEP), 0);
+fn filter(mut data: &mut [u8], tables: &mut Vec<Table>) {
+    tables.clear();
+    let mut anchor = 0;
+    while let Some(probe) = data[anchor..].first_chunk::<PROBE>() {
+        let table = candidate(probe).and_then(|w| find_table(data, anchor, w));
+        let Some(table) = table else {
+            anchor += PROBE;
+            continue;
+        };
+        let start = table.skip as usize;
+        let end = start + table.rows as usize * width(table.tag);
+        transform::<false>(&mut data[start..end], table.tag);
+        tables.push(table);
+        data = &mut data[end..];
+        anchor = 0;
     }
-    let mut total = 0usize;
-    while total < max_len {
-        if total == buf.len() {
-            let next_len = (buf.len().saturating_mul(2)).min(max_len);
-            buf.resize(next_len, 0);
-        }
-        let target_end = buf.len().min(max_len);
-        let n = r.read(&mut buf[total..target_end])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
+}
+
+fn write_block<W: Write + ?Sized>(output: &mut W, data: &[u8], tables: &[Table]) -> io::Result<()> {
+    output.write_all(&(data.len() as u32).to_le_bytes())?;
+    output.write_all(&((tables.len() * 4) as u32).to_le_bytes())?;
+    for table in tables {
+        output.write_all(&table.skip.to_le_bytes())?;
     }
-    Ok(total)
+    for table in tables {
+        output.write_all(&table.tag.to_le_bytes())?;
+    }
+    for table in tables {
+        output.write_all(&table.rows.to_le_bytes())?;
+    }
+    output.write_all(data)
 }
 
 pub fn compress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
@@ -531,249 +459,286 @@ pub fn compress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
     output: &mut W,
     block_size: usize,
 ) -> Result<()> {
-    let bs = if block_size == 0 {
-        DEFAULT_FREEARC_DELTA_BLOCK_SIZE
-    } else {
-        block_size
+    let limit = match block_size {
+        0 => DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
+        n if n <= DATA_LIMIT => n,
+        _ => {
+            return Err(codec_error(invalid(
+                "delta block size exceeds 256 MiB limit",
+            )))
+        }
     };
-    let mut buf = Vec::new();
-    let mut tskip = Vec::new();
-    let mut ttype = Vec::new();
-    let mut trows = Vec::new();
-    let mut reorder_buf = Vec::new();
-    let mut meta_out = Vec::new();
-
+    let mut data = Vec::new();
+    let mut tables = Vec::new();
     loop {
-        let n = read_lazy_up_to(input, &mut buf, bs)?;
-        if n == 0 {
-            break;
+        read_up_to(input, &mut data, limit).map_err(codec_error)?;
+        if data.is_empty() {
+            return Ok(());
         }
-        tskip.clear();
-        ttype.clear();
-        trows.clear();
-
-        delta_process(&mut buf[..n], &mut tskip, &mut ttype, &mut trows, &mut reorder_buf);
-
-        let table_size = (ttype.len() * 4) as i32;
-        meta_out.clear();
-        meta_out.reserve(8 + ttype.len() * 12);
-        meta_out.extend_from_slice(&(n as i32).to_le_bytes());
-        meta_out.extend_from_slice(&table_size.to_le_bytes());
-        for &v in &tskip {
-            meta_out.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &ttype {
-            meta_out.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &trows {
-            meta_out.extend_from_slice(&v.to_le_bytes());
-        }
-        output.write_all(&meta_out)?;
-        output.write_all(&buf[..n])?;
-        if n < bs {
-            break;
+        filter(&mut data, &mut tables);
+        write_block(output, &data, &tables).map_err(codec_error)?;
+        if data.len() < limit {
+            return Ok(());
         }
     }
-
-    Ok(())
-}
-
-pub fn decompress_freearc_delta_stream<R: Read + ?Sized, W: Write + ?Sized>(
-    input: &mut R,
-    output: &mut W,
-) -> Result<()> {
-    let mut hdr = [0u8; 8];
-    let mut reorder_buf = Vec::new();
-    let mut meta = Vec::new();
-    let mut block = Vec::new();
-
-    while read_exact_or_eof(input, &mut hdr)? {
-        let data_size_i = i32::from_le_bytes(hdr[0..4].try_into().unwrap());
-        let table_size_i = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
-        if data_size_i < 0 || table_size_i < 0 || (table_size_i as usize) % 4 != 0 {
-            return Err(ArcError::Codec {
-                codec: "delta",
-                message: format!(
-                    "invalid FreeArc delta header: data_size={data_size_i}, table_size={table_size_i}"
-                ),
-            });
-        }
-        let data_size = data_size_i as usize;
-        let table_size = table_size_i as usize;
-        if data_size > MAX_DELTA_BLOCK_BYTES || table_size > MAX_DELTA_TABLE_BYTES {
-            return Err(ArcError::Codec {
-                codec: "delta",
-                message: format!(
-                    "FreeArc delta block exceeds safety limits: data_size={data_size}, table_size={table_size}"
-                ),
-            });
-        }
-        let meta_bytes = table_size.checked_mul(3).ok_or_else(|| ArcError::Codec {
-            codec: "delta",
-            message: "FreeArc delta table header size overflow".into(),
-        })?;
-        let num_tables = table_size / 4;
-
-        meta.resize(meta_bytes, 0);
-        input.read_exact(&mut meta)?;
-        let (tskip_bytes, rest) = meta.split_at(table_size);
-        let (ttype_bytes, trows_bytes) = rest.split_at(table_size);
-
-        block.resize(data_size, 0);
-        input.read_exact(&mut block)?;
-
-        let mut cursor = 0usize;
-        for idx in 0..num_tables {
-            let off = idx * 4;
-            let skip = i32::from_le_bytes(tskip_bytes[off..off + 4].try_into().unwrap());
-            let t = u32::from_le_bytes(ttype_bytes[off..off + 4].try_into().unwrap());
-            let rows_i = i32::from_le_bytes(trows_bytes[off..off + 4].try_into().unwrap());
-            if skip < 0 || rows_i < 0 {
-                return Err(ArcError::Codec {
-                    codec: "delta",
-                    message: format!("invalid FreeArc delta descriptor: skip={skip}, rows={rows_i}"),
-                });
-            }
-            let rows = rows_i as usize;
-
-            let mut do_diff = [false; 32];
-            let mut immutable = [false; 32];
-            let n = decode_type(t, &mut do_diff, &mut immutable);
-
-            cursor = cursor
-                .checked_add(skip as usize)
-                .ok_or_else(|| ArcError::Codec {
-                    codec: "delta",
-                    message: "FreeArc delta table cursor overflow".into(),
-                })?;
-            let table_bytes = n.checked_mul(rows).ok_or_else(|| ArcError::Codec {
-                codec: "delta",
-                message: "FreeArc delta table size overflow".into(),
-            })?;
-            let end = cursor.checked_add(table_bytes).ok_or_else(|| ArcError::Codec {
-                codec: "delta",
-                message: "FreeArc delta table offset overflow".into(),
-            })?;
-            if end > block.len() {
-                return Err(ArcError::Codec {
-                    codec: "delta",
-                    message: "FreeArc delta table exceeds block bounds".into(),
-                });
-            }
-
-            let slice = &mut block[cursor..end];
-            unreorder_table(n, slice, rows, &immutable[..n], &mut reorder_buf);
-            undiff_table(n, slice, rows, &do_diff[..n]);
-            cursor = end;
-        }
-
-        output.write_all(&block)?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use flate2::read::GzDecoder;
+    use std::fs;
+    use std::path::Path;
 
-    #[test]
-    fn roundtrips_empty_and_plain_text_no_tables() {
-        let mut enc_empty = Vec::new();
-        compress_freearc_delta_stream(&mut Cursor::new(&[]), &mut enc_empty, 0).unwrap();
-        assert!(enc_empty.is_empty());
-        let mut dec_empty = Vec::new();
-        decompress_freearc_delta_stream(&mut Cursor::new(&enc_empty), &mut dec_empty).unwrap();
-        assert!(dec_empty.is_empty());
+    #[derive(Clone)]
+    struct OneByte<'a>(&'a [u8]);
 
-        let text = b"Just some plain text without structured binary tables at all.";
-        let mut enc = Vec::new();
-        compress_freearc_delta_stream(&mut Cursor::new(text), &mut enc, 1024).unwrap();
-        let mut dec = Vec::new();
-        decompress_freearc_delta_stream(&mut Cursor::new(&enc), &mut dec).unwrap();
-        assert_eq!(dec, text);
+    impl Read for OneByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    fn check_vector<R: Read + Clone>(input: R, expected: Option<&[u8]>, name: &str) {
+        let mut pushed = Vec::new();
+        let mut pulled = Vec::new();
+        let result = decompress_freearc_delta_stream(&mut input.clone(), &mut pushed);
+        let read = FreeArcDeltaReader::new(input).read_to_end(&mut pulled);
+        match expected {
+            Some(bytes) => {
+                result.unwrap();
+                read.unwrap();
+                assert!(pushed == bytes, "stream function on {name}");
+                assert!(pulled == bytes, "stream reader on {name}");
+            }
+            None => {
+                assert!(
+                    matches!(result, Err(ArcError::Codec { codec: "delta", .. })),
+                    "{name}"
+                );
+                assert!(read.is_err(), "{name}");
+            }
+        }
     }
 
     #[test]
-    fn detects_and_roundtrips_binary_tables_with_immutable_columns() {
+    fn reference_streams_with_normal_and_bytewise_input() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/delta");
+        let mut counts = [0; 2];
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if !name.ends_with(".delta.gz") {
+                continue;
+            }
+            let mut encoded = Vec::new();
+            GzDecoder::new(fs::File::open(&path).unwrap())
+                .read_to_end(&mut encoded)
+                .unwrap();
+            let bad = name.starts_with("bad.");
+            counts[usize::from(bad)] += 1;
+            let expected = (!bad).then(|| {
+                let set = name.split('.').nth(1).unwrap();
+                fs::read(root.join(format!("{set}.in"))).unwrap()
+            });
+            check_vector(encoded.as_slice(), expected.as_deref(), name);
+            check_vector(OneByte(&encoded), expected.as_deref(), name);
+        }
+        assert_eq!(counts, [37, 11]);
+        check_vector(&[][..], Some(&[]), "empty");
+        check_vector(OneByte(&[]), Some(&[]), "empty");
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn pull_only_loads_one_block_and_skips_empty_blocks() {
+        let mut stream = words(&[3, 0]);
+        stream.extend(b"abc");
+        stream.extend(words(&[0, 4, 0, 0, i32::MAX as u32, 1, 0]));
+        stream.push(42);
+        stream.push(1);
+        let mut reader = FreeArcDeltaReader::new(stream.as_slice());
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        assert_eq!(reader.inner.len(), stream.len());
+        let mut out = [0; 32];
+        assert_eq!(reader.read(&mut out[..1]).unwrap(), 1);
+        assert_eq!(reader.inner.len(), stream.len() - 11);
+        assert_eq!(reader.read(&mut out[1..]).unwrap(), 2);
+        assert_eq!(&out[..3], b"abc");
+        assert_eq!(reader.read(&mut out).unwrap(), 1);
+        assert_eq!(out[0], 42);
+        assert_eq!(
+            reader.read(&mut out).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn zero_sized_tables_advance_skips_without_iterating_rows() {
+        let mut encoded = words(&[
+            6,
+            16,
+            1,
+            1,
+            1,
+            0,
+            0,
+            1,
+            1 << 31,
+            2,
+            i32::MAX as u32,
+            900,
+            0,
+            3,
+        ]);
+        encoded.extend([11, 22, 33, 250, 8, 1]);
+        check_vector(
+            OneByte(&encoded),
+            Some(&[11, 22, 33, 250, 2, 3]),
+            "empty tables",
+        );
+        for (skip, tag, rows) in [(1, 0, 1), (0, 0, 1 << 31), (0, 1 << 31, i32::MAX as u32)] {
+            let bad = words(&[0, 4, skip, tag, rows]);
+            check_vector(&bad[..], None, "out of bounds");
+        }
+    }
+
+    #[test]
+    fn caps_and_short_claims_do_not_reserve_payloads() {
+        for (data, meta) in [
+            (DATA_LIMIT, 0),
+            (0, META_LIMIT),
+            (DATA_LIMIT + 1, 0),
+            (0, META_LIMIT + 4),
+        ] {
+            let encoded = words(&[data as u32, meta as u32]);
+            let mut reader = FreeArcDeltaReader::new(encoded.as_slice());
+            let error = reader.read(&mut [0]).unwrap_err();
+            if data > DATA_LIMIT || meta > META_LIMIT {
+                assert!(error.to_string().contains("MiB"));
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            assert_eq!(reader.data.capacity(), 0);
+            assert_eq!(reader.metadata.capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn short_inputs_only_grow_in_proportion_to_bytes_read() {
+        let input = [3; 10 * 1024];
         let mut data = Vec::new();
-        data.extend_from_slice(b"HEADER_PADDING_0123456789ABCDEF_");
+        read_up_to(
+            &mut OneByte(&input),
+            &mut data,
+            DEFAULT_FREEARC_DELTA_BLOCK_SIZE,
+        )
+        .unwrap();
+        assert_eq!(data.len(), input.len());
+        assert!(data.capacity() <= 2 * input.len());
+    }
 
-        for i in 0..400u32 {
-            data.extend_from_slice(&(1000 + i * 16).to_le_bytes());
-        }
-
-        data.extend_from_slice(&[0x55; 128]);
-
-        for i in 0..500u32 {
-            data.push(0xAA);
-            data.push(0xBB);
-            data.extend_from_slice(&(10_000 + i * 24).to_le_bytes());
-            data.extend_from_slice(&((500 + i * 3) as u16).to_le_bytes());
-            data.push(0xCC);
-            data.push(0xDD);
-            data.extend_from_slice(&((2000 + i * 5) as u16).to_le_bytes());
-        }
-
-        data.extend_from_slice(b"TAIL_BYTES");
-
-        let mut enc = Vec::new();
-        compress_freearc_delta_stream(&mut Cursor::new(&data), &mut enc, 4096).unwrap();
-        let first_table_size = i32::from_le_bytes(enc[4..8].try_into().unwrap());
-        assert!(first_table_size > 0, "expected at least one detected table");
-
-        let mut dec = Vec::new();
-        decompress_freearc_delta_stream(&mut Cursor::new(&enc), &mut dec).unwrap();
-        assert_eq!(dec, data);
+    fn corrupt(stream: &[u8], expected: &[u8]) {
+        let mut reader = FreeArcDeltaReader::new(stream);
+        let mut output = Vec::new();
+        let result = reader.read_to_end(&mut output);
+        assert!(result.is_err() || output != expected);
+        assert!(reader.data.capacity() < 1024);
+        assert!(reader.metadata.capacity() < 1024);
+        output.clear();
+        let result = decompress_freearc_delta_stream(&mut &stream[..], &mut output);
+        assert!(result.is_err() || output != expected);
     }
 
     #[test]
-    fn roundtrips_multi_column_widths_1_through_30() {
-        for n in [1usize, 2, 3, 4, 6, 8, 12, 16, 24, 30] {
-            let mut data = vec![0x11u8; 64];
-            for r in 0..300i32 {
-                let start = data.len();
-                data.resize(start + n, 0);
-                if n >= 5 {
-                    data[start] = 0x7F;
-                }
-                let val = (1000 + r * 7) as i16;
-                if n >= 2 {
-                    let b = val.to_le_bytes();
-                    data[start + n - 2] = b[0];
-                    data[start + n - 1] = b[1];
-                } else {
-                    data[start] = (r & 0x7F) as u8;
+    fn truncations_and_descriptor_bit_flips() {
+        let mut encoded = words(&[79, 8, 0, 0, 0b10101, 0b100010, 11, 7]);
+        let header_len = encoded.len();
+        encoded.extend((0..79).map(|n| (n * 53 + 17) as u8));
+        let mut expected = Vec::new();
+        decompress_freearc_delta_stream(&mut &encoded[..], &mut expected).unwrap();
+        for len in 0..encoded.len() {
+            corrupt(&encoded[..len], &expected);
+        }
+        for bit in 0..header_len * 8 {
+            let mut changed = encoded.clone();
+            changed[bit / 8] ^= 1 << (bit % 8);
+            corrupt(&changed, &expected);
+        }
+    }
+
+    fn naive_inverse(filtered: &[u8], w: usize, tag: u32) -> Vec<u8> {
+        if w == 0 {
+            return Vec::new();
+        }
+        let kept = |i: usize| tag & (1 << (i % w)) != 0;
+        let mut values = vec![0; filtered.len()];
+        let mut bytes = filtered.iter().copied();
+        for part in [true, false] {
+            for (i, value) in values.iter_mut().enumerate() {
+                if kept(i) == part {
+                    *value = bytes.next().unwrap();
                 }
             }
-            let mut enc = Vec::new();
-            compress_freearc_delta_stream(&mut Cursor::new(&data), &mut enc, 1024 * 1024).unwrap();
-            let mut dec = Vec::new();
-            decompress_freearc_delta_stream(&mut Cursor::new(&enc), &mut dec).unwrap();
-            assert_eq!(dec, data, "failed for element size N={n}");
         }
+        for i in w..values.len() {
+            if kept(i) {
+                continue;
+            }
+            let mut add = values[i - w];
+            let mut pos = i;
+            while pos / w == i / w && !kept(pos) && add != 0 {
+                let (value, overflow) = values[pos].overflowing_add(add);
+                values[pos] = value;
+                add = u8::from(overflow);
+                pos += 1;
+            }
+        }
+        values
     }
 
     #[test]
-    fn corrupt_headers_return_err_without_panic_or_oom() {
-        let mut huge_data = Vec::new();
-        huge_data.extend_from_slice(&(512i32 * 1024 * 1024).to_le_bytes());
-        huge_data.extend_from_slice(&0i32.to_le_bytes());
-        assert!(decompress_freearc_delta_stream(&mut Cursor::new(&huge_data), &mut Vec::new()).is_err());
-
-        let mut huge_table = Vec::new();
-        huge_table.extend_from_slice(&16i32.to_le_bytes());
-        huge_table.extend_from_slice(&(128i32 * 1024 * 1024).to_le_bytes());
-        assert!(decompress_freearc_delta_stream(&mut Cursor::new(&huge_table), &mut Vec::new()).is_err());
-
-        let mut bad_rows = Vec::new();
-        bad_rows.extend_from_slice(&16i32.to_le_bytes());
-        bad_rows.extend_from_slice(&4i32.to_le_bytes());
-        bad_rows.extend_from_slice(&8i32.to_le_bytes());
-        bad_rows.extend_from_slice(&(1u32 << 4).to_le_bytes());
-        bad_rows.extend_from_slice(&(i32::MAX).to_le_bytes());
-        bad_rows.extend_from_slice(&[0u8; 16]);
-        assert!(decompress_freearc_delta_stream(&mut Cursor::new(&bad_rows), &mut Vec::new()).is_err());
+    fn every_width_against_independent_column_addition() {
+        let mut seed = 0x2cac_b9a8u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for w in 0..=31 {
+            let top = 1u32 << w;
+            for n in 0..120 {
+                let bits = match n {
+                    0 | 1 => 0,
+                    2 => u32::MAX,
+                    3 => 0x1010_1010,
+                    4 => 0xaaaa_aaaa,
+                    5 => top >> 1,
+                    6 => top >> 2 | top >> 1,
+                    7 => !1,
+                    8 => !3,
+                    9 => !15,
+                    _ => random(),
+                };
+                let tag = top | (bits & (top - 1));
+                let rows = 1 + random() as usize % 48;
+                let bytes: Vec<_> = if n % 2 == 0 {
+                    (0..rows * w).map(|_| random() as u8).collect()
+                } else {
+                    vec![255; rows * w]
+                };
+                let expected = naive_inverse(&bytes, w, tag);
+                let mut table = bytes.clone();
+                transform::<true>(&mut table, tag);
+                assert_eq!(table, expected, "type {tag:#x}");
+                transform::<false>(&mut table, tag);
+                assert_eq!(table, bytes, "type {tag:#x}");
+            }
+        }
     }
 }

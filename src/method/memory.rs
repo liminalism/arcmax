@@ -5,7 +5,7 @@ pub fn estimate(method: &Method) -> MemoryUsage {
     match method {
         Method::Store => MemoryUsage::default(),
         Method::Srep(options) => MemoryUsage {
-            working_bytes: (options.block_size + options.dict_size) as u64,
+            working_bytes: options.encoder_memory(),
             ..MemoryUsage::default()
         },
         Method::Pipeline(stages) => {

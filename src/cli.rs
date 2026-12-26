@@ -1479,6 +1479,7 @@ fn cmd_create(opts: CreateOpts) -> Result<()> {
 
     let (arc_size, vol_count) = match opts.format {
         CreateFormat::FreeArc => {
+            drop(tx2);
             let fa_opts = FreeArcOptions {
                 compression: opts.method_str,
                 compression_level: opts.level,

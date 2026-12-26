@@ -225,4 +225,4 @@ cargo package --allow-dirty
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Third-party credits are in [NOTICE.md](NOTICE.md). The optional `jxl` feature, off by default, pulls in the LGPL-3.0-or-later crate `cabac`.

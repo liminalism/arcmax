@@ -4,3 +4,5 @@
 .akr/akr.lock merge=akr-rebuild
 docs/generated/*.md merge=akr-rebuild
 sources/** -text
+tests/fixtures/** -text
+tests/fot/** -text

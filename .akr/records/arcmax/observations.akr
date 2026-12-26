@@ -57,6 +57,36 @@ record arcmax.observation.fot-heldout/1 : observation {
     author "dk"
 }
 
+record arcmax.observation.freearc-port-defects/1 : observation {
+    title "Defects found in the FreeArc codec ports"
+    state verified
+    scope [ path "src/codec/**", path "src/formats/freearc/**", path "src/srep/**" ]
+    statement """
+        Writing format descriptions for the FreeArc ports exposed encoders whose output cannot be read back or does not interoperate. All were reproduced.
+        srep: default archives use a misread index layout, so SREP 3.93 rejects them and arcmax cannot read genuine ones; the prefix byte Arc.exe expects is missing; a minimum below 512 is unextractable by the port; unaligned repeats are missed.
+        lzp: the FreeArc writer drops the barrier and small-length options from the method string. grzip: modes -1 and -2 write undecodable data.
+        dispack: a 16mb block size is not recorded, so arcmax cannot read its own archive. mm: r1 output is rejected by Arc.exe.
+        Corrupt input panics delta, tta and rep. The default method adaptive uses none of these codecs.
+        """
+    observed_at git:a2127e49b605aa0e7e77f899acfc3fd9c2e93a3e
+    method instrumented
+    watches [ "src/codec/**", "src/srep/**", "src/formats/freearc/**" ]
+    author "dk"
+}
+
+record arcmax.observation.freearc-port-licences/1 : observation {
+    title "Upstream licences of the codecs ported from FreeArc C++"
+    state verified
+    scope [ path "src/codec/**", path "src/formats/freearc/**", path "src/srep/**" ]
+    statement """
+        Several Rust codecs name FreeArc C++ files as what they port. The headers in the deleted freearc_cpp_lib tree (parent of the v0.2.0 release commit) say: Tornado is GPL (Ziganshin, Henke, Pavlov); TTA is GPL-2+ (Djourik); GRZip is LGPL-2.1+ (Grebnov); SREP is all rights reserved with commercial licensing; Delta is all rights reserved, free only for decompressing FreeArc archives. mm, rep, dict, dispack, lzp and 4x4 carry no licence grant of their own beyond FreeArc's GPL-2.0; mmdet says public domain. The crate is declared MIT. Only tornado is being replaced now.
+        """
+    observed_at git:a2127e49b605aa0e7e77f899acfc3fd9c2e93a3e
+    method manual
+    watches [ "src/codec/**", "src/srep/**", "src/formats/freearc/tta.rs", "LICENSE" ]
+    author "dk"
+}
+
 record arcmax.observation.lzma-rust2-panic/1 : observation {
     title "lzma-rust2 0.1.8 panics on corrupt LZMA2 input"
     state verified
@@ -79,6 +109,19 @@ record arcmax.observation.registry-packaging/1 : observation {
     observed_at git:ef48d2276a8f9d9be520d61eb772fcb5c9d88230
     method command
     watches [ "Cargo.toml" ]
+    author "dk"
+}
+
+record arcmax.observation.tornado-table-encoder-corruption/1 : observation {
+    title "Tornado levels 3-10 wrote undecodable data when the table filter fired"
+    state verified
+    scope [ path "src/codec/tornado/**" ]
+    statement """
+        The ported tornado encoder lost data at levels 3-10 on inputs with detected tables: 8 of 8 table-like inputs failed to roundtrip at each level. The defect is in the encoder: the decoder read all 21 streams made by the official Arc.exe exactly. By code reading, matches can jump over a table start so its token and all later ones are never written, and the arithmetic encoder did not push a table's item count to the recent-distance list. Such archives cannot be repaired by a decoder change. Separately, flipped bytes in an arithmetic stream panicked the decoder in 32 of 408 trials.
+        """
+    observed_at git:a2127e49b605aa0e7e77f899acfc3fd9c2e93a3e
+    method instrumented
+    watches [ "src/codec/tornado/**" ]
     author "dk"
 }
 

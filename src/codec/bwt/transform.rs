@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 
 use super::bwt_err;
-use crate::codec::grzip_native::sais_slice;
+use super::sais::sais_slice;
 use crate::error::Result;
 
 const LANES: usize = 8;

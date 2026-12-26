@@ -1,21 +1,155 @@
+use super::lzp::{copy_match, error, match_length, LzpOptions, Positions};
+use super::traits::{Codec, CodecReport, Direction, MemoryUsage};
+use crate::error::Result;
 use std::io::{Read, Write};
 
-use crate::codec::framing;
-use crate::codec::lzp::LzpOptions;
-use crate::codec::traits::{Codec, CodecReport, Direction, MemoryUsage};
-use crate::error::{ArcError, Result};
+const ESC: u8 = 0xf2;
+const MASK: u8 = 0x0c;
+const MORE: u8 = 255 ^ MASK;
 
-const MATCH_FLAG: u8 = 0xF2;
-const RUN_FLAG: u8 = 0xF3;
-const XOR_FLAG: u8 = 0xFF ^ RUN_FLAG;
+struct Predictor {
+    table: Positions<usize>,
+    mask: usize,
+}
+
+impl Predictor {
+    fn new(bits: u8, size: usize) -> Result<Self> {
+        if bits > 28 {
+            return Err(error("hash bits exceed 28"));
+        }
+        Ok(Self {
+            table: Positions::new(bits, size),
+            mask: (1 << bits) - 1,
+        })
+    }
+
+    #[inline]
+    fn replace(&mut self, word: u32, pos: usize) -> usize {
+        let key = ((word >> 15) ^ word ^ (word >> 3)) as usize & self.mask;
+        std::mem::replace(self.table.slot(key), pos)
+    }
+}
+
+#[inline]
+fn context(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes[bytes.len() - 4..].try_into().unwrap())
+}
+
+pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<Vec<u8>> {
+    let mut predictor = Predictor::new(hash_size_log, input.len())?;
+    if input.len() <= 4 {
+        return Ok(input.to_vec());
+    }
+    let mut coded = Vec::with_capacity(input.len());
+    coded.extend_from_slice(&input[..4]);
+    let mut pos = 4;
+    while pos < input.len() {
+        let source = predictor.replace(context(&input[..pos]), pos);
+        let byte = input[pos];
+        if source == 0 {
+            coded.push(byte);
+            pos += 1;
+            continue;
+        }
+        let len = match_length(input, pos, source, min_match.max(1));
+        if len == 0 {
+            coded.push(byte);
+            if byte == ESC {
+                coded.push(MASK);
+            }
+            pos += 1;
+            continue;
+        }
+        coded.push(ESC);
+        let count = len - min_match + 1;
+        coded.extend(std::iter::repeat_n(MORE, count / 255));
+        coded.push((count % 255) as u8 ^ MASK);
+        pos += len;
+    }
+    Ok(coded)
+}
+
+fn read_count(tokens: &mut std::slice::Iter<'_, u8>) -> Result<usize> {
+    let mut count = 0usize;
+    for &b in tokens {
+        count = count
+            .checked_add((b ^ MASK) as usize)
+            .ok_or_else(|| error("count overflow"))?;
+        if b != MORE {
+            return Ok(count);
+        }
+    }
+    Err(error("truncated count"))
+}
+
+pub fn lzp_decode(
+    input: &[u8],
+    expected_len: usize,
+    min_match: usize,
+    hash_size_log: u8,
+) -> Result<Vec<u8>> {
+    let mut predictor = Predictor::new(hash_size_log, input.len())?;
+    let start = input.len().min(4);
+    if start > expected_len {
+        return Err(error("prefix exceeds output limit"));
+    }
+    let mut output = Vec::with_capacity(input.len().min(expected_len));
+    output.extend_from_slice(&input[..start]);
+    let mut word = if start == 4 { context(&output) } else { 0 };
+    let mut tokens = input[start..].iter();
+    while let Some(&byte) = tokens.next() {
+        let pos = output.len();
+        let source = predictor.replace(word, pos);
+        if byte == ESC && source != 0 {
+            let count = read_count(&mut tokens)?;
+            if count > 0 {
+                let len = (count - 1)
+                    .checked_add(min_match)
+                    .ok_or_else(|| error("match length overflow"))?;
+                if len != 0 {
+                    copy_match(&mut output, source, len, expected_len)?;
+                    word = context(&output);
+                }
+                continue;
+            }
+        }
+        if pos == expected_len {
+            return Err(error("literal exceeds output limit"));
+        }
+        output.push(byte);
+        word = (word << 8) | u32::from(byte);
+    }
+    if output.len() != expected_len {
+        return Err(error("wrong uncompressed length"));
+    }
+    Ok(output)
+}
 
 pub struct LzpCodec {
     options: LzpOptions,
+    buffers: [usize; 2],
 }
 
 impl LzpCodec {
     pub fn new(options: LzpOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            buffers: [0; 2],
+        }
+    }
+
+    fn report(&mut self, raw: &Vec<u8>, coded: &Vec<u8>, direction: Direction) -> CodecReport {
+        self.buffers = [raw.capacity(), coded.capacity()];
+        let plain = raw.len() as u64;
+        let framed = coded.len() as u64 + 8;
+        let (bytes_in, bytes_out) = match direction {
+            Direction::Compress => (plain, framed),
+            Direction::Decompress => (framed, plain),
+        };
+        CodecReport {
+            bytes_in,
+            bytes_out,
+        }
     }
 }
 
@@ -25,218 +159,43 @@ impl Codec for LzpCodec {
     }
 
     fn compress(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
-        let mut source = Vec::new();
-        input.read_to_end(&mut source)?;
-        let uncompressed_len = source.len();
-
-        let compressed = lzp_encode(&source, self.options.min_match, self.options.hash_size_log)?;
-
-        framing::write_size_header(uncompressed_len, output)?;
-        output.write_all(&compressed)?;
-
-        Ok(CodecReport {
-            bytes_in: uncompressed_len as u64,
-            bytes_out: (framing::SIZE_HEADER_LEN + compressed.len()) as u64,
-        })
+        self.options.validate()?;
+        let mut raw = Vec::new();
+        input.read_to_end(&mut raw)?;
+        let coded = lzp_encode(&raw, self.options.min_match, self.options.hash_size_log)?;
+        output.write_all(&(raw.len() as u64).to_le_bytes())?;
+        output.write_all(&coded)?;
+        Ok(self.report(&raw, &coded, Direction::Compress))
     }
 
     fn decompress(&mut self, input: &mut dyn Read, output: &mut dyn Write) -> Result<CodecReport> {
-        let expected_len = framing::read_size_header(input)?;
-
-        let mut compressed = Vec::new();
-        input.read_to_end(&mut compressed)?;
-        let bytes_in = (framing::SIZE_HEADER_LEN + compressed.len()) as u64;
-
-        let decompressed = lzp_decode(
-            &compressed,
-            expected_len,
+        self.options.validate()?;
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let expected =
+            usize::try_from(u64::from_le_bytes(header)).map_err(|_| error("length overflow"))?;
+        let mut coded = Vec::new();
+        input.read_to_end(&mut coded)?;
+        let raw = lzp_decode(
+            &coded,
+            expected,
             self.options.min_match,
             self.options.hash_size_log,
         )?;
-
-        output.write_all(&decompressed)?;
-
-        Ok(CodecReport {
-            bytes_in,
-            bytes_out: decompressed.len() as u64,
-        })
+        output.write_all(&raw)?;
+        Ok(self.report(&raw, &coded, Direction::Decompress))
     }
 
-    fn memory_usage(&self, _direction: Direction) -> MemoryUsage {
-        let hash_bytes = (1usize << self.options.hash_size_log) * 4;
+    fn memory_usage(&self, direction: Direction) -> MemoryUsage {
+        let [raw, coded] = self.buffers;
+        let (read, write) = match direction {
+            Direction::Compress => (raw, coded),
+            Direction::Decompress => (coded, raw),
+        };
         MemoryUsage {
-            working_bytes: hash_bytes as u64,
-            ..MemoryUsage::default()
+            read_bytes: read as u64,
+            write_bytes: write as u64,
+            working_bytes: (size_of::<usize>() as u64) << self.options.hash_size_log.min(28),
         }
     }
-}
-
-pub fn lzp_encode(input: &[u8], min_match: usize, hash_size_log: u8) -> Result<Vec<u8>> {
-    if input.len() < 4 {
-        return Ok(input.to_vec());
-    }
-
-    let mask = ((1u32 << hash_size_log) - 1) as usize;
-    let mut table = vec![0u32; mask + 1];
-
-    let mut out = Vec::with_capacity(input.len());
-    out.extend_from_slice(&input[..4]);
-
-    let mut ctx = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
-    let mut in_pos: usize = 4;
-
-    while in_pos < input.len() {
-        if out.len() >= input.len() {
-            return Err(ArcError::Codec {
-                codec: "lzp",
-                message: "not compressible".into(),
-            });
-        }
-
-        let hash = hash_ctx(ctx, mask);
-        let hist = table[hash] as usize;
-        table[hash] = in_pos as u32;
-
-        if hist != 0 {
-            let match_len = count_match(input, in_pos, hist);
-
-            if match_len >= min_match {
-                in_pos += match_len;
-                ctx = read_ctx(input, in_pos);
-
-                let mut run = match_len - min_match + 1;
-                out.push(MATCH_FLAG);
-                loop {
-                    if run > 254 {
-                        out.push(RUN_FLAG);
-                        if out.len() >= input.len() {
-                            return Err(ArcError::Codec {
-                                codec: "lzp",
-                                message: "not compressible".into(),
-                            });
-                        }
-                        run -= 255;
-                    } else {
-                        out.push((run as u8) ^ XOR_FLAG);
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            let ch = input[in_pos];
-            in_pos += 1;
-            ctx = (ctx << 8) | ch as u32;
-            out.push(ch);
-            if ch == MATCH_FLAG {
-                out.push(XOR_FLAG);
-            }
-        } else {
-            let ch = input[in_pos];
-            in_pos += 1;
-            ctx = (ctx << 8) | ch as u32;
-            out.push(ch);
-        }
-    }
-
-    Ok(out)
-}
-
-pub fn lzp_decode(
-    input: &[u8],
-    expected_len: usize,
-    min_match: usize,
-    hash_size_log: u8,
-) -> Result<Vec<u8>> {
-    if input.len() < 4 {
-        return Ok(input.to_vec());
-    }
-
-    let mask = ((1u32 << hash_size_log) - 1) as usize;
-    let mut table = vec![0u32; mask + 1];
-
-    let mut out = Vec::with_capacity(expected_len);
-    out.extend_from_slice(&input[..4]);
-
-    let mut ctx = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
-    let mut in_pos: usize = 4;
-
-    while in_pos < input.len() {
-        let hash = hash_ctx(ctx, mask);
-        let hist = table[hash] as usize;
-        table[hash] = out.len() as u32;
-
-        if hist != 0 {
-            let byte = input[in_pos];
-            in_pos += 1;
-
-            if byte != MATCH_FLAG {
-                ctx = (ctx << 8) | byte as u32;
-                out.push(byte);
-            } else {
-                let mut count: usize = 0;
-                loop {
-                    if in_pos >= input.len() {
-                        return Err(ArcError::Codec {
-                            codec: "lzp",
-                            message: "truncated match run-length".into(),
-                        });
-                    }
-                    let b = input[in_pos];
-                    in_pos += 1;
-                    count += (b ^ XOR_FLAG) as usize;
-                    if b != RUN_FLAG {
-                        break;
-                    }
-                }
-                if count == 0 {
-                    ctx = (ctx << 8) | MATCH_FLAG as u32;
-                    out.push(MATCH_FLAG);
-                } else {
-                    let copy_len = count + min_match - 1;
-                    for i in 0..copy_len {
-                        let src = hist + i;
-                        if src >= out.len() {
-                            return Err(ArcError::Codec {
-                                codec: "lzp",
-                                message: "match references future output".into(),
-                            });
-                        }
-                        let b = out[src];
-                        out.push(b);
-                    }
-                    ctx = read_ctx(&out, out.len());
-                }
-            }
-        } else {
-            let byte = input[in_pos];
-            in_pos += 1;
-            ctx = (ctx << 8) | byte as u32;
-            out.push(byte);
-        }
-    }
-
-    Ok(out)
-}
-
-#[inline]
-fn hash_ctx(ctx: u32, mask: usize) -> usize {
-    (((ctx >> 15) ^ ctx ^ (ctx >> 3)) as usize) & mask
-}
-
-#[inline]
-fn count_match(input: &[u8], a: usize, b: usize) -> usize {
-    input[a..]
-        .iter()
-        .zip(input[b..].iter())
-        .take_while(|(x, y)| x == y)
-        .count()
-}
-
-#[inline]
-fn read_ctx(buf: &[u8], pos: usize) -> u32 {
-    if pos < 4 {
-        return 0;
-    }
-    u32::from_be_bytes([buf[pos - 4], buf[pos - 3], buf[pos - 2], buf[pos - 1]])
 }

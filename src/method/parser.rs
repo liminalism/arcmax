@@ -77,11 +77,11 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
     match name.as_str() {
         "" | "store" | "storing" => Ok(Method::Store),
         "tornado" | "tor" => parse_tornado(&params),
-        "rep" => parse_rep(&params),
-        "srep" => parse_srep(&params),
-        "dict" => parse_dict(&params),
-        "lzp" => parse_lzp(&params),
-        "grzip" => parse_grzip(&params),
+        "rep" => parse_rep_options(&params).map(Method::Rep),
+        "srep" => parse_srep_options(&params).map(Method::Srep),
+        "dict" => parse_dict_options(&params).map(Method::Dict),
+        "lzp" => LzpOptions::parse(&owned(&params)).map(Method::Lzp),
+        "grzip" => GrzipOptions::parse(&owned(&params)).map(Method::Grzip),
         "bwt" => parse_bwt(&params),
         "lzma" => parse_lzma(false, &params),
         "lzma2" => parse_lzma(true, &params),
@@ -93,8 +93,8 @@ fn parse_stage(stage: &str) -> Result<Method, ArcError> {
         "ppmdj" => parse_ppmd(PpmdVariant::J, &params),
         "rar3ppmd" | "ppmdrar3" | "ppmd-rar3" => parse_ppmd(PpmdVariant::Rar3, &params),
         "ppmdg" => parse_ppmd(PpmdVariant::G, &params),
-        "mm" => parse_mm(&params),
-        "tta" => parse_tta(&params),
+        "mm" => parse_mm_options(&params).map(Method::Mm),
+        "tta" => parse_tta_options(&params).map(Method::Tta),
         "delta" => parse_delta(&params),
         "exe" | "bcj" | "bcj_x86" | "bcj-x86" | "x86" => Ok(Method::BcjX86(BcjX86Options)),
         "adaptive" | "auto" => Ok(Method::Adaptive),
@@ -191,10 +191,11 @@ fn parse_lzma(lzma2: bool, params: &[&str]) -> Result<Method, ArcError> {
     Ok(Method::Lzma(options))
 }
 
-fn parse_srep(params: &[&str]) -> Result<Method, ArcError> {
+pub(crate) fn parse_srep_options<S: AsRef<str>>(params: &[S]) -> Result<SrepConfig, ArcError> {
     use crate::srep::config::{Acceleration, Method as SrepMethod};
     let mut config = SrepConfig::default();
     for param in params {
+        let param = param.as_ref().to_ascii_lowercase();
         if let Some(v) = param.strip_prefix('m') {
             config.method = match v {
                 "0" => SrepMethod::M0,
@@ -210,9 +211,9 @@ fn parse_srep(params: &[&str]) -> Result<Method, ArcError> {
                 }
             };
         } else if let Some(v) = param.strip_prefix('b') {
-            config.block_size = parse_size(v)?;
+            config.block_size = parse_size(v)?.max(4096);
         } else if let Some(v) = param.strip_prefix('l') {
-            config.min_match = parse_usize(v, param)?;
+            config.min_match = parse_usize(v, &param)?;
         } else if let Some(v) = param.strip_prefix('a') {
             let accel = v.parse::<u8>().map_err(|_| {
                 ArcError::InvalidMethod(format!("invalid SREP acceleration: {param}"))
@@ -224,12 +225,13 @@ fn parse_srep(params: &[&str]) -> Result<Method, ArcError> {
             )));
         }
     }
-    Ok(Method::Srep(config))
+    Ok(config)
 }
 
-fn parse_rep(params: &[&str]) -> Result<Method, ArcError> {
+pub(crate) fn parse_rep_options(params: &[impl AsRef<str>]) -> Result<RepOptions, ArcError> {
     let mut options = RepOptions::default();
     for param in params {
+        let param = param.as_ref();
         if let Some(v) = param.strip_prefix("mem") {
             options.block_size = parse_size(v)?;
         } else if let Some(v) = param.strip_prefix('b') {
@@ -251,7 +253,7 @@ fn parse_rep(params: &[&str]) -> Result<Method, ArcError> {
         } else if param.ends_with('%') {
             let n = param.trim_end_matches('%');
             options.min_compression = parse_i32(n, param)?;
-        } else if *param == "f" {
+        } else if param == "f" {
             options.amplifier = 99;
         } else {
             match param.parse::<i32>() {
@@ -260,18 +262,19 @@ fn parse_rep(params: &[&str]) -> Result<Method, ArcError> {
             }
         }
     }
-    Ok(Method::Rep(options))
+    Ok(options)
 }
 
-fn parse_dict(params: &[&str]) -> Result<Method, ArcError> {
+pub(crate) fn parse_dict_options(params: &[impl AsRef<str>]) -> Result<DictOptions, ArcError> {
     let mut options = DictOptions::default();
     for param in params {
-        if *param == "p" {
+        let param = param.as_ref();
+        if param == "p" {
             options.min_large_cnt = 8192;
             options.min_medium_cnt = 400;
             options.min_small_cnt = 100;
             options.min_ratio = 4;
-        } else if *param == "f" {
+        } else if param == "f" {
             options.min_large_cnt = 2048;
             options.min_medium_cnt = 100;
             options.min_small_cnt = 50;
@@ -298,7 +301,7 @@ fn parse_dict(params: &[&str]) -> Result<Method, ArcError> {
             }
         }
     }
-    Ok(Method::Dict(options))
+    Ok(options)
 }
 
 fn parse_encryption(name: &str, params: &[&str]) -> Result<Method, ArcError> {
@@ -444,20 +447,6 @@ fn parse_tornado(params: &[&str]) -> Result<Method, ArcError> {
     Ok(Method::Tornado(TornadoOptions::preset(level)?))
 }
 
-fn parse_lzp(params: &[&str]) -> Result<Method, ArcError> {
-    let mut options = LzpOptions::default();
-    for param in params {
-        if let Some(value) = param.strip_prefix('m') {
-            options.min_match = parse_usize(value, param)?;
-        } else if let Some(value) = param.strip_prefix('h') {
-            options.hash_size_log = value
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid LZP hash size: {param}")))?;
-        }
-    }
-    Ok(Method::Lzp(options))
-}
-
 fn parse_jxl(params: &[&str]) -> Result<Method, ArcError> {
     let mut options = JxlOptions::default();
     for param in params {
@@ -484,19 +473,6 @@ fn parse_bwt(params: &[&str]) -> Result<Method, ArcError> {
         ));
     }
     Ok(Method::Bwt(opts))
-}
-
-fn parse_grzip(params: &[&str]) -> Result<Method, ArcError> {
-    let mode = params
-        .first()
-        .map(|value| {
-            value
-                .parse::<i32>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid GRZip mode: {value}")))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    Ok(Method::Grzip(GrzipOptions { mode }))
 }
 
 fn parse_ppmd(variant: PpmdVariant, params: &[&str]) -> Result<Method, ArcError> {
@@ -537,102 +513,121 @@ fn parse_ppmd(variant: PpmdVariant, params: &[&str]) -> Result<Method, ArcError>
     Ok(Method::Ppmd(options))
 }
 
-fn parse_mm(params: &[&str]) -> Result<Method, ArcError> {
-    let mut options = MmOptions::default();
-    for param in params {
-        let lower = param.to_ascii_lowercase();
-        if lower == "d" || lower == "d1" {
-            options.skip_header = true;
-        } else if lower == "d0" {
-            options.skip_header = false;
-        } else if lower == "f" || lower == "f1" {
-            options.is_float = true;
-        } else if lower == "f0" {
-            options.is_float = false;
-        } else if lower == "r" {
-            options.reorder = 1;
-        } else if let Some(v) = lower.strip_prefix('r') {
-            options.reorder = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM reorder: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('c') {
-            options.num_chan = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM channels: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('w') {
-            options.word_size = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM word_size: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('o') {
-            options.offset = parse_size_u32(v)?;
-        } else if let Some(v) = lower.strip_prefix('m') {
-            options.mode = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid MM mode: {param}")))?;
-        } else if let Ok(mode) = lower.parse::<u8>() {
-            options.mode = mode;
-        } else {
-            return Err(ArcError::InvalidMethod(format!(
-                "unknown MM parameter: {param}"
-            )));
-        }
-    }
-    Ok(Method::Mm(options))
+fn owned(params: &[&str]) -> Vec<String> {
+    params.iter().map(|param| param.to_string()).collect()
 }
 
-fn parse_tta(params: &[&str]) -> Result<Method, ArcError> {
-    let mut options = TtaOptions::default();
-    for param in params {
+fn parse_number(value: &str, codec: &str, param: &str) -> Result<u8, ArcError> {
+    value
+        .parse()
+        .map_err(|_| ArcError::InvalidMethod(format!("invalid {codec} parameter: {param}")))
+}
+
+struct PcmParams {
+    level: u8,
+    skip_header: bool,
+    is_float: bool,
+    num_chan: u8,
+    word_size: u8,
+    offset: u32,
+    raw: u8,
+}
+
+impl PcmParams {
+    fn set(&mut self, codec: &str, param: &str) -> Result<(), ArcError> {
         let lower = param.to_ascii_lowercase();
-        if lower == "d" || lower == "d1" {
-            options.skip_header = true;
-        } else if lower == "d0" {
-            options.skip_header = false;
-        } else if lower == "f" || lower == "f1" {
-            options.is_float = true;
-        } else if lower == "f0" {
-            options.is_float = false;
-        } else if lower == "r" {
-            options.raw_data = 1;
-        } else if let Some(v) = lower.strip_prefix('r') {
-            options.raw_data = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA raw_data: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('c') {
-            options.num_chan = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA channels: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('w') {
-            options.word_size = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA word_size: {param}")))?;
-        } else if let Some(v) = lower.strip_prefix('o') {
-            options.offset = parse_size_u32(v)?;
-        } else if let Some(v) = lower.strip_prefix('m') {
-            options.level = v
-                .parse::<u8>()
-                .map_err(|_| ArcError::InvalidMethod(format!("invalid TTA level: {param}")))?;
-        } else if let Ok(level) = lower.parse::<u8>() {
-            options.level = level;
-        } else {
+        if let Some((channels, bits)) = lower.split_once('*') {
+            let integer = bits.strip_suffix('f');
+            self.is_float |= integer.is_some();
+            self.num_chan = parse_number(channels, codec, param)?;
+            self.word_size = parse_number(integer.unwrap_or(bits), codec, param)?;
+            return Ok(());
+        }
+        match lower.as_str() {
+            "s" | "d" => self.skip_header = true,
+            "f" | "f1" => self.is_float = true,
+            "f0" => self.is_float = false,
+            "r" => self.raw = 1,
+            _ => return self.set_number(codec, &lower),
+        }
+        Ok(())
+    }
+
+    fn set_number(&mut self, codec: &str, param: &str) -> Result<(), ArcError> {
+        if let Some(offset) = param.strip_prefix('o') {
+            self.offset = parse_size_u32(offset)?;
+            return Ok(());
+        }
+        let digits = param.find(|c: char| c.is_ascii_digit()).unwrap_or(param.len());
+        let (key, value) = param.split_at(digits);
+        let number = parse_number(value, codec, param)?;
+        match key {
+            "" | "m" | "d" => self.level = number,
+            "c" => self.num_chan = number,
+            "w" => self.word_size = number,
+            "r" => self.raw = number,
+            _ => {
+                return Err(ArcError::InvalidMethod(format!(
+                    "unknown {codec} parameter: {param}"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    fn parse<S: AsRef<str>>(codec: &str, level: u8, params: &[S]) -> Result<Self, ArcError> {
+        let mut parsed = Self {
+            level,
+            skip_header: false,
+            is_float: false,
+            num_chan: 0,
+            word_size: 0,
+            offset: 0,
+            raw: 0,
+        };
+        for param in params {
+            parsed.set(codec, param.as_ref())?;
+        }
+        if parsed.raw > 1 {
             return Err(ArcError::InvalidMethod(format!(
-                "unknown TTA parameter: {param}"
+                "{codec} r must be 0 or 1, got {}",
+                parsed.raw
             )));
         }
+        Ok(parsed)
     }
-    if options.level > 3 {
+}
+
+pub(crate) fn parse_mm_options<S: AsRef<str>>(params: &[S]) -> Result<MmOptions, ArcError> {
+    let parsed = PcmParams::parse("MM", MmOptions::default().mode, params)?;
+    Ok(MmOptions {
+        mode: parsed.level,
+        skip_header: parsed.skip_header,
+        is_float: parsed.is_float,
+        num_chan: parsed.num_chan,
+        word_size: parsed.word_size,
+        offset: parsed.offset,
+        reorder: parsed.raw,
+    })
+}
+
+pub(crate) fn parse_tta_options<S: AsRef<str>>(params: &[S]) -> Result<TtaOptions, ArcError> {
+    let parsed = PcmParams::parse("TTA", TtaOptions::default().level, params)?;
+    if parsed.level > 3 {
         return Err(ArcError::InvalidMethod(format!(
             "TTA level must be 0..=3, got {}",
-            options.level
+            parsed.level
         )));
     }
-    if options.raw_data > 1 {
-        return Err(ArcError::InvalidMethod(format!(
-            "TTA raw_data must be 0..=1, got {}",
-            options.raw_data
-        )));
-    }
-    Ok(Method::Tta(options))
+    Ok(TtaOptions {
+        level: parsed.level,
+        skip_header: parsed.skip_header,
+        is_float: parsed.is_float,
+        num_chan: parsed.num_chan,
+        word_size: parsed.word_size,
+        offset: parsed.offset,
+        raw_data: parsed.raw,
+    })
 }
 
 fn parse_delta(params: &[&str]) -> Result<Method, ArcError> {
@@ -880,6 +875,10 @@ fn parse_usize(value: &str, original: &str) -> Result<usize, ArcError> {
 
 fn parse_size(value: &str) -> Result<usize, ArcError> {
     let lower = value.to_ascii_lowercase();
+    let lower = match lower.strip_suffix('b') {
+        Some(unit) if unit.ends_with(['k', 'm', 'g']) => unit,
+        _ => lower.as_str(),
+    };
     let (digits, multiplier) = if let Some(digits) = lower.strip_suffix('g') {
         (digits, 1024usize * 1024 * 1024)
     } else if let Some(digits) = lower.strip_suffix('m') {
@@ -887,7 +886,7 @@ fn parse_size(value: &str) -> Result<usize, ArcError> {
     } else if let Some(digits) = lower.strip_suffix('k') {
         (digits, 1024usize)
     } else {
-        (lower.as_str(), 1usize)
+        (lower, 1usize)
     };
 
     let base = digits
@@ -949,6 +948,17 @@ fn parse_size_u32(value: &str) -> Result<u32, ArcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_accept_freearc_unit_spelling() {
+        for spec in ["rep:1m", "rep:1mb", "rep:b1MB", "rep:1024kb"] {
+            let Method::Rep(options) = Method::from_str(spec).unwrap() else {
+                panic!("{spec}");
+            };
+            assert_eq!(options.block_size, 1 << 20, "{spec}");
+        }
+        assert!(Method::from_str("rep:1xb").is_err());
+    }
 
     #[test]
     fn bwt_parses_and_displays_canonically() {

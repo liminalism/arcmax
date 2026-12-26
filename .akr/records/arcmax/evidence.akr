@@ -13,3 +13,16 @@ record arcmax.evidence.signoff-arcmax-milestone-density-codecs-bench/1 : evidenc
     author "dk"
     created_at 2026-12-26
 }
+
+record arcmax.evidence.signoff-arcmax-work-tornado-independent-interop/1 : evidence {
+    title "Manual signoff for `interop` on arcmax.work.tornado-independent"
+    state verified
+    result pass
+    method manual
+    observed_at git:a2127e49b605aa0e7e77f899acfc3fd9c2e93a3e
+    summary """
+        Arc.exe 0.67 extracted archives written at tornado levels 1 to 16 (tor:0 is written as tor:1), table data included; 81 Arc.exe and earlier arcmax vectors decode.
+        """
+    author "dk"
+    created_at 2026-12-26
+}

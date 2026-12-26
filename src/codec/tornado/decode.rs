@@ -1,277 +1,385 @@
-use std::io::Read;
-use std::io::Write;
+use std::io::{Error, ErrorKind, Read, Write};
 
-use crate::codec::tornado::arith::Lz77ArithDecoder;
-use crate::codec::tornado::format::{EncodingMethod, TornadoHeader};
-use crate::codec::tornado::huffman::{BitDecoder, Lz77HuffDecoder};
-use crate::codec::tornado::lz77::LzWindow;
-use crate::codec::tornado::table::undiff_table;
 use crate::error::{ArcError, Result};
 
-pub(super) const IMPOSSIBLE_LEN: u32 = (i32::MAX / 2) as u32;
-pub(super) const IMPOSSIBLE_DIST: u32 = (i32::MAX / 2) as u32;
+use super::format::{Recent, Slots, DIST, END, FIXED, LENGTH, REBUILD, REPEAT, SYMBOLS};
+use super::history::History;
+use super::model::{Counts, Frequencies, Tree, ROOT, TOTAL};
+use super::{EntropyKind, TornadoHeader};
 
 pub fn decompress<R: Read, W: Write>(input: &mut R, output: &mut W) -> Result<()> {
-    let header = TornadoHeader::read_from(input)?;
-    match header.encoding {
-        EncodingMethod::Storing | EncodingMethod::ByteCoder => {
-            decompress_bytecoder(input, output, &header)
-        }
-        EncodingMethod::BitCoder => decompress_bitcoder(input, output, &header),
-        EncodingMethod::HuffmanCoder => decompress_huffcoder(input, output, &header),
-        EncodingMethod::ArithmeticCoder => decompress_aricoder(input, output, &header),
-    }
+    decode_stream(input, output).map(|_| ())
 }
 
-fn decompress_bytecoder<R: Read, W: Write>(
-    input: &mut R,
-    output: &mut W,
-    header: &TornadoHeader,
-) -> Result<()> {
-    let mut dec = ByteDecoder::new(input);
-    let mut window = LzWindow::new(header.buf_size as usize);
-    let minlen = header.min_match_len as u32;
-
-    loop {
-        let kind = dec.advance()?;
-
-        if kind == 0 {
-            let byte = dec.read_u8()?;
-            window.push_literal(byte, output)?;
-        } else {
-            let (len, dist) = dec.decode_match(minlen, kind)?;
-            if len == IMPOSSIBLE_LEN && dist == IMPOSSIBLE_DIST {
-                break;
-            }
-            window.copy_match(dist as usize, len as usize, output)?;
-        }
+pub(super) fn decode_stream(
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(u64, usize)> {
+    let header = TornadoHeader::read(input)?;
+    let mut history = History::new(output, header.window);
+    let min = header.min_len as usize;
+    match header.method {
+        EntropyKind::Store | EntropyKind::Byte => byte_stream(input, &mut history, min)?,
+        EntropyKind::Bit => fixed_stream(input, &mut history, min)?,
+        EntropyKind::Huffman => adaptive_stream(Huffman::new(input), &mut history, min)?,
+        EntropyKind::Arithmetic => adaptive_stream(Arithmetic::new(input)?, &mut history, min)?,
     }
-
-    Ok(())
-}
-
-struct ByteDecoder<R: Read> {
-    reader: R,
-    flags: u32,
-    flagpos: u32,
-    dist: u32,
-}
-
-impl<R: Read> ByteDecoder<R> {
-    fn new(reader: R) -> Self {
-        Self {
-            reader,
-            flags: 0,
-            flagpos: 1,
-            dist: 0,
-        }
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        let mut b = [0u8; 1];
-        self.reader.read_exact(&mut b).map_err(byte_io_err)?;
-        Ok(b[0])
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16> {
-        let mut b = [0u8; 2];
-        self.reader.read_exact(&mut b).map_err(byte_io_err)?;
-        Ok(u16::from_le_bytes(b))
-    }
-
-    fn read_u24_le(&mut self) -> Result<u32> {
-        let mut b = [0u8; 3];
-        self.reader.read_exact(&mut b).map_err(byte_io_err)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], 0]))
-    }
-
-    fn read_u32_le(&mut self) -> Result<u32> {
-        let mut b = [0u8; 4];
-        self.reader.read_exact(&mut b).map_err(byte_io_err)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn advance(&mut self) -> Result<u32> {
-        self.flagpos -= 1;
-        if self.flagpos != 0 {
-            self.flags >>= 2;
-        } else {
-            self.flagpos = 16;
-            self.flags = self.read_u32_le()?;
-        }
-        Ok(self.flags & 3)
-    }
-
-    fn decode_match(&mut self, minlen: u32, kind: u32) -> Result<(u32, u32)> {
-        let raw_len = match kind {
-            1 => {
-                let x = self.read_u16_le()? as u32;
-                self.dist = x & 0xFFF;
-                x >> 12
-            }
-            2 => {
-                let x = self.read_u24_le()?;
-                self.dist = x & 0x3_FFFF;
-                x >> 18
-            }
-            3 => {
-                let mut first = self.read_u8()? as u32;
-                if first == 255 {
-                    self.dist = (self.read_u8()? as u32) << 24;
-                    first = self.read_u8()? as u32;
-                } else {
-                    self.dist = 0;
-                }
-                let raw = if first == 254 {
-                    let hi = self.read_u24_le()? << 8;
-                    hi + self.read_u8()? as u32
-                } else {
-                    first
-                };
-                self.dist += self.read_u24_le()?;
-                raw
-            }
-            _ => unreachable!(),
-        };
-        Ok((minlen.wrapping_add(raw_len), self.dist))
-    }
-}
-
-// Tables derived from LZ77_Coder.cpp constants:
-//   extra_lbits[8] = {0,0,0,1,2,4,8,30}
-//   extra_dbits[32] = {4,4,5,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,14,14,15,15,16,17,18,19,21,23,30}
-
-const LC_EXTRA: [u32; 8] = [0, 0, 0, 1, 2, 4, 8, 30];
-const LC_BASE: [u32; 8] = [0, 1, 2, 3, 5, 9, 25, 281];
-
-const DC_EXTRA: [u32; 32] = [
-    4, 4, 5, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 17,
-    18, 19, 21, 23, 30,
-];
-const DC_BASE: [u32; 32] = [
-    0, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
-    12288, 16384, 24576, 32768, 49152, 65536, 98304, 131_072, 196_608, 327_680, 589_824, 1_114_112,
-    3_211_264, 11_599_872,
-];
-
-fn decompress_bitcoder<R: Read, W: Write>(
-    input: &mut R,
-    output: &mut W,
-    header: &TornadoHeader,
-) -> Result<()> {
-    let mut dec = BitDecoder::new(input);
-    let mut window = LzWindow::new(header.buf_size as usize);
-    let minlen = header.min_match_len as u32;
-
-    loop {
-        let x = dec.getbits(9)?;
-        if x < 256 {
-            window.push_literal(x as u8, output)?;
-        } else {
-            let lcode = (x >> 5) - 8;
-            let dcode = (x & 31) as usize;
-            let lbits = LC_EXTRA[lcode as usize];
-            let lbase = LC_BASE[lcode as usize];
-            let dbits = DC_EXTRA[dcode];
-            let dbase = DC_BASE[dcode];
-            let len = minlen + lbase + dec.getbits(lbits)?;
-            let dist = dbase + dec.getbits(dbits)?;
-            if len == IMPOSSIBLE_LEN && dist == IMPOSSIBLE_DIST {
-                break;
-            }
-            window.copy_match(dist as usize, len as usize, output)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn decompress_huffcoder<R: Read, W: Write>(
-    input: &mut R,
-    output: &mut W,
-    header: &TornadoHeader,
-) -> Result<()> {
-    let mut dec = Lz77HuffDecoder::new(input);
-    let mut window = LzWindow::new(header.buf_size as usize);
-    let minlen = header.min_match_len as u32;
-
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tables: Vec<(usize, usize, usize)> = Vec::new();
-
-    loop {
-        if dec.is_literal()? {
-            window.push_literal(dec.getchar(), &mut buf)?;
-        } else {
-            let len = dec.getlen(minlen)?;
-            let dist = dec.getdist()?;
-            if len == IMPOSSIBLE_LEN && dist == IMPOSSIBLE_DIST {
-                break;
-            }
-            if len > IMPOSSIBLE_LEN {
-                let type_n = (len - IMPOSSIBLE_LEN) as usize;
-                tables.push((buf.len(), type_n, dist as usize));
-            } else {
-                window.copy_match(dist as usize, len as usize, &mut buf)?;
-            }
-        }
-    }
-
-    for (start, n, items) in &tables {
-        let end = start + n * items;
-        if end <= buf.len() {
-            undiff_table(&mut buf, *start, *n, *items);
-        }
-    }
-
-    output.write_all(&buf)?;
-    Ok(())
-}
-
-fn decompress_aricoder<R: Read, W: Write>(
-    input: &mut R,
-    output: &mut W,
-    header: &TornadoHeader,
-) -> Result<()> {
-    let mut dec = Lz77ArithDecoder::new(input)?;
-    let mut window = LzWindow::new(header.buf_size as usize);
-    let minlen = header.min_match_len as u32;
-
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tables: Vec<(usize, usize, usize)> = Vec::new();
-
-    loop {
-        if dec.is_literal()? {
-            window.push_literal(dec.getchar(), &mut buf)?;
-        } else {
-            let len = dec.getlen(minlen)?;
-            let dist = dec.getdist()?;
-            if len == IMPOSSIBLE_LEN && dist == IMPOSSIBLE_DIST {
-                break;
-            }
-            if len > IMPOSSIBLE_LEN {
-                let type_n = (len - IMPOSSIBLE_LEN) as usize;
-                tables.push((buf.len(), type_n, dist as usize));
-            } else {
-                window.copy_match(dist as usize, len as usize, &mut buf)?;
-            }
-        }
-    }
-
-    for (start, n, items) in &tables {
-        let end = start + n * items;
-        if end <= buf.len() {
-            undiff_table(&mut buf, *start, *n, *items);
-        }
-    }
-
-    output.write_all(&buf)?;
-    Ok(())
+    history.finish()
 }
 
 #[inline]
-fn byte_io_err(e: std::io::Error) -> ArcError {
-    ArcError::Codec {
-        codec: "tornado",
-        message: e.to_string(),
+fn little<const N: usize>(input: &mut impl Read) -> Result<u32> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes[..N])?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn extended(input: &mut impl Read) -> Result<(u32, u32)> {
+    let mut first = little::<1>(input)?;
+    let mut high = 0;
+    if first == 255 {
+        high = little::<1>(input)? << 24;
+        first = little::<1>(input)?;
+    }
+    let length = if first == 254 {
+        (little::<3>(input)? << 8) | little::<1>(input)?
+    } else {
+        first
+    };
+    Ok((length, high | little::<3>(input)?))
+}
+
+fn byte_stream(input: &mut impl Read, out: &mut History<impl Write>, min: usize) -> Result<()> {
+    loop {
+        let mut kinds = little::<4>(input)?;
+        for _ in 0..16 {
+            let kind = kinds & 3;
+            kinds >>= 2;
+            let (l, d) = match kind {
+                0 => {
+                    out.literal(little::<1>(input)? as u8)?;
+                    continue;
+                }
+                1 => {
+                    let v = little::<2>(input)?;
+                    (v >> 12, v & 4095)
+                }
+                2 => {
+                    let v = little::<3>(input)?;
+                    (v >> 18, v & 262143)
+                }
+                _ => extended(input)?,
+            };
+            if l > (END - min) as u32 {
+                return Err(ArcError::InvalidArchive("oversized Tornado length"));
+            }
+            if d as usize == END && l as usize == END - min {
+                return Ok(());
+            }
+            out.copy(d as usize, min + l as usize)?;
+        }
+    }
+}
+
+fn truncated() -> ArcError {
+    Error::from(ErrorKind::UnexpectedEof).into()
+}
+
+struct Bits<R> {
+    input: R,
+    bits: u64,
+    available: u8,
+    padding: u8,
+}
+
+impl<R: Read> Bits<R> {
+    fn new(input: R) -> Self {
+        Self {
+            input,
+            bits: 0,
+            available: 0,
+            padding: 0,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) -> Result<()> {
+        if self.padding != 0 {
+            return Err(truncated());
+        }
+        let mut word = [0; 4];
+        let mut count = 0;
+        while count < word.len() {
+            match self.input.read(&mut word[count..]) {
+                Ok(0) => break,
+                Ok(n) => count += n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.padding = 32 - 8 * count as u8;
+        self.bits |= u64::from(u32::from_le_bytes(word)) << self.available;
+        self.available += 32;
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.available < self.padding {
+            return Err(truncated());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn take(&mut self, n: u8) -> Result<u32> {
+        if self.available < n {
+            self.refill()?;
+        }
+        let v = self.bits as u32 & ((1 << n) - 1);
+        self.drop_bits(n);
+        Ok(v)
+    }
+
+    #[inline]
+    fn drop_bits(&mut self, n: u8) {
+        self.bits >>= n;
+        self.available -= n;
+    }
+}
+
+fn fixed_stream(input: &mut impl Read, out: &mut History<impl Write>, min: usize) -> Result<()> {
+    let mut bits = Bits::new(input);
+    loop {
+        let v = bits.take(9)?;
+        if v < 256 {
+            out.literal(v as u8)?;
+            continue;
+        }
+        let l = (v as usize >> 5) - 8;
+        let d = v as usize & 31;
+        let len = min + (FIXED.base[l] + bits.take(FIXED.bits[l])?) as usize;
+        let distance = (DIST.base[d] + bits.take(DIST.bits[d])?) as usize;
+        if len == END && distance == END {
+            return bits.finish();
+        }
+        out.copy(distance, len)?;
+    }
+}
+
+trait Symbols {
+    fn symbol(&mut self) -> Result<usize>;
+    fn raw(&mut self, bits: u8) -> Result<u32>;
+
+    fn finish(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn value<const N: usize>(&mut self, slots: &Slots<N>, i: usize) -> Result<u32> {
+        Ok(slots.base[i] + self.raw(slots.bits[i])?)
+    }
+}
+
+fn adaptive_stream(
+    mut source: impl Symbols,
+    out: &mut History<impl Write>,
+    min: usize,
+) -> Result<()> {
+    let mut recent = Recent::default();
+    loop {
+        let s = source.symbol()?;
+        if s < 256 {
+            out.literal(s as u8)?;
+            continue;
+        }
+        if s == REPEAT {
+            out.copy(recent.0[0] as usize, 1)?;
+            continue;
+        }
+        if s >= REBUILD {
+            return Err(ArcError::InvalidArchive("reserved Tornado symbol"));
+        }
+        let v = source.value(&LENGTH, s & 15)? as usize;
+        let index = (s - 256) >> 4;
+        let d = if index < 4 {
+            recent.select(index)
+        } else {
+            let d = 1 + source.value(&DIST, index - 4)?;
+            recent.push(d);
+            d
+        };
+        if (101..=104).contains(&v) {
+            out.table(v - 100, d)?;
+            continue;
+        }
+        let len = min + v - if v > 104 { 4 } else { 0 };
+        if len == END && d as usize == END {
+            return source.finish();
+        }
+        out.copy(d as usize, len)?;
+    }
+}
+
+const PREFIX: usize = 10;
+const ENTRIES: usize = 1 << PREFIX;
+
+struct Huffman<R> {
+    bits: Bits<R>,
+    counts: Counts,
+    tree: Tree,
+    lookup: [(u16, u8); ENTRIES],
+}
+
+impl<R: Read> Huffman<R> {
+    fn new(input: R) -> Self {
+        let mut model = Self {
+            bits: Bits::new(input),
+            counts: Counts::new(),
+            tree: [[0; 2]; SYMBOLS - 1],
+            lookup: [(0, 0); ENTRIES],
+        };
+        model.rebuild(0);
+        model
+    }
+
+    #[inline(never)]
+    fn rebuild(&mut self, mode: usize) {
+        self.tree = self.counts.build(mode);
+        for (prefix, entry) in self.lookup.iter_mut().enumerate() {
+            let mut node = ROOT;
+            let mut depth = 0;
+            while node >= SYMBOLS && depth < PREFIX {
+                node = self.tree[node - SYMBOLS][(prefix >> depth) & 1] as usize;
+                depth += 1;
+            }
+            *entry = (node as u16, depth as u8);
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> Result<usize> {
+        let (mut node, mut n) = self.lookup[self.bits.bits as usize & (ENTRIES - 1)];
+        if n > self.bits.available {
+            self.bits.refill()?;
+            (node, n) = self.lookup[self.bits.bits as usize & (ENTRIES - 1)];
+        }
+        self.bits.drop_bits(n);
+        self.walk(node as usize)
+    }
+
+    #[inline]
+    fn walk(&mut self, mut node: usize) -> Result<usize> {
+        while node >= SYMBOLS {
+            node = self.tree[node - SYMBOLS][self.bits.take(1)? as usize] as usize;
+        }
+        Ok(node)
+    }
+}
+
+impl<R: Read> Symbols for Huffman<R> {
+    #[inline]
+    fn symbol(&mut self) -> Result<usize> {
+        loop {
+            let s = self.next()?;
+            if s != REBUILD {
+                self.counts.0[s] += 1;
+                return Ok(s);
+            }
+            let mode = self.bits.take(3)?;
+            self.rebuild(mode as usize);
+        }
+    }
+
+    #[inline]
+    fn raw(&mut self, bits: u8) -> Result<u32> {
+        self.bits.take(bits)
+    }
+
+    fn finish(&self) -> Result<()> {
+        self.bits.finish()
+    }
+}
+
+struct Arithmetic<R> {
+    input: R,
+    code: u32,
+    range: u32,
+    frequencies: Frequencies,
+    lookup: [u16; TOTAL],
+}
+
+impl<R: Read> Arithmetic<R> {
+    fn new(mut input: R) -> Result<Self> {
+        let mut bytes = [0; 5];
+        input.read_exact(&mut bytes)?;
+        let mut model = Self {
+            input,
+            code: u32::from_be_bytes(bytes[1..].try_into().unwrap()),
+            range: u32::MAX,
+            frequencies: Frequencies::new(),
+            lookup: [0; TOTAL],
+        };
+        model.index();
+        Ok(model)
+    }
+
+    #[inline(never)]
+    fn index(&mut self) {
+        for (s, pair) in self.frequencies.starts.windows(2).enumerate() {
+            self.lookup[pair[0] as usize..pair[1] as usize].fill(s as u16);
+        }
+    }
+
+    #[inline]
+    fn scale(&mut self, bits: u8) -> Result<u32> {
+        self.range >>= bits;
+        let k = self.code / self.range;
+        if k >= 1 << bits {
+            return Err(ArcError::InvalidArchive(
+                "invalid Tornado arithmetic interval",
+            ));
+        }
+        Ok(k)
+    }
+
+    #[inline]
+    fn advance(&mut self, start: u32, size: u32) -> Result<()> {
+        self.code -= start * self.range;
+        self.range *= size;
+        while self.range < 1 << 24 {
+            self.range <<= 8;
+            self.code = (self.code << 8) | little::<1>(&mut self.input)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn uniform(&mut self, bits: u8) -> Result<u32> {
+        let k = self.scale(bits)?;
+        self.advance(k, 1)?;
+        Ok(k)
+    }
+}
+
+impl<R: Read> Symbols for Arithmetic<R> {
+    #[inline]
+    fn symbol(&mut self) -> Result<usize> {
+        let k = self.scale(14)?;
+        let s = self.lookup[k as usize] as usize;
+        let (start, size) = self.frequencies.interval(s);
+        self.advance(start, size)?;
+        if self.frequencies.observe(s) {
+            self.index();
+        }
+        Ok(s)
+    }
+
+    #[inline]
+    fn raw(&mut self, bits: u8) -> Result<u32> {
+        match bits {
+            0 => Ok(0),
+            1..=24 => self.uniform(bits),
+            _ => Ok(self.uniform(15)? | (self.uniform(bits - 15)? << 15)),
+        }
     }
 }

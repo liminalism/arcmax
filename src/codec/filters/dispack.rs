@@ -1,7 +1,7 @@
-use crate::codec::filters::Filter;
+use super::traits::Filter;
 use crate::error::{ArcError, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct DispackOptions {
     pub min_executable_score: u8,
     pub origin: u32,
@@ -16,696 +16,14 @@ impl Default for DispackOptions {
     }
 }
 
-const F_NM: u8 = 0x0;
-const F_AM: u8 = 0x1;
-const F_MR: u8 = 0x2;
-const F_MEXTRA: u8 = 0x3;
-const F_MODE: u8 = 0x3;
-
-const F_NI: u8 = 0x00;
-const F_BI: u8 = 0x04;
-const F_WI: u8 = 0x08;
-const F_DI: u8 = 0x0c;
-const F_TYPE: u8 = 0x0c;
-
-const F_AD: u8 = 0x00;
-const F_DA: u8 = 0x04;
-const F_BR: u8 = 0x08;
-const F_DR: u8 = 0x0c;
-
-const F_ERR: u8 = 0x0f;
-
-const OP_2BYTE: u8 = 0x0f;
-const OP_OSIZE: u8 = 0x66;
-const OP_CALLF: u8 = 0x9a;
-const OP_RETNI: u8 = 0xc2;
-const OP_RETN: u8 = 0xc3;
-const OP_ENTER: u8 = 0xc8;
-const OP_INT3: u8 = 0xcc;
-const OP_CALLN: u8 = 0xe8;
-const OP_JMPF: u8 = 0xea;
-
-const ESCAPE: u8 = 0xf1;
-const JUMPTAB: u8 = 0xce;
-
-const ST_MAX: usize = 19;
-const ST_OP: usize = 0;
-const ST_SIB: usize = 1;
-const ST_CALL_IDX: usize = 2;
-const ST_DISP8_R0: usize = 3;
-const ST_JUMP8: usize = 11;
-const ST_IMM8: usize = 12;
-const ST_IMM16: usize = 13;
-const ST_IMM32: usize = 14;
-const ST_DISP32: usize = 15;
-const ST_ADDR32: usize = 16;
-const ST_CALL32: usize = 17;
-const ST_JUMP32: usize = 18;
-
-const ST_MODRM: usize = ST_OP;
-const ST_OP2: usize = ST_OP;
-const ST_AJUMP32: usize = ST_JUMP32;
-const ST_JUMPTBL_COUNT: usize = ST_OP;
-
-const HEADER_SIZE: usize = ST_MAX * 4;
-const MAXINSTR: usize = 15;
-
-// ── Opcode tables (ported directly from DisPack.cpp) ─────────────────────────
-
-#[rustfmt::skip]
-static TABLE1: [u8; 256] = [
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_DI, F_MR|F_DI, F_NM|F_BI, F_MR|F_BI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR,
-    F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR,
-    F_MR|F_BI, F_MR|F_DI, F_MR|F_BI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_AM|F_DA, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_AM|F_AD, F_AM|F_AD, F_AM|F_AD, F_AM|F_AD, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_BI, F_NM|F_DI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI,
-    F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI, F_NM|F_DI,
-    F_MR|F_BI, F_MR|F_BI, F_NM|F_WI, F_NM|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_BI, F_MR|F_DI,
-    F_NM|F_BI, F_NM|F_NI, F_NM|F_WI, F_NM|F_NI, F_NM|F_NI, F_NM|F_BI, F_ERR,     F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_BI, F_NM|F_BI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_AM|F_BR, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI, F_NM|F_BI,
-    F_AM|F_DR, F_AM|F_DR, F_AM|F_AD, F_AM|F_BR, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_NM|F_NI, F_ERR,     F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MEXTRA,  F_MEXTRA,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MEXTRA,  F_MEXTRA,
-];
-
-#[rustfmt::skip]
-static TABLE2: [u8; 256] = [
-    F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_NM|F_NI, F_ERR,
-    F_NM|F_NI, F_NM|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_ERR,     F_NM|F_NI,
-    F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_BI, F_MR|F_BI, F_MR|F_BI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_NM|F_NI,
-    F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_NI,
-    F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR,
-    F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR, F_AM|F_DR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_MR|F_NI, F_MR|F_BI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_BI, F_MR|F_NI, F_ERR,     F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_ERR,     F_ERR,     F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI, F_NM|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,
-];
-
-#[rustfmt::skip]
-static TABLEX: [u8; 32] = [
-    F_MR|F_BI, F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_DI, F_ERR,     F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_MR|F_NI,
-    F_MR|F_NI, F_MR|F_NI, F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,     F_ERR,
-    F_MR|F_NI, F_MR|F_NI, F_MR|F_NI, F_ERR,     F_MR|F_NI, F_ERR,     F_MR|F_NI, F_ERR,
-];
-
-#[inline]
-fn mtf_move_to_front(table: &mut [u32; 256], pos: usize, val: u32) -> u32 {
-    for i in (1..=pos).rev() {
-        table[i] = table[i - 1];
-    }
-    table[0] = val;
-    val
-}
-
-#[inline]
-fn mtf_add(table: &mut [u32; 256], val: u32) {
-    mtf_move_to_front(table, 255, val);
-}
-
-fn mtf_find(table: &mut [u32; 256], val: u32) -> i32 {
-    for i in 0..255usize {
-        if table[i] == val {
-            mtf_move_to_front(table, i, val);
-            return i as i32;
-        }
-    }
-    mtf_add(table, val);
-    -1
-}
-
-struct EncCtx {
-    bufs: [Vec<u8>; ST_MAX],
-    func_table: [u32; 256],
-    next_is_func: bool,
-    code_start: u32,
-    code_end: u32,
-}
-
-impl EncCtx {
-    fn new(origin: u32, size: u32) -> Self {
-        Self {
-            bufs: std::array::from_fn(|_| Vec::new()),
-            func_table: [0u32; 256],
-            next_is_func: true,
-            code_start: origin,
-            code_end: origin + size,
-        }
-    }
-
-    fn put8(&mut self, st: usize, v: u8) {
-        self.bufs[st].push(v);
-    }
-    fn put16be(&mut self, st: usize, v: u16) {
-        self.bufs[st].extend_from_slice(&v.to_be_bytes());
-    }
-    fn put32be(&mut self, st: usize, v: u32) {
-        self.bufs[st].extend_from_slice(&v.to_be_bytes());
-    }
-
-    fn copy8(&mut self, st: usize, src: &[u8], p: &mut usize) {
-        self.put8(st, src[*p]);
-        *p += 1;
-    }
-    fn copy16be(&mut self, st: usize, src: &[u8], p: &mut usize) {
-        let v = u16::from_le_bytes([src[*p], src[*p + 1]]);
-        self.put16be(st, v);
-        *p += 2;
-    }
-    fn copy32be(&mut self, st: usize, src: &[u8], p: &mut usize) {
-        let v = u32::from_le_bytes([src[*p], src[*p + 1], src[*p + 2], src[*p + 3]]);
-        self.put32be(st, v);
-        *p += 4;
-    }
-
-    fn snapshot(&self) -> [usize; ST_MAX] {
-        std::array::from_fn(|i| self.bufs[i].len())
-    }
-    fn restore(&mut self, snap: &[usize; ST_MAX]) {
-        for i in 0..ST_MAX {
-            self.bufs[i].truncate(snap[i]);
-        }
-    }
-
-    fn flush(self) -> Vec<u8> {
-        let body: usize = self.bufs.iter().map(|b| b.len()).sum();
-        let mut out = Vec::with_capacity(HEADER_SIZE + body);
-        for b in &self.bufs {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        }
-        for b in self.bufs.iter() {
-            out.extend_from_slice(b);
-        }
-        out
-    }
-}
-
-fn detect_jump_table(src: &[u8], pos: usize, code_start: u32, code_end: u32) -> usize {
-    let addr = code_start + pos as u32;
-    let max_by_range = ((code_end - addr) / 4) as usize;
-    let max_by_src = (src.len() - pos) / 4;
-    let n_max = max_by_range.min(max_by_src);
-    let mut count = 0;
-    while count < n_max {
-        let off = pos + count * 4;
-        let a = u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-        if a >= code_start && a < code_end {
-            count += 1;
-        } else {
-            break;
-        }
-    }
-    if count >= 3 {
-        count
-    } else {
-        0
-    }
-}
-
-fn process_instr(ctx: &mut EncCtx, src: &[u8], src_pos: usize, memory: u32) -> usize {
-    let nj = detect_jump_table(src, src_pos, ctx.code_start, ctx.code_end);
-    if nj > 0 {
-        let mut p = src_pos;
-        let mut remaining = nj;
-        while remaining > 0 {
-            let count = remaining.min(256);
-            ctx.put8(ST_OP, JUMPTAB);
-            ctx.put8(ST_JUMPTBL_COUNT, (count - 1) as u8);
-            for _ in 0..count {
-                let target = u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
-                p += 4;
-                let ind = mtf_find(&mut ctx.func_table, target);
-                ctx.put8(ST_CALL_IDX, (ind + 1) as u8);
-                if ind < 0 {
-                    ctx.put32be(ST_CALL32, target);
-                }
-            }
-            remaining -= count;
-        }
-        return nj * 4;
-    }
-
-    let start = src_pos;
-    let mut p = src_pos;
-    let first_byte = src[p];
-    p += 1;
-
-    if ctx.next_is_func && first_byte != OP_INT3 {
-        mtf_add(&mut ctx.func_table, memory);
-        ctx.next_is_func = false;
-    }
-
-    let (code, o16) = if first_byte == OP_OSIZE {
-        (src[p], true)
-    } else {
-        (first_byte, false)
-    };
-    if o16 {
-        p += 1;
-    }
-
-    let (flags_raw, code2) = if code == OP_2BYTE {
-        let c2 = src[p];
-        p += 1;
-        (TABLE2[c2 as usize], c2)
-    } else {
-        (TABLE1[code as usize], 0)
-    };
-
-    if code == OP_RETNI || code == OP_RETN || code == OP_INT3 {
-        ctx.next_is_func = true;
-    }
-
-    let flags = if flags_raw == F_MEXTRA {
-        let modrm = src[p];
-        let idx = ((modrm >> 3) & 7) as usize
-            | ((code as usize & 0x01) << 3)
-            | ((code as usize & 0x08) << 1);
-        TABLEX[idx]
-    } else {
-        flags_raw
-    };
-
-    if flags == F_ERR {
-        ctx.put8(ST_OP, ESCAPE);
-        ctx.put8(ST_OP, src[start]);
-        return 1;
-    }
-
-    if o16 {
-        ctx.put8(ST_OP, OP_OSIZE);
-    }
-    ctx.put8(ST_OP, code);
-    if code == OP_2BYTE {
-        ctx.put8(ST_OP2, code2);
-    }
-
-    if code == OP_CALLF || code == OP_JMPF || code == OP_ENTER {
-        ctx.copy16be(ST_IMM16, src, &mut p);
-    }
-
-    if (flags & F_MODE) == F_MR {
-        let modrm = src[p];
-        p += 1;
-        ctx.put8(ST_MODRM, modrm);
-
-        let sib = if (modrm & 0x07) == 4 && modrm < 0xc0 {
-            let s = src[p];
-            p += 1;
-            ctx.put8(ST_SIB, s);
-            s
-        } else {
-            0
-        };
-
-        if (modrm & 0xc0) == 0x40 {
-            let st = ST_DISP8_R0 + (modrm & 0x07) as usize;
-            ctx.copy8(st, src, &mut p);
-        }
-
-        if (modrm & 0xc0) == 0x80 || (modrm & 0xc7) == 0x05 || (modrm < 0x40 && (sib & 0x07) == 5) {
-            let st = if (modrm & 0xc7) == 0x05 {
-                ST_ADDR32
-            } else {
-                ST_DISP32
-            };
-            ctx.copy32be(st, src, &mut p);
-        }
-    }
-
-    if (flags & F_MODE) == F_AM {
-        match flags & F_TYPE {
-            F_AD => ctx.copy32be(ST_ADDR32, src, &mut p),
-            F_DA => ctx.copy32be(ST_AJUMP32, src, &mut p),
-            F_BR => ctx.copy8(ST_JUMP8, src, &mut p),
-            F_DR => {
-                let rel = u32::from_le_bytes([src[p], src[p + 1], src[p + 2], src[p + 3]]);
-                p += 4;
-                let instr_size = p - start;
-                let abs = rel.wrapping_add(instr_size as u32).wrapping_add(memory);
-                if code == OP_CALLN {
-                    let ind = mtf_find(&mut ctx.func_table, abs);
-                    ctx.put8(ST_CALL_IDX, (ind + 1) as u8);
-                    if ind < 0 {
-                        ctx.put32be(ST_CALL32, abs);
-                    }
-                } else {
-                    ctx.put32be(ST_JUMP32, abs);
-                }
-            }
-            _ => {}
-        }
-    } else {
-        match flags & F_TYPE {
-            F_BI => ctx.copy8(ST_IMM8, src, &mut p),
-            F_WI => ctx.copy16be(ST_IMM16, src, &mut p),
-            F_DI => {
-                if !o16 {
-                    ctx.copy32be(ST_IMM32, src, &mut p);
-                } else {
-                    ctx.copy16be(ST_IMM16, src, &mut p);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    p - start
-}
-
-pub fn dis_filter(src: &[u8], origin: u32) -> Vec<u8> {
-    let size = src.len();
-    let mut ctx = EncCtx::new(origin, size as u32);
-    let mut pos = 0;
-
-    while pos + MAXINSTR < size {
-        let mem = ctx.code_start + pos as u32;
-        let bytes = process_instr(&mut ctx, src, pos, mem);
-        pos += bytes;
-    }
-
-    while pos < size {
-        let mut buf = [0u8; MAXINSTR];
-        let avail = size - pos;
-        buf[..avail].copy_from_slice(&src[pos..]);
-
-        let snap = ctx.snapshot();
-        let mem = ctx.code_start + pos as u32;
-        let bytes = process_instr(&mut ctx, &buf, 0, mem);
-
-        if bytes <= avail {
-            pos += bytes;
-        } else {
-            ctx.restore(&snap);
-            break;
-        }
-    }
-
-    while pos < size {
-        ctx.put8(ST_OP, ESCAPE);
-        ctx.put8(ST_OP, src[pos]);
-        pos += 1;
-    }
-
-    ctx.flush()
-}
-
-fn codec_err(msg: &'static str) -> ArcError {
-    ArcError::Codec {
-        codec: "dispack",
-        message: msg.to_string(),
-    }
-}
-
-#[inline]
-fn copy16_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Result<()> {
-    if *sp + 2 > end {
-        return Err(codec_err("truncated 16-bit field"));
-    }
-    let v = u16::from_be_bytes([src[*sp], src[*sp + 1]]);
-    out.extend_from_slice(&v.to_le_bytes());
-    *sp += 2;
-    Ok(())
-}
-
-#[inline]
-fn copy32_be_le(src: &[u8], sp: &mut usize, end: usize, out: &mut Vec<u8>) -> Result<()> {
-    if *sp + 4 > end {
-        return Err(codec_err("truncated 32-bit field"));
-    }
-    let v = u32::from_be_bytes([src[*sp], src[*sp + 1], src[*sp + 2], src[*sp + 3]]);
-    out.extend_from_slice(&v.to_le_bytes());
-    *sp += 4;
-    Ok(())
-}
-
-#[inline]
-fn fetch32be(src: &[u8], sp: &mut usize, end: usize) -> Result<u32> {
-    if *sp + 4 > end {
-        return Err(codec_err("truncated 32-bit value"));
-    }
-    let v = u32::from_be_bytes([src[*sp], src[*sp + 1], src[*sp + 2], src[*sp + 3]]);
-    *sp += 4;
-    Ok(v)
-}
-
-pub fn dis_unfilter(encoded: &[u8], output: &mut Vec<u8>, mem_start: u32) -> Result<()> {
-    if encoded.len() < HEADER_SIZE {
-        return Err(codec_err("header too short"));
-    }
-
-    let mut sp = [0usize; ST_MAX];
-    let mut se = [0usize; ST_MAX];
-    let mut cur = HEADER_SIZE;
-    for i in 0..ST_MAX {
-        let sz = u32::from_le_bytes([
-            encoded[i * 4],
-            encoded[i * 4 + 1],
-            encoded[i * 4 + 2],
-            encoded[i * 4 + 3],
-        ]) as usize;
-        sp[i] = cur;
-        cur += sz;
-        se[i] = cur;
-    }
-    if cur != encoded.len() {
-        return Err(codec_err("stream size mismatch"));
-    }
-
-    let mut func_table = [0u32; 256];
-    let mut next_is_func = true;
-    let dest_start = output.len();
-
-    macro_rules! chk {
-        ($st:expr, $n:expr) => {
-            if sp[$st] + $n > se[$st] {
-                return Err(codec_err("stream underrun"));
-            }
-        };
-    }
-    macro_rules! fetch8 {
-        ($st:expr) => {{
-            chk!($st, 1);
-            let v = encoded[sp[$st]];
-            sp[$st] += 1;
-            v
-        }};
-    }
-
-    while sp[ST_OP] < se[ST_OP] {
-        let instr_start = output.len();
-        let memory = mem_start + (output.len() - dest_start) as u32;
-
-        let code = fetch8!(ST_OP);
-
-        if code == JUMPTAB {
-            let count = fetch8!(ST_JUMPTBL_COUNT) as usize + 1;
-            for _ in 0..count {
-                let ind = fetch8!(ST_CALL_IDX) as usize;
-                let target = if ind != 0 {
-                    let v = func_table[ind - 1];
-                    mtf_move_to_front(&mut func_table, ind - 1, v)
-                } else {
-                    let t = fetch32be(encoded, &mut sp[ST_CALL32], se[ST_CALL32])?;
-                    mtf_add(&mut func_table, t);
-                    t
-                };
-                output.extend_from_slice(&target.to_le_bytes());
-            }
-            continue;
-        }
-
-        if next_is_func && code != OP_INT3 {
-            mtf_add(&mut func_table, memory);
-            next_is_func = false;
-        }
-
-        if code == ESCAPE {
-            chk!(ST_OP, 1);
-            output.push(encoded[sp[ST_OP]]);
-            sp[ST_OP] += 1;
-            continue;
-        }
-
-        output.push(code);
-
-        let (code_main, o16) = if code == OP_OSIZE {
-            chk!(ST_OP, 1);
-            let c2 = encoded[sp[ST_OP]];
-            sp[ST_OP] += 1;
-            output.push(c2);
-            (c2, true)
-        } else {
-            (code, false)
-        };
-
-        if code_main == OP_RETNI || code_main == OP_RETN || code_main == OP_INT3 {
-            next_is_func = true;
-        }
-
-        let mut flags = if code_main == OP_2BYTE {
-            chk!(ST_OP2, 1);
-            let c2 = encoded[sp[ST_OP2]];
-            sp[ST_OP2] += 1;
-            output.push(c2);
-            TABLE2[c2 as usize]
-        } else {
-            TABLE1[code_main as usize]
-        };
-
-        if code_main == OP_CALLF || code_main == OP_JMPF || code_main == OP_ENTER {
-            copy16_be_le(encoded, &mut sp[ST_IMM16], se[ST_IMM16], output)?;
-        }
-
-        if flags & F_MR != 0 {
-            chk!(ST_MODRM, 1);
-            let modrm = encoded[sp[ST_MODRM]];
-            sp[ST_MODRM] += 1;
-            output.push(modrm);
-
-            if flags == F_MEXTRA {
-                let idx = ((modrm >> 3) & 7) as usize
-                    | ((code_main as usize & 0x01) << 3)
-                    | ((code_main as usize & 0x08) << 1);
-                flags = TABLEX[idx];
-            }
-
-            let sib = if (modrm & 0x07) == 4 && modrm < 0xc0 {
-                chk!(ST_SIB, 1);
-                let s = encoded[sp[ST_SIB]];
-                sp[ST_SIB] += 1;
-                output.push(s);
-                s
-            } else {
-                0
-            };
-
-            if (modrm & 0xc0) == 0x40 {
-                let st = ST_DISP8_R0 + (modrm & 0x07) as usize;
-                chk!(st, 1);
-                output.push(encoded[sp[st]]);
-                sp[st] += 1;
-            }
-
-            if (modrm & 0xc0) == 0x80
-                || (modrm & 0xc7) == 0x05
-                || (modrm < 0x40 && (sib & 0x07) == 0x05)
-            {
-                let st = if (modrm & 0xc7) == 0x05 {
-                    ST_ADDR32
-                } else {
-                    ST_DISP32
-                };
-                copy32_be_le(encoded, &mut sp[st], se[st], output)?;
-            }
-        }
-
-        if (flags & F_MODE) == F_AM {
-            match flags & F_TYPE {
-                F_AD => copy32_be_le(encoded, &mut sp[ST_ADDR32], se[ST_ADDR32], output)?,
-                F_DA => copy32_be_le(encoded, &mut sp[ST_AJUMP32], se[ST_AJUMP32], output)?,
-                F_BR => {
-                    chk!(ST_JUMP8, 1);
-                    output.push(encoded[sp[ST_JUMP8]]);
-                    sp[ST_JUMP8] += 1;
-                }
-                F_DR => {
-                    let target = if code_main == OP_CALLN {
-                        let ind = fetch8!(ST_CALL_IDX) as usize;
-                        if ind != 0 {
-                            let v = func_table[ind - 1];
-                            mtf_move_to_front(&mut func_table, ind - 1, v)
-                        } else {
-                            let t = fetch32be(encoded, &mut sp[ST_CALL32], se[ST_CALL32])?;
-                            mtf_add(&mut func_table, t);
-                            t
-                        }
-                    } else {
-                        fetch32be(encoded, &mut sp[ST_JUMP32], se[ST_JUMP32])?
-                    };
-
-                    let written = (output.len() - instr_start) as u32;
-                    let rel = target
-                        .wrapping_sub(memory)
-                        .wrapping_sub(written)
-                        .wrapping_sub(4);
-                    output.extend_from_slice(&rel.to_le_bytes());
-                }
-                _ => {}
-            }
-        } else {
-            match flags & F_TYPE {
-                F_BI => {
-                    chk!(ST_IMM8, 1);
-                    output.push(encoded[sp[ST_IMM8]]);
-                    sp[ST_IMM8] += 1;
-                }
-                F_WI => copy16_be_le(encoded, &mut sp[ST_IMM16], se[ST_IMM16], output)?,
-                F_DI => {
-                    if !o16 {
-                        copy32_be_le(encoded, &mut sp[ST_IMM32], se[ST_IMM32], output)?;
-                    } else {
-                        copy16_be_le(encoded, &mut sp[ST_IMM16], se[ST_IMM16], output)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Ok(())
-}
-
+#[derive(Default)]
 pub struct DispackFilter {
-    opts: DispackOptions,
+    options: DispackOptions,
 }
 
 impl DispackFilter {
-    pub fn new(opts: DispackOptions) -> Self {
-        Self { opts }
+    pub fn new(options: DispackOptions) -> Self {
+        Self { options }
     }
 }
 
@@ -715,83 +33,605 @@ impl Filter for DispackFilter {
     }
 
     fn encode(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
-        let encoded = dis_filter(input, self.opts.origin);
-        output.extend_from_slice(&encoded);
+        output.extend_from_slice(&dis_filter(input, self.options.origin));
         Ok(())
     }
 
     fn decode(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
-        dis_unfilter(input, output, self.opts.origin)
+        dis_unfilter(input, output, self.options.origin)
     }
+}
+
+const STREAMS: usize = 19;
+pub(crate) const HEADER: usize = 4 * STREAMS;
+const OPS: usize = 0;
+const SIB: usize = 1;
+const INDEX: usize = 2;
+const DISP8: usize = 3;
+const REL8: usize = 11;
+const IMM8: usize = 12;
+const IMM16: usize = 13;
+const IMM32: usize = 14;
+const DISP32: usize = 15;
+const ABS: usize = 16;
+const CALL: usize = 17;
+const JUMP: usize = 18;
+
+const TABLE: u8 = 0xce;
+const ESCAPE: u8 = 0xf1;
+
+#[derive(Clone, Copy)]
+enum Form {
+    Simple(usize),
+    ModRm(usize),
+    Group,
+    Invalid,
+}
+
+use Form::*;
+
+const fn forms(two: bool) -> [Form; 256] {
+    let mut table = [Invalid; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = if two {
+            secondary(i as u8)
+        } else {
+            primary(i as u8)
+        };
+        i += 1;
+    }
+    table
+}
+
+static PRIMARY: [Form; 256] = forms(false);
+static SECONDARY: [Form; 256] = forms(true);
+
+const fn primary(op: u8) -> Form {
+    match op {
+        0x04
+        | 0x0c
+        | 0x14
+        | 0x1c
+        | 0x24
+        | 0x2c
+        | 0x34
+        | 0x3c
+        | 0x6a
+        | 0xa8
+        | 0xb0..=0xb7
+        | 0xc8
+        | 0xcd
+        | 0xd4
+        | 0xd5
+        | 0xe4..=0xe7 => Simple(IMM8),
+        0xc2 | 0xca => Simple(IMM16),
+        0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0x68 | 0xa9 | 0xb8..=0xbf => {
+            Simple(IMM32)
+        }
+        0xa0..=0xa3 | 0xea => Simple(ABS),
+        0x9a | 0xe9 => Simple(JUMP),
+        0xe8 => Simple(CALL),
+        0x70..=0x7f | 0xe0..=0xe3 | 0xeb => Simple(REL8),
+        0x00..=0x03
+        | 0x08..=0x0b
+        | 0x10..=0x13
+        | 0x18..=0x1b
+        | 0x20..=0x23
+        | 0x28..=0x2b
+        | 0x30..=0x33
+        | 0x38..=0x3b
+        | 0x62
+        | 0x63
+        | 0x84..=0x8f
+        | 0xc4
+        | 0xc5
+        | 0xd0..=0xd3
+        | 0xd8..=0xdf => ModRm(0),
+        0x6b | 0x80 | 0x82 | 0x83 | 0xc0 | 0xc1 | 0xc6 => ModRm(IMM8),
+        0x69 | 0x81 | 0xc7 => ModRm(IMM32),
+        0xf6 | 0xf7 | 0xfe | 0xff => Group,
+        TABLE | ESCAPE => Invalid,
+        _ => Simple(0),
+    }
+}
+
+const fn secondary(op: u8) -> Form {
+    match op {
+        0x06 | 0x08 | 0x09 | 0x30..=0x35 | 0x37 | 0x77 | 0xa0..=0xa2 | 0xc8..=0xcf => Simple(0),
+        0x80..=0x8f => Simple(JUMP),
+        0x10..=0x18
+        | 0x20..=0x23
+        | 0x28..=0x2f
+        | 0x40..=0x6f
+        | 0x74..=0x76
+        | 0x7e..=0x7f
+        | 0x90..=0x9f
+        | 0xa3
+        | 0xa5..=0xa7
+        | 0xab
+        | 0xad
+        | 0xaf..=0xb7
+        | 0xbb..=0xc7
+        | 0xd0..=0xfe => ModRm(0),
+        0x70..=0x73 | 0xa4 | 0xac => ModRm(IMM8),
+        _ => Invalid,
+    }
+}
+
+fn group_operand(op: u8, reg: u8) -> Option<usize> {
+    match (op, reg) {
+        (0xf6, 0) => Some(IMM8),
+        (0xf7, 0) => Some(IMM32),
+        (0xf6 | 0xf7, 1) | (0xfe, 2..) | (0xff, 3 | 5 | 7) => None,
+        _ => Some(0),
+    }
+}
+
+const WIDTHS: [usize; STREAMS] = [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 4, 4, 4, 4];
+
+fn width(stream: usize) -> usize {
+    WIDTHS[stream]
+}
+
+fn put_head(out: &mut Vec<u8>, head: &[u8]) {
+    match head {
+        [x] => out.push(*x),
+        [x, y] => out.extend_from_slice(&[*x, *y]),
+        _ => out.extend_from_slice(head),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Instruction {
+    opcode: u8,
+    head: usize,
+    modrm: u8,
+    operand: usize,
+}
+
+impl Instruction {
+    #[inline]
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let short = usize::from(*bytes.first()? == 0x66);
+        let opcode = *bytes.get(short)?;
+        let mut head = short + 1;
+        let form = if opcode == 0x0f {
+            head += 1;
+            SECONDARY[*bytes.get(head - 1)? as usize]
+        } else {
+            PRIMARY[opcode as usize]
+        };
+        let mut modrm = 0xc0;
+        let mut operand = match form {
+            Invalid => return None,
+            Simple(stream) => stream,
+            ModRm(_) | Group => {
+                modrm = *bytes.get(head)?;
+                head += 1;
+                match form {
+                    ModRm(stream) => stream,
+                    _ => group_operand(opcode, (modrm >> 3) & 7)?,
+                }
+            }
+        };
+        if short == 1 && operand == IMM32 {
+            operand = IMM16;
+        }
+        Some(Self {
+            opcode,
+            head,
+            modrm,
+            operand,
+        })
+    }
+
+    fn has_sib(self) -> bool {
+        self.modrm < 0xc0 && self.modrm & 7 == 4
+    }
+
+    fn displacement(self, sib: u8) -> usize {
+        const DISP: [usize; 32] = [
+            0, 0, 0, 0, 0, ABS, 0, 0, DISP8, 4, 5, 6, 7, 8, 9, 10, DISP32, DISP32, DISP32, DISP32,
+            DISP32, DISP32, DISP32, DISP32, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let index = ((self.modrm >> 3) & 24) | (self.modrm & 7);
+        if index == 4 && sib & 7 == 5 {
+            DISP32
+        } else {
+            DISP[index as usize]
+        }
+    }
+
+    fn extra_word(self) -> bool {
+        matches!(self.opcode, 0x9a | 0xea | 0xc8)
+    }
+
+    fn len(self, displacement: usize) -> usize {
+        self.head
+            + usize::from(self.has_sib())
+            + 2 * usize::from(self.extra_word())
+            + width(displacement)
+            + width(self.operand)
+    }
+
+    fn ends_function(self) -> bool {
+        matches!(self.opcode, 0xc2 | 0xc3 | 0xcc)
+    }
+}
+
+struct Recent {
+    entries: [u32; 256],
+    function: bool,
+}
+
+impl Recent {
+    fn new() -> Self {
+        Self {
+            entries: [0; 256],
+            function: true,
+        }
+    }
+
+    fn start(&mut self, first: u8, address: u32) {
+        if self.function && first != 0xcc {
+            self.promote(address, 255);
+            self.function = false;
+        }
+    }
+
+    fn promote(&mut self, address: u32, position: usize) {
+        if position == 0 {
+            return;
+        }
+        self.entries.copy_within(..position, 1);
+        self.entries[0] = address;
+    }
+
+    fn find(&self, address: u32) -> usize {
+        for (i, chunk) in self.entries.as_chunks::<8>().0.iter().enumerate() {
+            if chunk.iter().fold(false, |hit, &x| hit | (x == address)) {
+                return i * 8 + chunk.iter().position(|&x| x == address).unwrap();
+            }
+        }
+        255
+    }
+
+    fn encode(&mut self, streams: &mut [Vec<u8>; STREAMS], address: u32) {
+        let pos = self.find(address);
+        streams[INDEX].push((pos + 1) as u8);
+        if pos == 255 {
+            streams[CALL].extend_from_slice(&address.to_be_bytes());
+        }
+        self.promote(address, pos);
+    }
+
+    fn decode(&mut self, streams: &mut Streams) -> Result<u32> {
+        let pos = take::<1>(&mut streams[INDEX])?[0].wrapping_sub(1) as usize;
+        let address = if pos == 255 {
+            u32::from_be_bytes(take(&mut streams[CALL])?)
+        } else {
+            self.entries[pos]
+        };
+        self.promote(address, pos);
+        Ok(address)
+    }
+}
+
+fn little(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.first_chunk().copied().unwrap())
+}
+
+fn table_entries(bytes: &[u8]) -> usize {
+    if bytes.len() < 12 {
+        return 0;
+    }
+    let base = little(bytes);
+    if base < 65536 || little(&bytes[4..]).abs_diff(base) >= 65536 {
+        return 0;
+    }
+    let count = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(256)
+        .take_while(|&&b| u32::from_le_bytes(b).abs_diff(base) < 65536)
+        .count();
+    if count < 3 {
+        0
+    } else {
+        count
+    }
+}
+
+fn put_value(stream: &mut Vec<u8>, bytes: &[u8], size: usize) {
+    match size {
+        1 => stream.push(bytes[0]),
+        2 => stream.extend_from_slice(&[bytes[1], bytes[0]]),
+        4 => stream.extend_from_slice(&little(bytes).to_be_bytes()),
+        _ => {}
+    }
+}
+
+#[inline]
+fn encode_instruction(
+    bytes: &[u8],
+    address: u32,
+    streams: &mut [Vec<u8>; STREAMS],
+    recent: &mut Recent,
+) -> Option<usize> {
+    let ins = Instruction::parse(bytes)?;
+    let sib = if ins.has_sib() {
+        *bytes.get(ins.head)?
+    } else {
+        0
+    };
+    let disp = ins.displacement(sib);
+    let len = ins.len(disp);
+    let body = bytes.get(ins.head..len)?;
+    put_head(&mut streams[OPS], &bytes[..ins.head]);
+    recent.function = ins.ends_function();
+    let mut used = 0;
+    if ins.extra_word() {
+        put_value(&mut streams[IMM16], body, 2);
+        used += 2;
+    }
+    if ins.has_sib() {
+        streams[SIB].push(sib);
+        used += 1;
+    }
+    if disp != 0 {
+        put_value(&mut streams[disp], &body[used..], width(disp));
+        used += width(disp);
+    }
+    let operand = &body[used..];
+    let next = address.wrapping_add(len as u32);
+    match ins.operand {
+        CALL => recent.encode(streams, next.wrapping_add(little(operand))),
+        JUMP if ins.opcode != 0x9a => {
+            let target = next.wrapping_add(little(operand));
+            streams[JUMP].extend_from_slice(&target.to_be_bytes());
+        }
+        0 => {}
+        s => put_value(&mut streams[s], operand, width(s)),
+    }
+    Some(len)
+}
+
+pub fn dis_filter(mut input: &[u8], mut origin: u32) -> Vec<u8> {
+    let mut streams: [Vec<u8>; STREAMS] = std::array::from_fn(|_| Vec::new());
+    streams[OPS].reserve(HEADER + input.len() / 2);
+    streams[OPS].resize(HEADER, 0);
+    let mut recent = Recent::new();
+    while let Some(&first) = input.first() {
+        let entries = table_entries(input);
+        let size = if entries != 0 {
+            streams[OPS].extend_from_slice(&[TABLE, (entries - 1) as u8]);
+            for &value in input[..entries * 4].as_chunks::<4>().0 {
+                recent.encode(&mut streams, u32::from_le_bytes(value));
+            }
+            entries * 4
+        } else {
+            recent.start(first, origin);
+            encode_instruction(input, origin, &mut streams, &mut recent).unwrap_or_else(|| {
+                streams[OPS].extend_from_slice(&[ESCAPE, first]);
+                1
+            })
+        };
+        origin = origin.wrapping_add(size as u32);
+        input = &input[size..];
+    }
+    let sizes = streams.each_ref().map(Vec::len);
+    let mut blob = std::mem::take(&mut streams[OPS]);
+    blob.reserve(sizes[1..].iter().sum());
+    for (i, size) in sizes.into_iter().enumerate() {
+        let size = if i == OPS { size - HEADER } else { size };
+        blob[i * 4..][..4].copy_from_slice(&(size as u32).to_le_bytes());
+        blob.extend_from_slice(&streams[i]);
+    }
+    blob
+}
+
+type Streams<'a> = [&'a [u8]; STREAMS];
+
+fn invalid() -> ArcError {
+    ArcError::InvalidArchive("invalid dispack instruction or stream")
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
+    let (bytes, rest) = input.split_first_chunk().ok_or_else(invalid)?;
+    *input = rest;
+    Ok(*bytes)
+}
+
+fn split_streams(input: &[u8]) -> Result<Streams<'_>> {
+    let (header, mut payload) = input.split_at_checked(HEADER).ok_or_else(invalid)?;
+    let mut streams: Streams = [&[]; STREAMS];
+    for (stream, size) in streams.iter_mut().zip(header.as_chunks::<4>().0) {
+        (*stream, payload) = payload
+            .split_at_checked(little(size) as usize)
+            .ok_or_else(invalid)?;
+    }
+    if !payload.is_empty() {
+        return Err(invalid());
+    }
+    Ok(streams)
+}
+
+fn get_value(stream: &mut &[u8], output: &mut Vec<u8>, size: usize) -> Result<()> {
+    match size {
+        1 => output.push(take::<1>(stream)?[0]),
+        2 => output.extend_from_slice(&u16::from_be_bytes(take(stream)?).to_le_bytes()),
+        4 => output.extend_from_slice(&u32::from_be_bytes(take(stream)?).to_le_bytes()),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_instruction(
+    streams: &mut Streams,
+    output: &mut Vec<u8>,
+    remaining: usize,
+    address: u32,
+    recent: &mut Recent,
+) -> Result<()> {
+    let ins = Instruction::parse(streams[OPS]).ok_or_else(invalid)?;
+    let sib = if ins.has_sib() {
+        take::<1>(&mut streams[SIB])?[0]
+    } else {
+        0
+    };
+    let disp = ins.displacement(sib);
+    let len = ins.len(disp);
+    if len > remaining {
+        return Err(invalid());
+    }
+    let (head, rest) = streams[OPS].split_at(ins.head);
+    streams[OPS] = rest;
+    put_head(output, head);
+    recent.function = ins.ends_function();
+    if ins.extra_word() {
+        get_value(&mut streams[IMM16], output, 2)?;
+    }
+    if ins.has_sib() {
+        output.push(sib);
+    }
+    if disp != 0 {
+        get_value(&mut streams[disp], output, width(disp))?;
+    }
+    let next = address.wrapping_add(len as u32);
+    match ins.operand {
+        CALL => {
+            let target = recent.decode(streams)?;
+            output.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+        }
+        JUMP if ins.opcode != 0x9a => {
+            let target = u32::from_be_bytes(take(&mut streams[JUMP])?);
+            output.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+        }
+        0 => {}
+        s => get_value(&mut streams[s], output, width(s))?,
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_table(
+    streams: &mut Streams,
+    recent: &mut Recent,
+    output: &mut Vec<u8>,
+    remaining: usize,
+) -> Result<()> {
+    let entries = take::<2>(&mut streams[OPS])?[1] as usize + 1;
+    if entries * 4 > remaining {
+        return Err(invalid());
+    }
+    for _ in 0..entries {
+        output.extend_from_slice(&recent.decode(streams)?.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn unfilter(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    origin: u32,
+    expected: Option<usize>,
+) -> Result<()> {
+    let mut streams = split_streams(input)?;
+    let start = output.len();
+    let limit = expected.unwrap_or(usize::MAX);
+    let payload_size = input.len() - HEADER;
+    output.reserve(
+        expected
+            .unwrap_or(payload_size)
+            .min(payload_size.saturating_mul(4)),
+    );
+    let mut recent = Recent::new();
+    while let Some(&first) = streams[OPS].first() {
+        let size = output.len() - start;
+        let remaining = limit - size;
+        if first == TABLE {
+            decode_table(&mut streams, &mut recent, output, remaining)?;
+            continue;
+        }
+        let address = origin.wrapping_add(size as u32);
+        recent.start(first, address);
+        if first == ESCAPE && remaining != 0 {
+            output.push(take::<2>(&mut streams[OPS])?[1]);
+        } else {
+            decode_instruction(&mut streams, output, remaining, address, &mut recent)?;
+        }
+    }
+    if streams.iter().any(|s| !s.is_empty()) || expected.is_some_and(|n| n != output.len() - start)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn dis_unfilter_exact(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    origin: u32,
+    expected: usize,
+) -> Result<()> {
+    let start = output.len();
+    unfilter(input, output, origin, Some(expected)).inspect_err(|_| output.truncate(start))
+}
+
+pub fn dis_unfilter(input: &[u8], output: &mut Vec<u8>, origin: u32) -> Result<()> {
+    let start = output.len();
+    unfilter(input, output, origin, None).inspect_err(|_| output.truncate(start))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{dis_filter, dis_unfilter};
+    use super::*;
 
-    const DEFAULT_EXE_PATH: &str = r"D:\Rust-projects\SinoRAG\target\release\sinorag.exe";
-    const ORIGIN: u32 = 0x0040_1000;
-
-    fn first_mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
-        a.iter()
-            .zip(b.iter())
-            .position(|(left, right)| left != right)
-            .or_else(|| (a.len() != b.len()).then_some(a.len().min(b.len())))
-    }
-
-    fn describe_window(bytes: &[u8], pos: usize) -> String {
-        let start = pos.saturating_sub(16);
-        let end = (pos + 16).min(bytes.len());
-        format!("{:02x?}", &bytes[start..end])
-    }
-
-    fn roundtrip(input: &[u8]) -> Vec<u8> {
-        let encoded = dis_filter(input, ORIGIN);
-        let mut decoded = Vec::with_capacity(input.len());
-        dis_unfilter(&encoded, &mut decoded, ORIGIN).expect("dispack decode");
-        decoded
+    #[test]
+    fn invalid_and_incomplete_are_one_byte_escapes() {
+        let data = [0x0f, 0xff, 0xf9, 0xf1, 0xce, 0xc2, 0xb8];
+        let blob = dis_filter(&data, 0);
+        assert_eq!(
+            split_streams(&blob).unwrap()[OPS],
+            [
+                ESCAPE, 0x0f, ESCAPE, 0xff, 0xf9, ESCAPE, 0xf1, ESCAPE, 0xce, ESCAPE, 0xc2, ESCAPE,
+                0xb8
+            ]
+        );
+        let blob = dis_filter(&[0xc3, 0xff, 0xf9, 0xe8, 0xf9, 0xff, 0xff, 0xff], 0);
+        assert_eq!(split_streams(&blob).unwrap()[INDEX], [1]);
     }
 
     #[test]
-    fn dispack_roundtrips_mixed_x86_forms() {
-        let mut input = Vec::new();
-        input.extend_from_slice(&[0x90; 16]);
-        input.extend_from_slice(&[0xe8, 0x78, 0x56, 0x34, 0x12]);
-        input.extend_from_slice(&[0x0f, 0x85, 0x11, 0x22, 0x33, 0x44]);
-        input.extend_from_slice(&[0x66, 0xb8, 0xcd, 0xab]);
-        input.extend_from_slice(&[0x8b, 0x84, 0x24, 0x20, 0x00, 0x00, 0x00]);
-        input.extend_from_slice(&[0xc3, 0xcc, 0x90]);
-
-        let decoded = roundtrip(&input);
-        assert_eq!(decoded, input);
+    fn table_limit_and_function_start() {
+        let mut streams = [0; HEADER];
+        streams[0] = 5;
+        streams[INDEX * 4..INDEX * 4 + 4].copy_from_slice(&257u32.to_le_bytes());
+        let mut encoded = streams.to_vec();
+        encoded.extend_from_slice(&[TABLE, 255, ESCAPE, 0x0f, 0xe8]);
+        encoded.extend_from_slice(&[1; 257]);
+        let mut output = Vec::new();
+        assert!(dis_unfilter_exact(&encoded, &mut output, 5, 1023).is_err());
+        assert!(output.is_empty());
+        dis_unfilter_exact(&encoded, &mut output, 5, 1030).unwrap();
+        assert_eq!(&output[..1024], &[0; 1024]);
+        assert_eq!(&output[1024..], &[0x0f, 0xe8, 0xfa, 0xff, 0xff, 0xff]);
     }
 
     #[test]
-    fn dispack_escape_keeps_jump_table_mtf_in_sync() {
-        let mut input = vec![super::ESCAPE];
-        input.extend_from_slice(&ORIGIN.to_le_bytes());
-        input.extend_from_slice(&(ORIGIN + 4).to_le_bytes());
-        input.extend_from_slice(&(ORIGIN + 8).to_le_bytes());
-
-        let decoded = roundtrip(&input);
-        assert_eq!(decoded, input);
-    }
-
-    #[test]
-    #[ignore = "set ARCMAX_DISPACK_ROUNDTRIP_PATH or keep the local sinorag.exe path to reproduce large EXE Dispack failures"]
-    fn dispack_roundtrips_real_exe() {
-        let path = std::env::var("ARCMAX_DISPACK_ROUNDTRIP_PATH")
-            .or_else(|_| std::env::var("ARCMAX_EXE_BENCH_PATH"))
-            .unwrap_or_else(|_| DEFAULT_EXE_PATH.to_string());
-        let input = std::fs::read(&path).expect("read EXE fixture");
-
-        let decoded = roundtrip(&input);
-        if let Some(pos) = first_mismatch(&decoded, &input) {
-            panic!(
-                "dispack roundtrip mismatch at byte {pos}: decoded_window={}, expected_window={}",
-                describe_window(&decoded, pos),
-                describe_window(&input, pos)
-            );
-        }
+    fn separate_far_and_relative_operands() {
+        let data = [
+            0x9a, 1, 2, 3, 4, 5, 6, 0xea, 7, 8, 9, 10, 11, 12, 0xc8, 13, 14, 15, 0x66, 0xe9, 0, 0,
+            0, 0,
+        ];
+        let blob = dis_filter(&data, 0);
+        let streams = split_streams(&blob).unwrap();
+        assert_eq!(streams[IMM16], [2, 1, 8, 7, 14, 13]);
+        assert_eq!(streams[ABS], [12, 11, 10, 9]);
+        assert_eq!(streams[IMM8], [15]);
+        assert_eq!(streams[JUMP], [6, 5, 4, 3, 0, 0, 0, 24]);
     }
 }

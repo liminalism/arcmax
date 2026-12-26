@@ -1,10 +1,10 @@
 pub mod block;
+pub mod blocked;
 pub mod constants;
 pub mod directory;
 pub mod footer;
 pub mod ppmd_i;
 pub mod reader;
 pub mod stream;
-pub mod tta;
 pub mod utils;
 pub mod writer;

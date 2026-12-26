@@ -1,6 +1,6 @@
 use crate::codec::filters::{
     AmxfFilter, AmxfOptions, BcjArm64Filter, BcjArm64Options, BcjX86Filter, BcjX86Options,
-    DispackFilter, DispackOptions, Filter, GlbFilter, GlbOptions,
+    Filter, GlbFilter, GlbOptions,
 };
 use crate::codec::traits::Codec;
 use crate::codec::{XzCodec, XzOptions};
@@ -19,7 +19,6 @@ use crate::formats::freearc::utils::{parse_codec_chain, CodecSpec};
 use crate::formats::recovery::{ReedSolomon, RecoveryReport};
 use anyhow::{anyhow, bail, Context, Result};
 use lzma_rust2::{Lzma2Reader, LzmaReader};
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -1454,13 +1453,12 @@ fn decompress_stage(
             Ok(out)
         }
         "srep" => {
-            let mut out = Cursor::new(Vec::with_capacity(expected_size.unwrap_or(data.len() * 2)));
-            crate::srep::decompress(Cursor::new(data), &mut out)
-                .map_err(|e| anyhow!("SREP decode failed: {e}"))?;
-            Ok(out.into_inner())
+            let mut out = Vec::new();
+            crate::codec::srep::decode_freearc(data, &mut out)?;
+            Ok(out)
         }
         "mm" => decompress_mm_native(data, expected_size.unwrap_or(data.len())),
-        "tta" => crate::formats::freearc::tta::decompress_tta_native(data, expected_size),
+        "tta" => crate::codec::tta::decompress_tta_native(data, expected_size),
         "delta" => decompress_delta_native(data),
         "lzp" => decompress_lzp_native(data, &codec.params),
         "exe" | "bcj" | "bcj_x86" => {
@@ -1471,7 +1469,9 @@ fn decompress_stage(
                 .map_err(|e| anyhow!("BCJ/EXE decode failed: {e}"))?;
             Ok(out)
         }
-        "dispack" | "dispack070" => decompress_dispack_native(data, &codec.params, expected_size),
+        "dispack" | "dispack070" => {
+            decompress_dispack_native(&codec.name, data, &codec.params, expected_size)
+        },
         "arm64" | "aarch64" | "bcj_arm64" => {
             let mut filter = BcjArm64Filter::new(BcjArm64Options::default());
             let mut out = Vec::with_capacity(data.len());
@@ -1622,7 +1622,6 @@ pub(crate) fn parse_freearc_mem(s: &str) -> Option<u64> {
 }
 
 pub(crate) fn parse_freearc_lzma_params(params: &[String]) -> (u32, u32, u32, u32) {
-    // FreeArc defaults (from C_LZMA.cpp LZMA_METHOD constructor).
     let mut dict_size: u32 = 64 * 1024 * 1024;
     let mut lc: u32 = 3;
     let mut lp: u32 = 0;
@@ -1775,555 +1774,71 @@ fn decompress_freearc_ppmd(
     Ok(out)
 }
 
-const MAX_4X4_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) fn method_text(name: &str, params: &[String]) -> String {
+    std::iter::once(name)
+        .chain(params.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(":")
+}
 
-/// Native port of FreeArc's `4x4` multithreaded chunked wrapper (`C_4x4.cpp`).
+pub(crate) fn blocked_reader<'a, R: Read + 'a>(
+    input: R,
+    params: &[String],
+    password: Option<&str>,
+) -> Result<impl Read + 'a> {
+    let options = super::blocked::parse_method(&method_text("4x4", params))?;
+    let password = password.map(str::to_owned);
+    Ok(super::blocked::BlockedReader::new(
+        input,
+        &options,
+        move |inner: &str, data: &[u8], size: usize, output: &mut dyn Write| {
+            let plain = FreeArcReader::<Cursor<Vec<u8>>>::decompress_data(
+                inner,
+                data,
+                size,
+                password.as_deref(),
+            )?;
+            output.write_all(&plain)?;
+            Ok(())
+        },
+    ))
+}
+
 fn decompress_4x4_native(
     data: &[u8],
     params: &[String],
     password: Option<&str>,
 ) -> Result<Vec<u8>> {
-    if data.len() < 4 {
-        bail!("4x4 stream is truncated (missing version header)");
-    }
-    let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    if version != 0 {
-        bail!("Unsupported 4x4 stream version: {version}");
-    }
-
-    let inner_start = params
-        .iter()
-        .position(|p| !is_4x4_own_option(p))
-        .ok_or_else(|| anyhow!("4x4 method missing inner compressor specification"))?;
-    let inner_method = params[inner_start..].join(":");
-
-    let mut chunks: Vec<(i32, &[u8])> = Vec::new();
-    let mut pos = 4usize;
-    while pos < data.len() {
-        if pos + 8 > data.len() {
-            bail!("4x4 chunk header truncated at offset {pos}");
-        }
-        let out_size = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        let in_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if in_size > MAX_4X4_CHUNK_BYTES {
-            bail!("4x4 chunk input size {in_size} exceeds 256 MiB safety cap");
-        }
-        if out_size > MAX_4X4_CHUNK_BYTES as i32 {
-            bail!("4x4 chunk output size {out_size} exceeds 256 MiB safety cap");
-        }
-        pos += 8;
-        if pos + in_size > data.len() {
-            bail!("4x4 chunk payload truncated at offset {pos} (need {in_size} bytes)");
-        }
-        chunks.push((out_size, &data[pos..pos + in_size]));
-        pos += in_size;
-    }
-
-    let decoded_chunks: Result<Vec<Vec<u8>>> = chunks
-        .par_iter()
-        .map(|&(out_size, payload)| {
-            if out_size == -1 {
-                Ok(payload.to_vec())
-            } else if out_size < 0 {
-                bail!("Invalid negative 4x4 chunk output size: {out_size}");
-            } else {
-                FreeArcReader::<Cursor<Vec<u8>>>::decompress_data_inner(
-                    &inner_method,
-                    payload,
-                    out_size as usize,
-                    password,
-                )
-            }
-        })
-        .collect();
-
-    let decoded_chunks = decoded_chunks?;
-    let total_len: usize = decoded_chunks.iter().map(|c| c.len()).sum();
-    let mut output = Vec::with_capacity(total_len);
-    for chunk in decoded_chunks {
-        output.extend_from_slice(&chunk);
-    }
+    let mut output = Vec::new();
+    blocked_reader(data, params, password)?.read_to_end(&mut output)?;
     Ok(output)
 }
 
-pub(crate) fn is_4x4_own_option(param: &str) -> bool {
-    let p = param.to_ascii_lowercase();
-    if p.len() < 2 {
-        return false;
-    }
-    let first = p.as_bytes()[0];
-    let rest = &p[1..];
-    match first {
-        b'b' => parse_freearc_mem(rest).is_some() || rest.parse::<u64>().is_ok(),
-        b't' | b'i' | b'c' | b'r' => rest.parse::<f64>().is_ok(),
-        _ => false,
-    }
-}
-
-/// Native port of FreeArc's table-detecting `delta_decompress` (`Delta.cpp`).
 fn decompress_delta_native(data: &[u8]) -> Result<Vec<u8>> {
-    let mut pos = 0usize;
-    let mut output = Vec::with_capacity(data.len());
-    let mut reorder_buf: Vec<u8> = Vec::new();
-
-    while pos < data.len() {
-        if pos + 8 > data.len() {
-            bail!("FreeArc delta block header truncated at offset {pos}");
-        }
-        let data_size = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        let table_size = i32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        pos += 8;
-
-        if data_size < 0 || table_size < 0 || (table_size as usize) % 4 != 0 {
-            bail!("Invalid FreeArc delta header: data_size={data_size}, table_size={table_size}");
-        }
-        let data_size = data_size as usize;
-        let table_size = table_size as usize;
-        let needed = table_size
-            .checked_mul(3)
-            .and_then(|v| v.checked_add(data_size))
-            .ok_or_else(|| anyhow!("FreeArc delta block size overflow"))?;
-        if pos + needed > data.len() {
-            bail!("FreeArc delta block payload truncated");
-        }
-
-        let tskip = &data[pos..pos + table_size];
-        pos += table_size;
-        let ttype = &data[pos..pos + table_size];
-        pos += table_size;
-        let trows = &data[pos..pos + table_size];
-        pos += table_size;
-
-        let mut block = data[pos..pos + data_size].to_vec();
-        pos += data_size;
-
-        let num_tables = table_size / 4;
-        let mut cursor = 0usize;
-        for idx in 0..num_tables {
-            let off = idx * 4;
-            let skip = i32::from_le_bytes(tskip[off..off + 4].try_into().unwrap()) as usize;
-            let t = u32::from_le_bytes(ttype[off..off + 4].try_into().unwrap());
-            let rows = i32::from_le_bytes(trows[off..off + 4].try_into().unwrap()) as usize;
-
-            let mut do_diff = [false; 32];
-            let mut immutable = [false; 32];
-            let mut n = 0usize;
-            let mut tmp = t;
-            while tmp > 1 && n < 32 {
-                immutable[n] = (tmp & 1) != 0;
-                do_diff[n] = !immutable[n];
-                tmp >>= 1;
-                n += 1;
-            }
-
-            cursor = cursor
-                .checked_add(skip)
-                .ok_or_else(|| anyhow!("FreeArc delta table cursor overflow"))?;
-            let table_bytes = n
-                .checked_mul(rows)
-                .ok_or_else(|| anyhow!("FreeArc delta table size overflow"))?;
-            if cursor + table_bytes > block.len() {
-                bail!("FreeArc delta table exceeds block bounds");
-            }
-
-            let slice = &mut block[cursor..cursor + table_bytes];
-            delta_unreorder_table(n, slice, rows, &immutable[..n], &mut reorder_buf);
-            delta_undiff_table(n, slice, rows, &do_diff[..n]);
-            cursor += table_bytes;
-        }
-
-        output.extend_from_slice(&block);
-    }
-
-    Ok(output)
-}
-
-pub(crate) fn delta_unreorder_table(
-    n: usize,
-    table: &mut [u8],
-    rows: usize,
-    immutable: &[bool],
-    temp: &mut Vec<u8>,
-) {
-    let imm_columns: usize = immutable.iter().filter(|&&b| b).count();
-    if imm_columns == 0 || imm_columns == n {
-        return;
-    }
-    temp.clear();
-    temp.extend_from_slice(table);
-    let mut dst = 0usize;
-    let mut q = 0usize;
-    let mut q1 = imm_columns * rows;
-    for _ in 0..rows {
-        for &is_imm in immutable {
-            if is_imm {
-                table[dst] = temp[q];
-                q += 1;
-            } else {
-                table[dst] = temp[q1];
-                q1 += 1;
-            }
-            dst += 1;
-        }
-    }
-}
-
-pub(crate) fn delta_undiff_table(n: usize, table: &mut [u8], rows: usize, do_diff: &[bool]) {
-    if n == 0 || rows <= 1 {
-        return;
-    }
-    for row in 1..rows {
-        let base = row * n;
-        let prev = (row - 1) * n;
-        let mut carry = 0u16;
-        for col in 0..n {
-            if do_diff[col] {
-                let sum = table[base + col] as u16 + table[prev + col] as u16 + carry;
-                table[base + col] = sum as u8;
-                carry = sum >> 8;
-            } else {
-                carry = 0;
-            }
-        }
-    }
-}
-
-pub(crate) fn parse_freearc_lzp_params(
-    params: &[String],
-) -> Result<(usize, usize, usize, usize, usize)> {
-    // FreeArc defaults from C_LZP.cpp LZP_METHOD constructor.
-    let mut block_size: usize = 8 * 1024 * 1024;
-    let mut min_match_len: usize = 64;
-    let mut hash_size_log: u32 = 18;
-    let mut barrier: usize = i32::MAX as usize;
-    let mut smallest_len: usize = 32;
-
-    for raw_param in params {
-        let p = raw_param.to_ascii_lowercase();
-        if let Some(v) = p.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                block_size = sz as usize;
-            }
-        } else if let Some(v) = p.strip_prefix('l') {
-            if let Ok(n) = v.parse::<usize>() {
-                min_match_len = n;
-            }
-        } else if let Some(v) = p.strip_prefix('h') {
-            if let Ok(n) = v.parse::<u32>() {
-                hash_size_log = n;
-            }
-        } else if let Some(v) = p.strip_prefix('d') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                barrier = sz as usize;
-            }
-        } else if let Some(v) = p.strip_prefix('s') {
-            if let Ok(n) = v.parse::<usize>() {
-                smallest_len = n;
-            }
-        } else if p.ends_with('%') {
-        } else if let Ok(n) = p.parse::<usize>() {
-            min_match_len = n;
-        } else if let Some(sz) = parse_freearc_mem(&p) {
-            block_size = sz as usize;
-        }
-    }
-
-    let hash_size = 1usize
-        .checked_shl(hash_size_log.min(28))
-        .ok_or_else(|| anyhow!("LZP hash_size_log out of range: {hash_size_log}"))?;
-
-    Ok((block_size, min_match_len, hash_size, barrier, smallest_len))
-}
-
-/// Native port of FreeArc's `lzp_decompress` (`C_LZP.cpp`).
-fn decompress_lzp_native(data: &[u8], params: &[String]) -> Result<Vec<u8>> {
-    const MAX_LZP_BLOCK_BYTES: usize = 256 * 1024 * 1024;
-    let (block_size, min_match_len, hash_size, barrier, smallest_len) =
-        parse_freearc_lzp_params(params)?;
-
-    let mut pos = 0usize;
-    let mut output = Vec::with_capacity(data.len());
-
-    while pos < data.len() {
-        if pos + 4 > data.len() {
-            bail!("FreeArc LZP block header truncated");
-        }
-        let in_size = i32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if in_size < 0 {
-            let raw_len = in_size.unsigned_abs() as usize;
-            if raw_len > MAX_LZP_BLOCK_BYTES {
-                bail!("FreeArc LZP stored block size {raw_len} exceeds 256 MiB limit");
-            }
-            let end = pos
-                .checked_add(raw_len)
-                .ok_or_else(|| anyhow!("FreeArc LZP stored block length overflow"))?;
-            if end > data.len() {
-                bail!("FreeArc LZP stored block truncated");
-            }
-            output.extend_from_slice(&data[pos..end]);
-            pos = end;
-        } else {
-            let comp_len = in_size as usize;
-            if comp_len > MAX_LZP_BLOCK_BYTES {
-                bail!("FreeArc LZP compressed block size {comp_len} exceeds 256 MiB limit");
-            }
-            let end = pos
-                .checked_add(comp_len)
-                .ok_or_else(|| anyhow!("FreeArc LZP compressed block length overflow"))?;
-            if end > data.len() {
-                bail!("FreeArc LZP compressed block truncated");
-            }
-            let block = &data[pos..end];
-            pos = end;
-            let decoded = lzp_decode_block(
-                block,
-                block_size,
-                min_match_len,
-                hash_size,
-                barrier,
-                smallest_len,
-            )?;
-            output.extend_from_slice(&decoded);
-        }
-    }
-
-    Ok(output)
-}
-
-pub(crate) fn lzp_decode_block(
-    input: &[u8],
-    block_size: usize,
-    min_len: usize,
-    hash_size: usize,
-    barrier: usize,
-    smallest_len: usize,
-) -> Result<Vec<u8>> {
-    const LZP_MATCH_FLAG: u8 = 0xB5;
-
-    if input.len() < 12 {
-        return Ok(input.to_vec());
-    }
-
-    let hash_mask = hash_size - 1;
-    let mut htable = vec![5usize; hash_size];
-    let mut out = Vec::with_capacity(block_size.min(input.len() * 4).max(16));
-    out.extend_from_slice(&input[..12]);
-
-    let lzp_c = |buf: &[u8], idx: usize| -> u32 {
-        u32::from_le_bytes([buf[idx - 4], buf[idx - 3], buf[idx - 2], buf[idx - 1]])
-    };
-    let lzp_h = |c: u32, buf: &[u8], idx: usize| -> usize {
-        let prev = lzp_c(buf, idx - 1);
-        (c.wrapping_add(5u32.wrapping_mul(c.rotate_right(17)))
-            .wrapping_add(3u32.wrapping_mul(prev)) as usize)
-            & hash_mask
-    };
-
-    let mut in_pos = 12usize;
-    let mut in_end = input.len();
-    let mut n = 1usize;
-    let mut n1 = 1usize;
-    let mut i_ctx = lzp_c(&out, out.len());
-    let mut k = lzp_h(i_ctx, &out, out.len());
-
-    while in_pos < in_end {
-        let b = input[in_pos];
-        in_pos += 1;
-
-        if b != LZP_MATCH_FLAG {
-            n -= 1;
-            if n == 0 {
-                htable[k] = out.len();
-                n = n1;
-            }
-            out.push(b);
-        } else {
-            let p = htable[k];
-            n -= 1;
-            if n == 0 {
-                htable[k] = out.len();
-                n = n1;
-            }
-            if i_ctx != lzp_c(&out, p) || {
-                if in_end <= in_pos {
-                    bail!("FreeArc LZP stream underflow");
-                }
-                in_end -= 1;
-                input[in_end] == 255
-            } {
-                out.push(b);
-            } else {
-                htable[k] = out.len();
-                if out.len() - p > (n1 + 1) * hash_size && n1 < 7 {
-                    n1 += 1;
-                }
-                let base_ml = if out.len() - p > barrier {
-                    smallest_len
-                } else {
-                    min_len
-                };
-                let mut match_len = base_ml.saturating_sub(1);
-                let mut tail_byte = input[in_end];
-                while tail_byte == 0 {
-                    match_len += 254;
-                    if in_end <= in_pos {
-                        bail!("FreeArc LZP match length underflow");
-                    }
-                    in_end -= 1;
-                    tail_byte = input[in_end];
-                }
-                match_len += tail_byte as usize;
-
-                let mut update_countdown = 2 * n1 + 2;
-                let mut src = p;
-                for _ in 0..match_len {
-                    update_countdown -= 1;
-                    if update_countdown == 0 {
-                        update_countdown = 2 * n1 + 1;
-                        let h = lzp_h(lzp_c(&out, out.len()), &out, out.len());
-                        htable[h] = out.len();
-                    }
-                    let copied = out[src];
-                    out.push(copied);
-                    src += 1;
-                }
-            }
-        }
-
-        i_ctx = lzp_c(&out, out.len());
-        k = lzp_h(i_ctx, &out, out.len());
-    }
-
+    let mut out = Vec::with_capacity(data.len());
+    crate::codec::filters::decompress_freearc_delta_stream(&mut &data[..], &mut out)?;
     Ok(out)
 }
 
-/// Native port of FreeArc's `C_DisPack.cpp` chunked executable filter.
+fn decompress_lzp_native(data: &[u8], params: &[String]) -> Result<Vec<u8>> {
+    let params = crate::codec::LzpParams::parse(params)?;
+    Ok(crate::codec::lzp_freearc::decompress(data, &params)?)
+}
+
 fn decompress_dispack_native(
+    name: &str,
     data: &[u8],
     params: &[String],
     expected_size: Option<usize>,
 ) -> Result<Vec<u8>> {
-    const TAG_DATA: u32 = 0xC71B_3AE1;
-    const TAG_EXE: u32 = 0xC71B_3AE2;
-
-    if data.is_empty() {
-        return Ok(Vec::new());
+    use crate::codec::dispack_frame;
+    let block = dispack_frame::parse_method(&method_text(name, params))?.block_size;
+    let mut output = Vec::new();
+    match expected_size {
+        Some(size) => dispack_frame::decode_with_size(data, &mut output, block, size)?,
+        None => dispack_frame::decode(&mut &data[..], &mut output, block)?,
     }
-
-    let mut block_size: usize = 8 * 1024 * 1024;
-    for raw_param in params {
-        let p = raw_param.to_ascii_lowercase();
-        if p == "x" {
-            continue;
-        }
-        if let Some(v) = p.strip_prefix('b') {
-            if let Some(sz) = parse_freearc_mem(v).or_else(|| v.parse::<u64>().ok()) {
-                block_size = (sz as usize).max(64 * 1024);
-            }
-        } else if let Some(sz) = parse_freearc_mem(&p) {
-            block_size = (sz as usize).max(64 * 1024);
-        }
-    }
-
-    let try_framed = || -> Result<Vec<u8>> {
-        if data.len() < 4 {
-            bail!("DisPack stream truncated (missing chunk_size header)");
-        }
-        let chunk_size = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-        if chunk_size == 0 || chunk_size > block_size {
-            bail!("DisPack chunk_size {chunk_size} out of bounds (block_size={block_size})");
-        }
-        let in_buffer_limit = block_size + block_size / 4 + 1024;
-        let mut base_address: u32 = 1u32 << 30;
-        let mut pos = 4usize;
-        let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len()));
-
-        while pos < data.len() {
-            if pos + 4 > data.len() {
-                bail!("DisPack chunk tag truncated at offset {pos}");
-            }
-            let tag = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-            pos += 4;
-            let is_tag = (tag ^ TAG_DATA) < 0x10;
-
-            if !is_tag || tag == TAG_DATA {
-                let len = if tag == TAG_DATA {
-                    if pos + 4 > data.len() {
-                        bail!("DisPack TAG_DATA length truncated at offset {pos}");
-                    }
-                    let l = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos += 4;
-                    l
-                } else {
-                    out.extend_from_slice(&tag.to_le_bytes());
-                    chunk_size.checked_sub(4).ok_or_else(|| {
-                        anyhow!("DisPack untagged chunk_size {chunk_size} < 4")
-                    })?
-                };
-                if pos + len > data.len() {
-                    bail!("DisPack raw chunk truncated at offset {pos} (need {len} bytes)");
-                }
-                out.extend_from_slice(&data[pos..pos + len]);
-                pos += len;
-                let total_len = if tag == TAG_DATA { len } else { chunk_size };
-                base_address = base_address.wrapping_add(total_len as u32);
-            } else if tag == TAG_EXE {
-                if pos + 8 > data.len() {
-                    bail!("DisPack TAG_EXE header truncated at offset {pos}");
-                }
-                let out_size = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-                let in_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
-                pos += 8;
-                if out_size > block_size || in_size > in_buffer_limit {
-                    bail!("DisPack TAG_EXE sizes exceed limits: out={out_size}, in={in_size}");
-                }
-                if pos + in_size > data.len() {
-                    bail!("DisPack TAG_EXE payload truncated at offset {pos} (need {in_size} bytes)");
-                }
-                let mut filter = DispackFilter::new(DispackOptions {
-                    origin: base_address,
-                    ..DispackOptions::default()
-                });
-                let start = out.len();
-                filter
-                    .decode(&data[pos..pos + in_size], &mut out)
-                    .map_err(|e| anyhow!("DisPack decode failed: {e}"))?;
-                if out.len() - start != out_size {
-                    bail!(
-                        "DisPack TAG_EXE decoded {} bytes, expected {out_size}",
-                        out.len() - start
-                    );
-                }
-                pos += in_size;
-                base_address = base_address.wrapping_add(out_size as u32);
-            } else {
-                bail!("DisPack unknown tag {tag:#010x} at offset {}", pos - 4);
-            }
-
-            if base_address >= (3u32 << 30) {
-                base_address -= 2u32 << 30;
-            }
-        }
-
-        Ok(out)
-    };
-
-    match try_framed() {
-        Ok(out) => Ok(out),
-        Err(framed_err) => {
-            if data.len() >= 76 {
-                let mut filter = DispackFilter::new(DispackOptions::default());
-                let mut out = Vec::with_capacity(expected_size.unwrap_or(data.len()));
-                if filter.decode(data, &mut out).is_ok()
-                    && expected_size.map_or(true, |exp| out.len() == exp)
-                {
-                    return Ok(out);
-                }
-            }
-            Err(framed_err)
-        }
-    }
+    Ok(output)
 }
 
 fn decompress_mm_native(data: &[u8], orig_size: usize) -> Result<Vec<u8>> {
@@ -2497,13 +2012,13 @@ mod tests {
         min_block.extend_from_slice(&i32::MIN.to_le_bytes());
         min_block.extend_from_slice(&[0u8; 16]);
         let err_min = decompress_lzp_native(&min_block, &[]).unwrap_err();
-        assert!(err_min.to_string().contains("256 MiB"));
+        assert!(err_min.to_string().contains("invalid lzp block size"));
 
         let mut huge_pos = Vec::new();
         huge_pos.extend_from_slice(&(256i32 * 1024 * 1024 + 1).to_le_bytes());
         huge_pos.extend_from_slice(&[0u8; 16]);
         let err_pos = decompress_lzp_native(&huge_pos, &[]).unwrap_err();
-        assert!(err_pos.to_string().contains("256 MiB"));
+        assert!(err_pos.to_string().contains("invalid lzp block size"));
     }
 
     #[test]
