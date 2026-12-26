@@ -5,7 +5,7 @@ build {
     tool "akr 0.10.0"
     grammar "0.1"
     vocabulary "0.3"
-    source_graph "sha256:2ddec9969600974c322c388f6d33bf318036ba27487e2092ffcde162f1402b75"
+    source_graph "sha256:42b592b7249fcaa8fa602354e7f1788750ddf4f4b04c1fdd6d1b61205a7e462e"
 }
 
 source ".akr/project.akr" {
@@ -29,8 +29,8 @@ source ".akr/records/arcmax/milestones.akr" {
 }
 
 source ".akr/records/arcmax/observations.akr" {
-    hash "sha256:1ad66c6c44da73f3c07fe2a7653ee57b3b93b3f2c0cb1eea04bb81c568031362"
-    records 21
+    hash "sha256:53332cfa1df362da9e284d552f16aab9a5d51422874e8da96419c5283d0e4451"
+    records 24
 }
 
 source ".akr/records/arcmax/policies.akr" {
@@ -39,7 +39,7 @@ source ".akr/records/arcmax/policies.akr" {
 }
 
 source ".akr/records/arcmax/work.akr" {
-    hash "sha256:23bf20089360b6b16697419aaa5adb6943b8830efc3345233ed5c7cf84e25fb0"
+    hash "sha256:83db3ae2b1c3c3d56c9d2742c168e8ce1ad118f58cd308a45986dd88da93c607"
     records 4
 }
 
@@ -171,13 +171,23 @@ seal @arcmax.observation.why-amxf/1 {
 }
 
 seal @arcmax.observation.why-arcmax-format/1 {
+    state superseded
+    hash "sha256:3a6221533ace09895715378b32bdc0ea52faca1fd43bd93ac4de9705c360706b"
+}
+
+seal @arcmax.observation.why-arcmax-format/2 {
     state verified
-    hash "sha256:111b0bdc3cc88b6b40a70faac32447c81dd2d3dd8c3af1cc09ddaac7821e25a7"
+    hash "sha256:ddaa2348d03b2142e90581d02585059386eb128f3e9d97588fc5e6bf98d4164b"
 }
 
 seal @arcmax.observation.why-codecs/1 {
+    state superseded
+    hash "sha256:863da8ce2976a9530aabd4d579d89a5382761faa5702cdca3e6d573ab83bbb51"
+}
+
+seal @arcmax.observation.why-codecs/2 {
     state verified
-    hash "sha256:3f921ec548a5b2a10e152c1eb77439a06e4e9f5d9b5eff6185e56b22e900203e"
+    hash "sha256:f10b7fb1ee09826e9e65b084def6e6f94a60179d0fa0441a528c0238e637f937"
 }
 
 seal @arcmax.observation.why-filters/1 {
@@ -211,8 +221,13 @@ seal @arcmax.observation.why-grzip/1 {
 }
 
 seal @arcmax.observation.why-pipeline/1 {
+    state superseded
+    hash "sha256:0dd015624a475f0796f62a256ece28fdca314595ce8c7564fe92f5f39e670d71"
+}
+
+seal @arcmax.observation.why-pipeline/2 {
     state verified
-    hash "sha256:a567b343e68a5530d95dc438c5d191a65953feba407b451190adca34cc6fcc41"
+    hash "sha256:219315f5cd3006e016945a48fd17878c0c1109e1022276bb90aa96558573a630"
 }
 
 seal @arcmax.observation.why-ppmd/1 {
@@ -243,4 +258,9 @@ seal @arcmax.work.glb-lossless-and-gameship/1 {
 seal @arcmax.work.release-readiness/1 {
     state completed
     hash "sha256:046184f0b8e5e4202c210281d5486c6c0549a207a4b62c621b155abd83468e1b"
+}
+
+seal @arcmax.work.tornado-independent/1 {
+    state completed
+    hash "sha256:b0f004c5939a30127eb54ac69133505fc147d43dbd82a63b4136c2b5949bbe62"
 }

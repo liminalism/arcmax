@@ -170,7 +170,7 @@ record arcmax.observation.why-amxf/1 : observation {
 
 record arcmax.observation.why-arcmax-format/1 : observation {
     title "Rationale kept from removed comments: arcmax-format"
-    state verified
+    state superseded
     scope [
         path "src/archive/mod.rs",
         path "src/formats/arcmax/reader.rs",
@@ -213,9 +213,51 @@ record arcmax.observation.why-arcmax-format/1 : observation {
     author "dk"
 }
 
+record arcmax.observation.why-arcmax-format/2 : observation {
+    title "Rationale kept from removed comments: arcmax-format"
+    state verified
+    scope [
+        path "src/archive/mod.rs",
+        path "src/formats/arcmax/reader.rs",
+        path "src/formats/arcmax/wire.rs",
+        path "src/formats/arcmax/writer.rs",
+        path "src/formats/recovery.rs",
+        path "src/formats/sfx.rs"
+    ]
+    statement """
+        Carried over from removed code comments; not re-verified against the code.
+
+        src/archive/mod.rs
+        - `open`: when both header and EOF footer probes fail, the recovery record is located by backward scan so a doubly damaged archive can still be repaired.
+        - `glob match`: patterns without `/` match full path or basename, mirroring tar/zip/rg.
+
+        src/formats/arcmax/reader.rs
+        - `open`: block offsets come from the footer table when FLAG_BLOCK_OFFSETS is set, else from a linear header scan starting at offset 8 (older archives); `extract_all` sorts by (block_id, offset) to decode each block once.
+
+        src/formats/arcmax/wire.rs
+        - wire: little-endian, hand-rolled (no serde) for stable output; the last 16 bytes are the locator.
+
+        src/formats/arcmax/writer.rs
+        - `add_file_from_reader`: files over the block threshold stream into a dedicated block; an unknown-size stream that outgrows it keeps streaming if it is alone, to avoid OOM. Dedup or GLB canonicalization needs the whole file first. Parallel output stays strictly ordered.
+
+        src/formats/recovery.rs
+        - codec: Cauchy Reed-Solomon over GF(2^8), poly 0x11D, generator 2, `P[i][j] = 1/((k+i)^j)` so every square submatrix is invertible for k+m <= 255; headroom is reserved for ceil rounding of parity; shards past total_data_shards are implicit zeros.
+        - trailer lookup: normal trailer at EOF-32, then backward scan with chunk overlap so magic split across chunks is found; also handles a truncated locator.
+
+        src/formats/sfx.rs
+        - wire `AMX2`: stub, archive, optional `ASFX` TLV config (max 16 MiB), then 32-byte trailer `archive_offset u64, archive_len u64, config_offset u64, config_len u32, "AMX2"`; `AMXS` v1 is 20 bytes `offset, len, magic` (ArcMax only).
+        - `newer` overwrite: without comparable mtimes across formats, overwrite only if sizes differ.
+        """
+    observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+    method observation
+    confidence medium
+    supersedes [ @arcmax.observation.why-arcmax-format/1 ]
+    author "dk"
+}
+
 record arcmax.observation.why-codecs/1 : observation {
     title "Rationale kept from removed comments: codecs"
-    state verified
+    state superseded
     scope [
         path "src/codec/blocked.rs",
         path "src/codec/brotli.rs",
@@ -299,6 +341,58 @@ record arcmax.observation.why-codecs/1 : observation {
     observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
     method observation
     confidence medium
+    author "dk"
+}
+
+record arcmax.observation.why-codecs/2 : observation {
+    title "Rationale kept from removed comments: codecs"
+    state verified
+    scope [
+        path "src/codec/blocked.rs",
+        path "src/codec/brotli.rs",
+        path "src/codec/framing.rs",
+        path "src/codec/lzma.rs",
+        path "src/codec/ooxml.rs",
+        path "src/codec/snappy_codec.rs",
+        path "src/codec/sql_template.rs",
+        path "src/codec/token_dict.rs",
+        path "src/codec/xz_codec.rs"
+    ]
+    statement """
+        Carried over from removed code comments; not re-verified against the code.
+
+        src/codec/blocked.rs
+        - module (FreeArc `4x4` wire format): `[version u32=0] ([out_size i32][in_size u32][payload])*`; `out_size == -1` means stored raw. Per-chunk IV is `iv[..8] ^= chunk_idx LE` so parallel chunks never reuse a CTR/CFB keystream.
+        - `MAX chunk size`: 256 MiB cap on encode/decode prevents OOM on corrupt headers.
+
+        src/codec/framing.rs
+        - module: decompressors need the original size up front, so an 8-byte LE u64 length is prepended instead of an out-of-band size channel.
+
+        src/codec/brotli.rs
+        - `BrotliOptions`: default quality 6 compresses about like gzip:9 at higher speed.
+
+        src/codec/snappy_codec.rs
+        - module: uses the Snappy frame format (`.sz`), not raw blocks, so streams self-describe across block boundaries. (snappy.rs said raw block format; the two comments conflicted.)
+
+        src/codec/lzma.rs
+        - `nice match length`: preset 9 in lzma-rust2 defaults to 64 while 7-Zip Ultra commonly uses 273.
+
+        src/codec/ooxml.rs
+        - module: OOXML/ODF parts are deflated independently, blocking cross-part modelling; the codec unwraps to raw XML and rebuilds a STORED zip, so round-trip is semantic, not bit-exact (lossy mode). Wire: `OOXML`, version 1, count u32, then per entry name_len u16, name, crc32, data_len u32, data.
+
+        src/codec/sql_template.rs
+        - wire format: `SQLT`, version 1, dict_len u8 (0..=254), per template len u16 + bytes, then body where `0xFD N` expands template N and `0xFD 0xFF` is a literal 0xFD.
+
+        src/codec/token_dict.rs
+        - wire format: `TKND`, version 1, dict_len u8 (0..=255), per entry len u8 + bytes, then body where `0xFE N` is token N and `0xFE 0xFF` a literal 0xFE. Tokens are ranked by `(freq-1)*len`, ties broken by token for deterministic output.
+
+        src/codec/xz_codec.rs
+        - module: compression spills to a RAII temp file above 1 MiB.
+        """
+    observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+    method observation
+    confidence medium
+    supersedes [ @arcmax.observation.why-codecs/1 ]
     author "dk"
 }
 
@@ -517,7 +611,7 @@ record arcmax.observation.why-grzip/1 : observation {
 
 record arcmax.observation.why-pipeline/1 : observation {
     title "Rationale kept from removed comments: pipeline"
-    state verified
+    state superseded
     scope [
         path "src/api.rs",
         path "src/auto.rs",
@@ -603,6 +697,60 @@ record arcmax.observation.why-pipeline/1 : observation {
     observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
     method observation
     confidence medium
+    author "dk"
+}
+
+record arcmax.observation.why-pipeline/2 : observation {
+    title "Rationale kept from removed comments: pipeline"
+    state verified
+    scope [
+        path "src/api.rs",
+        path "src/auto.rs",
+        path "src/cli.rs",
+        path "src/crypto/mod.rs",
+        path "src/filetype.rs",
+        path "src/method/parser.rs",
+        path "src/method/pipeline.rs",
+        path "src/srep/config.rs"
+    ]
+    statement """
+        Carried over from removed code comments; not re-verified against the code.
+
+        src/crypto/mod.rs
+        - KDF defaults: new ArcMax encryption uses Argon2id (64 MiB) or PBKDF2 at an OWASP-aligned count; FreeArc 0.67 compatibility keeps PBKDF2-SHA512 with 1000 iterations.
+
+        src/api.rs
+        - module: frames are self-describing (method string stored in the header) so callers need not remember codec parameters; encrypted methods embed salt, IV and key-check.
+
+        src/auto.rs
+        - `select_by_sampling`: head+middle+tail sample (default 1 MiB) catches content that varies across a file; not worth it below about 64 KiB.
+        - `effective pipeline`: structural filters (GLB, AMXF, RawBayer, TTA, executables) can expose structure in high-entropy data, so the incompressible short-circuit applies only to generic hints; an ineffective leading filter is dropped by probing 64 KiB.
+
+        src/cli.rs
+        - `method parsing`: the full method string is parsed first so inline parameters and pipelines work; a conflicting `--level` is rejected; bare `--method zstd` keeps its historical default level.
+        - `progress`: the summary prints before the renderer spawns so it does not clobber the 3-line block; block count uses u64 to avoid 32-bit truncation.
+
+        src/filetype.rs
+        - `benefits_from_srep`: excludes Text; on 2 GiB CBETA XML SREP+PPMd equalled PPMd alone (0.143x) at about 15% more CPU. SREP helps only when input exceeds the LZ dictionary and has exact long-range repeats.
+        - `DEFAULT_SREP_THRESHOLD`: 512 MiB because below it a 32-256 MiB LZMA window covers most input and SREP costs 5-15% CPU; above it SREP recovers 10-30% on dedup-friendly input.
+        - extension table: `.iso`/`.dmg` are treated as VmImage (usually uncompressed); `.ts` is ambiguous and resolves to Text; `.deb`/`.rpm` count as tar bundles for cross-package dedup; VmImage forces LZMA because it extends SREP matches.
+        - `detect`: extension wins over magic when definitive, since TIFF-based RAW shares the TIFF magic; tar `ustar` at offset 257 is left to extension detection.
+
+        src/method/parser.rs
+        - parameter parsing: "mem" is checked before "m" to avoid a prefix match; unnamed numerics for rep/dict are MinMatchLen/MinWeakChars, else BlockSize, as in the C++ parse_REP/parse_DICT; the FreeArc chunk-size hint is validated and ignored.
+
+        src/method/pipeline.rs
+        - frame format: `AMFB`, version 2, block_size_hint u32 (informational), method_len u16, method, then `compressed_len u32 + bytes` blocks, terminator 0.
+        - SREP carve-out: stages up to and including SREP run on the whole input because dedup needs cross-chunk context; only downstream stages are chunked.
+        - per-chunk IV mixes the outer chunk index so it cannot collide with BlockedCodec's internal index; 256 MiB block cap guards against corrupt headers; scratch buffers grow lazily.
+
+        src/srep/config.rs
+        - `SrepConfig::default`: 512-byte chunk and min match, not the original 32/32. At 32 on 3 GiB the hash table is 1.7 GiB and every probe misses cache; short matches are left to the entropy coder.
+        """
+    observed_at git:8e1b545cebdd99039ca85cdf43cc20ea71dc3573
+    method observation
+    confidence medium
+    supersedes [ @arcmax.observation.why-pipeline/1 ]
     author "dk"
 }
 

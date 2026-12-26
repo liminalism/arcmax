@@ -116,7 +116,7 @@ record arcmax.work.release-readiness/1 : work {
 
 record arcmax.work.tornado-independent/1 : work {
     title "Replace the GPL-derived tornado port with an independent codec"
-    state proposed
+    state completed
     scope [
         path "src/codec/tornado/**",
         path "tests/fixtures/tornado/**",
@@ -157,6 +157,7 @@ record arcmax.work.tornado-independent/1 : work {
                 """
             method command
             command "cargo test --release --test tornado_codec_test"
+            passed_at git:6338e86187ad8185b2c9d7db7baf21ac1882b712
         }
     }
     author "dk"
